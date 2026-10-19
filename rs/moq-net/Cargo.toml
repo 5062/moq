@@ -16,7 +16,7 @@ categories = ["multimedia", "network-programming", "web-programming"]
 ignored = ["getrandom"]
 
 [features]
-# Object tracing over LTTng. Needs the transport forks: build with `--config rs/trace.toml`.
+# Object tracing over LTTng. Needs the transport forks: build with moq-workspace's `just build-moq-dev-moq`.
 trace = ["moq-trace/lttng", "kio/trace"]
 
 [dependencies]

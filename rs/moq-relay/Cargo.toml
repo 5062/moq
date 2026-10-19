@@ -24,7 +24,7 @@ jemalloc = ["moq-native/jemalloc"]
 noq = ["moq-native/noq"]
 quinn = ["moq-native/quinn"]
 quiche = ["moq-native/quiche"]
-# MoQ object tracing. Build with `just trace-build`, which applies rs/trace.toml.
+# MoQ object tracing. Build with moq-workspace's `just build-moq-dev-moq`.
 # Includes qlog, which the relay only writes when `QLOGDIR` is set.
 trace = ["moq-net/trace", "moq-native/qlog"]
 websocket = ["moq-native/websocket", "dep:qmux", "axum/ws"]

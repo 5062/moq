@@ -51,8 +51,8 @@ ci FILES="":
     #     check pass is intentionally omitted -- one fewer full workspace compile.
     #   - --no-default-features stays: it's the only pass that exercises code behind
     #     `#[cfg(not(feature = ...))]`, which the all-features run never compiles.
-    # "Every feature" skips `trace`: it only builds against the transport forks in
-    # rs/trace.toml, so --all-features would fail on upstream crates.
+    # "Every feature" skips `trace`: it only builds against the transport forks that
+    # moq-workspace patches in, so --all-features would fail on upstream crates.
     # (Local devs still get the full cargo loop via `just rs check`.)
     features=$(cargo metadata --no-deps --format-version 1 | jq -r '[.packages[] | .name as $p | .features | keys[] | select(. != "trace") | "\($p)/\(.)"] | join(",")')
     cargo check --workspace --no-default-features
