@@ -9,7 +9,7 @@
 # and transport hooks resolve to the one process-global facade.
 [patch.crates-io]
 quic-trace = { git = "https://github.com/5062/moq-trace", branch = "main" }
-quinn = { git = "https://github.com/5062/quinn", rev = "57257c64232c419d6fb53b3bda275671dd0410b0" }
-quinn-proto = { git = "https://github.com/5062/quinn", rev = "57257c64232c419d6fb53b3bda275671dd0410b0" }
+quinn = { git = "https://github.com/5062/quinn", rev = "e9797ef1013bd602e44013956e712b9e3d7caefd" }
+quinn-proto = { git = "https://github.com/5062/quinn", rev = "e9797ef1013bd602e44013956e712b9e3d7caefd" }
 web-transport-quinn = { git = "https://github.com/5062/web-transport", rev = "84f56a4ce2973b7fe6b518ef6e07d449b0b81c39" }
 web-transport-trait = { git = "https://github.com/5062/web-transport", rev = "84f56a4ce2973b7fe6b518ef6e07d449b0b81c39" }
