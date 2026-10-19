@@ -702,12 +702,14 @@ impl Consumer {
 	/// `context` builds the trace metadata from the frame's logical identity, which is
 	/// read only once the frame is ready, because the ingress path claims the group
 	/// just before creating its first frame, which may be after this consumer began
-	/// waiting. A group no traced ingress path claimed yields a disabled trace.
+	/// waiting. A group no traced ingress path claimed yields a disabled trace. Pass
+	/// the stream's `setup` for the first frame written on it.
 	pub(crate) fn poll_next_frame_traced(
 		&mut self,
 		waiter: &kio::Waiter,
 		trace: &crate::trace::Handle,
 		context: impl Fn(crate::trace::LogicalId) -> crate::trace::ObjectContext,
+		setup: Option<&crate::trace::StreamSetup>,
 	) -> Poll<Result<Option<(frame::Consumer, crate::trace::ObjectTrace)>>> {
 		// The source poll advances `index` past the frame it returns.
 		let index = self.index;
@@ -723,9 +725,7 @@ impl Consumer {
 		let clone = match ready_ns.filter(|_| object.records_phases()) {
 			Some(ready_ns) => {
 				let now = crate::trace::now_ns();
-				object
-					.phase_at(crate::trace::ObjectPhase::DeliveryWait, ready_ns)
-					.finish_at(crate::trace::ObjectOutcome::Success, now);
+				object.delivery_wait(ready_ns, now, setup);
 				object.phase_at(crate::trace::ObjectPhase::Clone, now)
 			}
 			None => object.phase(crate::trace::ObjectPhase::Clone),
@@ -1163,14 +1163,19 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		let trace = crate::trace::Handle::disabled();
 		let built = std::cell::Cell::new(false);
-		let polled = consumer.poll_next_frame_traced(&waiter, &trace, |logical_id| {
-			built.set(true);
-			crate::trace::ObjectContext::new(
-				crate::trace::Direction::Tx,
-				crate::trace::ObjectIdentity::new(0, 0, 0),
-				logical_id,
-			)
-		});
+		let polled = consumer.poll_next_frame_traced(
+			&waiter,
+			&trace,
+			|logical_id| {
+				built.set(true);
+				crate::trace::ObjectContext::new(
+					crate::trace::Direction::Tx,
+					crate::trace::ObjectIdentity::new(0, 0, 0),
+					logical_id,
+				)
+			},
+			None,
+		);
 
 		assert!(matches!(polled, Poll::Ready(Ok(Some(_)))));
 		assert!(

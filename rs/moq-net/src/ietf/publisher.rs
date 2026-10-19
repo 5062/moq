@@ -350,12 +350,23 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 		trace: trace::Handle,
 		version: Version,
 	) -> Result<(), Error> {
-		let mut stream = session.open_uni().await.map_err(Error::from_transport)?;
-		stream.set_priority(priority);
+		// The first frame can be readable while the stream is still being set up,
+		// so its copy records that setup as header work rather than as its wait.
+		let mut setup = trace::StreamSetup::default();
+		let mut stream = setup
+			.measure(&trace, async {
+				let mut stream = trace::transport_call(session.open_uni())
+					.await
+					.map_err(Error::from_transport)?;
+				stream.set_priority(priority);
 
-		let mut stream = Writer::new(stream, version);
+				let mut stream = Writer::new(stream, version);
 
-		stream.encode(&msg).await?;
+				stream.encode(&msg).await?;
+				Ok::<_, Error>(stream)
+			})
+			.await?;
+		let mut setup = Some(setup);
 		track_stats.group();
 		let mut object_id = 0;
 
@@ -382,10 +393,11 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 					if waiter.poll_future(closed.as_mut()).is_ready() {
 						return Poll::Ready(Err(Error::Cancel));
 					}
-					group.poll_next_frame_traced(waiter, &trace, context)
+					group.poll_next_frame_traced(waiter, &trace, context, setup.as_ref())
 				})
 				.await
 			};
+			setup = None;
 
 			let (mut frame, mut object) = match frame? {
 				Some(frame) => frame,
