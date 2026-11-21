@@ -133,6 +133,9 @@
             pkgs.release-plz
             # The trace crates (`--features trace`) build an LTTng-UST provider.
             lttng-ust
+            # moq-workspace's DPDK relay build compiles the Quinn fork's DPDK
+            # socket against it (`QUINN_BUILD_DPDK=1`).
+            pkgs.dpdk
             # cpal's `alsa-sys` (moq-audio `capture` feature) links libasound on
             # Linux via pkg-config; macOS uses CoreAudio, so no dep there.
             pkgs.alsa-lib
