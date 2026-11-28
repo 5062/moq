@@ -46,14 +46,15 @@ impl<E: CatalogExt> Import<E> {
 		track: moq_net::track::Producer,
 		reserved: crate::catalog::Reserved<E>,
 		hint: crate::catalog::VideoHint,
-	) -> Self {
+	) -> crate::Result<Self> {
 		let rendition = reserved.video(track.name());
-		let catalog = crate::codec::video::Catalog::new(&reserved, track.name(), hint);
+		// The hint names the container; the writer is built from that same value so the wire
+		// cannot disagree with what the rendition advertises.
+		let wire = crate::catalog::hang::Container::try_from(&hint.container)?;
+		let catalog = crate::codec::video::Catalog::new(&reserved, track.name(), hint)?;
 		let mut import = Self {
 			avc1: false,
-			track: reserved
-				.producer()
-				.media_producer(track, crate::catalog::hang::Container::Legacy),
+			track: reserved.producer().media_producer(track, wire)?,
 			rendition,
 			catalog,
 			last_sps: None,
@@ -61,7 +62,7 @@ impl<E: CatalogExt> Import<E> {
 		if let Some(config) = import.catalog.initial_config() {
 			import.apply_config(config);
 		}
-		import
+		Ok(import)
 	}
 
 	/// Resolve the codec config from the codec's leading bytes.
@@ -76,7 +77,7 @@ impl<E: CatalogExt> Import<E> {
 	/// consumes the stream (and reads the same avcC for the NALU length size). The
 	/// shape is detected from the leading bytes.
 	pub fn initialize(&mut self, buf: &[u8]) -> Result<()> {
-		if detect_avc1(buf) {
+		if crate::codec::annexb::is_config_record(buf) {
 			self.initialize_avc1(buf)
 		} else {
 			self.initialize_avc3(buf)
@@ -86,20 +87,8 @@ impl<E: CatalogExt> Import<E> {
 	fn initialize_avc1(&mut self, avcc_bytes: &[u8]) -> Result<()> {
 		// Only switch to avc1 mode once the avcC actually parses, so a parse failure leaves the
 		// importer in avc3 mode where inline-SPS keyframes still self-initialize.
-		let avcc = super::Avcc::parse(avcc_bytes)?;
+		let config = config_from_avcc(avcc_bytes)?;
 		self.avc1 = true;
-
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			profile: avcc.profile,
-			constraints: avcc.constraints,
-			level: avcc.level,
-			inline: false,
-		});
-		config.coded_width = avcc.coded_width;
-		config.coded_height = avcc.coded_height;
-		config.description = Some(Bytes::copy_from_slice(avcc_bytes));
-		config.container = hang::catalog::Container::Legacy;
-
 		self.apply_config(config);
 		Ok(())
 	}
@@ -134,28 +123,43 @@ impl<E: CatalogExt> Import<E> {
 
 	/// Finish the track, flushing any buffered data.
 	pub fn finish(&mut self) -> Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.finish()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(&mut self, err: moq_net::Error) {
+	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
+	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
+	}
+
+	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
+	/// the fields its config didn't supply.
+	fn estimate(&mut self) {
+		self.rendition.estimate(self.track.estimate());
 	}
 
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
-		self.rendition.record_group_end(end);
 		self.track.cut(end)?;
+		self.estimate();
+		Ok(())
+	}
+
+	/// Mark a break in the timeline by publishing an empty group. To bound the closing
+	/// group's final frame first, [`cut(end)`](Self::cut) before this. See
+	/// [`Producer::discontinuity`](crate::container::Producer::discontinuity).
+	pub fn discontinuity(&mut self) -> Result<()> {
+		self.track.discontinuity()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Close the current group and open the next one at `sequence`.
 	pub fn seek(&mut self, sequence: u64) -> Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.seek(sequence)?;
+		self.estimate();
 		Ok(())
 	}
 
@@ -163,7 +167,8 @@ impl<E: CatalogExt> Import<E> {
 	/// B-frame reorder depth (the decode buffer a transmuxer/player must hold). The
 	/// container supplies this since the elementary stream alone carries no decode time.
 	pub fn observe_reorder(&mut self, reorder: moq_net::Timestamp) {
-		self.rendition.record_reorder(reorder);
+		self.track.reorder(reorder);
+		self.estimate();
 	}
 
 	/// Resolve the avc3 config from an inline SPS, updating it in place.
@@ -174,17 +179,7 @@ impl<E: CatalogExt> Import<E> {
 		if self.last_sps.as_ref() == Some(sps_nal) {
 			return Ok(());
 		}
-		let sps = Sps::parse(sps_nal)?;
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			profile: sps.profile,
-			constraints: sps.constraints,
-			level: sps.level,
-			inline: true,
-		});
-		config.coded_width = Some(sps.coded_width);
-		config.coded_height = Some(sps.coded_height);
-		config.container = hang::catalog::Container::Legacy;
-
+		let config = config_from_sps(sps_nal)?;
 		self.last_sps = Some(sps_nal.clone());
 		self.apply_config(config);
 		Ok(())
@@ -221,17 +216,10 @@ impl<E: CatalogExt> Import<E> {
 				}
 			}
 
-			// A keyframe starts a new group: close the previous one for the bitrate detector.
-			if frame.keyframe {
-				self.rendition.record_group_end(Some(frame.timestamp));
-			}
-
-			let pts = frame.timestamp;
-			let bytes = frame.payload.len();
 			self.track.write(frame)?;
-
-			self.rendition.record_frame(pts, bytes);
 		}
+
+		self.estimate();
 		Ok(())
 	}
 
@@ -242,12 +230,51 @@ impl<E: CatalogExt> Import<E> {
 	}
 }
 
-/// Detect the avc1 wire shape from leading bytes: a 3- or 4-byte Annex-B start
-/// code means avc3, otherwise an AVCDecoderConfigurationRecord (avc1). An empty
-/// buffer is avc3: there's no avcC to parse, and avc3 self-initializes from the
-/// first keyframe (e.g. moqsink hands an empty init for inline-SPS/PPS streams).
-fn detect_avc1(bytes: &[u8]) -> bool {
-	!(bytes.is_empty() || matches!(bytes, [0, 0, 1, ..]) || matches!(bytes, [0, 0, 0, 1, ..]))
+/// The catalog config a stream's codec bytes describe, resolved without publishing anything: an
+/// `AVCDecoderConfigurationRecord` (the avc1 shape) or Annex-B carrying an inline SPS (avc3).
+///
+/// The video counterpart of [`opus::config`](crate::codec::opus::config), for a caller holding the
+/// bytes but no track: a publisher that wants its catalog rendition to say what its encoder really
+/// emits reads it out of one encoded keyframe rather than guessing.
+pub fn config(buf: &[u8]) -> Result<hang::catalog::VideoConfig> {
+	if crate::codec::annexb::is_config_record(buf) {
+		return config_from_avcc(buf);
+	}
+	let sps = find_sps(buf).ok_or(Error::NotInitialized)?;
+	config_from_sps(&sps)
+}
+
+/// The config an `AVCDecoderConfigurationRecord` describes, stored verbatim as the `description`
+/// (`inline: false`, the avc1 shape).
+fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::VideoConfig> {
+	let avcc = super::Avcc::parse(avcc_bytes)?;
+
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		profile: avcc.profile,
+		constraints: avcc.constraints,
+		level: avcc.level,
+		inline: false,
+	});
+	config.coded_width = avcc.coded_width;
+	config.coded_height = avcc.coded_height;
+	config.description = Some(Bytes::copy_from_slice(avcc_bytes));
+	Ok(config)
+}
+
+/// The config an inline SPS describes (`inline: true`, the avc3 shape). No `description`: the
+/// parameter sets ride with every keyframe.
+fn config_from_sps(sps_nal: &[u8]) -> Result<hang::catalog::VideoConfig> {
+	let sps = Sps::parse(sps_nal)?;
+
+	let mut config = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+		profile: sps.profile,
+		constraints: sps.constraints,
+		level: sps.level,
+		inline: true,
+	});
+	config.coded_width = Some(sps.coded_width);
+	config.coded_height = Some(sps.coded_height);
+	Ok(config)
 }
 
 fn is_sps(nal: &[u8]) -> bool {
@@ -289,7 +316,7 @@ mod tests {
 		avcc.extend_from_slice(&[0x01, 0x00, 0x04, 0x68, 0xce, 0x3c, 0x80]); // num_pps + pps
 
 		let (track, catalog) = setup("video");
-		let mut import = Import::new(track, catalog.reserve(), Default::default());
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
 		// initialize() must not consume the buffer (the split owns the consume).
 		let buf = bytes::BytesMut::from(avcc.as_slice());
 		import.initialize(&buf).expect("initialize avc1");
@@ -325,7 +352,7 @@ mod tests {
 
 		let mut split = Split::new();
 		let (track, catalog) = setup("video");
-		let mut import = Import::new(track, catalog.reserve(), Default::default());
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
 		assert!(
 			catalog.snapshot().video.renditions.is_empty(),
 			"no config before any frame"
@@ -369,7 +396,7 @@ mod tests {
 
 		let mut split = Split::new();
 		let (track, catalog) = setup("video");
-		let mut import = Import::new(track, catalog.reserve(), Default::default());
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
 
 		let pts = moq_net::Timestamp::from_micros(0).unwrap();
 		let mut frames = split.decode(&annexb, pts).expect("split open-GOP AU");
@@ -401,7 +428,7 @@ mod tests {
 
 		let mut split = Split::new();
 		let (track, catalog) = setup("video");
-		let mut import = Import::new(track, catalog.reserve(), Default::default());
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
 
 		let pts = moq_net::Timestamp::from_micros(0).unwrap();
 		let mut frames = split.decode(&annexb, pts).expect("split keyframe");
@@ -424,7 +451,7 @@ mod tests {
 
 		let mut split = Split::new();
 		let (track, catalog) = setup("video");
-		let mut import = Import::new(track, catalog.reserve(), Default::default());
+		let mut import = Import::new(track, catalog.reserve(), Default::default()).unwrap();
 
 		let pts = moq_net::Timestamp::from_micros(0).unwrap();
 		let mut frames = split.decode(&annexb, pts).expect("split delta");

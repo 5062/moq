@@ -32,6 +32,32 @@ use crate::feed::{Feed, Item};
 /// nodes is the fleet's concern; this is the local backstop.
 const MAX_CONCURRENT_FETCHES: usize = 4;
 
+/// A rung's retirement signal: the receiving half of a flag the transcoder sets
+/// when the ladder no longer has room for this rung.
+///
+/// Retiring is a clean track end rather than a dropped task, so a subscriber
+/// sees the same thing it would on any other rendition going away and picks
+/// another one, instead of an abort it would read as a failure. The end waits
+/// on the fetches still in flight, since the track's final sequence has to sit
+/// above every group they are about to claim.
+#[derive(Clone)]
+pub(crate) struct Retire(tokio::sync::watch::Receiver<bool>);
+
+impl Retire {
+	/// The two halves of one rung's signal.
+	pub(crate) fn channel() -> (tokio::sync::watch::Sender<bool>, Self) {
+		let (sender, receiver) = tokio::sync::watch::channel(false);
+		(sender, Self(receiver))
+	}
+
+	/// Resolve once this rung is retired, immediately if it already was.
+	async fn fired(&mut self) {
+		// An error means the transcoder dropped the sending half, which only
+		// happens on its way out: retire rather than park here forever.
+		let _ = self.0.wait_for(|retired| *retired).await;
+	}
+}
+
 /// Everything a rung needs to build transcoding pipelines on demand.
 #[derive(Clone)]
 pub(crate) struct Rung {
@@ -48,11 +74,17 @@ pub(crate) struct Rung {
 	pub encoder: moq_video::encode::Kind,
 	/// Which decoder implementation to use.
 	pub decoder: moq_video::decode::Kind,
+	/// How to resize decoded frames.
+	pub resize: moq_video::resize::Config,
+	/// Where to report that this rung is encoding.
+	pub active: crate::active::Producer,
+	/// Fires when the ladder resizes past this rung.
+	pub retire: Retire,
 }
 
 impl Rung {
-	fn pipeline(&self) -> Result<Pipeline, Error> {
-		Pipeline::new(self)
+	async fn pipeline(&self) -> Result<Pipeline, Error> {
+		Pipeline::new(self).await
 	}
 
 	fn container(&self) -> Result<moq_mux::catalog::hang::Container, Error> {
@@ -60,16 +92,37 @@ impl Rung {
 	}
 
 	/// An encoder producing this rung's rendition.
-	fn encode(&self) -> Result<moq_video::encode::Encoder, Error> {
+	///
+	/// `color` is the space the frames reaching it are in, taken from the first
+	/// decoded frame where the decoder knows. A rung below 576 lines fed by an HD
+	/// source carries the source's space, not the one its own size implies, so
+	/// leaving this to the encoder's size guess would label the rung wrongly.
+	///
+	/// A [`Sink`](moq_video::encode::Sink) rather than a bare `Encoder`: both
+	/// callers hold it across `.await`, so on a multi-thread runtime the future
+	/// can migrate workers between opening the codec and dropping it. The Windows
+	/// backend's COM apartment is per-thread, so that would leak the opening
+	/// worker's initialization and uninitialize COM on one that never initialized
+	/// it. The sink owns a thread and stays on it.
+	async fn encode(&self, color: Option<moq_video::Color>) -> Result<moq_video::encode::Sink, Error> {
 		let mut config =
 			moq_video::encode::Config::new(self.info.size.width, self.info.size.height, self.info.framerate);
 		config.bitrate = Some(self.info.bitrate);
 		config.kind = self.encoder.clone();
+		config.color = color;
 		// Keyframes are forced at every group boundary; the GOP is only a
 		// backstop against pathologically long source groups.
 		config.gop = self.info.framerate.saturating_mul(8).max(1);
-		Ok(moq_video::encode::Encoder::new(&config)?)
+		Ok(moq_video::encode::Sink::open(&config).await?)
 	}
+}
+
+/// What the live path leaves the output track in.
+enum Ended {
+	/// Still open: finish it once nothing else can add a group.
+	Open,
+	/// Already terminal (aborted), or closed under us.
+	Closed,
 }
 
 /// Serve one requested rung track until it closes or the source ends.
@@ -79,10 +132,24 @@ pub(crate) async fn serve(rung: Rung, request: moq_net::track::Request) -> Resul
 	let dynamic = request.dynamic();
 	let info = hang::container::track_info();
 	let mut producer = request.accept(info);
+	let (finished, mut finishing) = tokio::sync::watch::channel(false);
 
-	let result = tokio::select! {
-		res = live(&rung, &mut producer) => res,
-		res = fetches(&rung, &dynamic) => res,
+	let live = async {
+		let result = live(&rung, &mut producer).await;
+		let _ = finished.send(true);
+		result
+	};
+	let (live, fetches) = tokio::join!(live, fetches(&rung, dynamic, &mut finishing));
+
+	// Finished here rather than in `live`, because the boundary is only known once
+	// every fetch has claimed its group. `finish` sets the exclusive boundary one
+	// past the highest group produced so far (0 when none was), and a group at or
+	// above it is refused. A fetch still opening its decoder has produced nothing
+	// to count, so finishing then would reject the very fetch retirement drained
+	// the loop to keep.
+	let result = match (live, fetches) {
+		(Ok(Ended::Open), Ok(())) => producer.finish().map_err(Into::into),
+		(live, fetches) => live.map(|_| ()).and(fetches),
 	};
 	if result.is_err() {
 		// End the track so subscribers see an error rather than a stall.
@@ -95,52 +162,108 @@ pub(crate) async fn serve(rung: Rung, request: moq_net::track::Request) -> Resul
 /// resize + encode its frames group for group until demand goes away. The
 /// heavy lifting (subscription, decode) is shared with every other active rung
 /// of this source; only the per-rung resize and encode happen here.
-async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<(), Error> {
+///
+/// Reports whether the track is still open rather than finishing it: [`serve`]
+/// owns that, once the fetches in flight can no longer add a group.
+async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<Ended, Error> {
 	let demand = producer.demand();
+	let mut retire = rung.retire.clone();
+	// Set once the ladder retires this rung. The track is finished at the next
+	// group boundary rather than mid-group, so the last thing a subscriber gets
+	// is a complete group and then a clean end.
+	let mut retiring = false;
+
 	loop {
+		if retiring {
+			return Ok(Ended::Open);
+		}
+
 		tokio::select! {
 			used = demand.used() => if used.is_err() {
 				// The output track closed; nothing more to serve.
-				return Ok(());
+				return Ok(Ended::Closed);
 			},
 			err = rung.broadcast.closed() => {
 				// The source went away while idle; end the rung with it.
-				producer.abort(err)?;
-				return Ok(());
+				producer.clone().abort(err)?;
+				return Ok(Ended::Closed);
+			}
+			() = retire.fired() => {
+				// Retired while idle, which is the common case: the ladder is
+				// resized long before anyone asks for the rung it dropped.
+				retiring = true;
+				continue;
 			}
 		}
+
+		// Attach the meter here rather than at the first frame: it counts nothing
+		// until this pipeline encodes one, so a subscriber waiting on a stalled
+		// source is not billed for a session that produced nothing.
+		let active = rung.active.attach(&rung.info);
 
 		// One listener + encoder per demand session: rate control persists
 		// across groups, while every group still opens with a forced IDR.
 		// Dropping them on unused releases the shared decode (if last) and the
 		// encoder session until someone subscribes again.
 		let mut listener = rung.feed.listen();
-		let mut encoder = rung.encode()?;
+		// Built from the first frame: the encoder writes that frame's color space
+		// into the bitstream, so it cannot open before one has arrived. A keyframe
+		// asked for at a group boundary waits here until it exists.
+		let mut encoder: Option<moq_video::encode::Sink> = None;
+		let mut pending_keyframe = false;
 
 		// The output group currently being written, if the feed is mid-group.
 		let mut current: Option<moq_net::group::Producer> = None;
-		// Whether the next frame opens its output group (forced IDR).
-		let mut first = true;
 
 		'session: loop {
 			let item = tokio::select! {
 				item = listener.recv() => item,
 				_ = demand.unused() => {
-					if let Some(mut output) = current.take() {
+					if let Some(output) = current.take() {
 						// Signal downstream that the group is incomplete.
 						output.abort(moq_net::Error::Cancel)?;
 					}
 					break 'session;
 				}
+				() = retire.fired(), if !retiring => {
+					retiring = true;
+					// Mid-group: ride it out and end the track when it closes.
+					// Nothing new is opened, so this costs at most one group.
+					if current.is_none() {
+						break 'session;
+					}
+					continue;
+				}
 			};
 
 			match item {
 				Some(Item::Group(sequence)) => {
-					if let Some(mut output) = current.take() {
+					if retiring {
+						// The group we were riding out never ended, so it is
+						// incomplete however long we wait.
+						if let Some(output) = current.take() {
+							output.abort(moq_net::Error::Cancel)?;
+						}
+						break 'session;
+					}
+					// Empty the codec before opening the next group even though this one
+					// is being abandoned: a pipelined encoder still holding the previous
+					// group's tail would otherwise emit it into the new group, ahead of
+					// the keyframe requested just below.
+					if let Some(encoder) = &mut encoder {
+						encoder.flush().await?;
+					}
+					if let Some(output) = current.take() {
 						// A group boundary without an end: treat as incomplete.
 						output.abort(moq_net::Error::Cancel)?;
 					}
-					first = true;
+					// A subscriber has to be able to start at this group, so its first
+					// frame must be an IDR. The request waits for the next frame, so a
+					// rung that skips this group simply carries it forward.
+					match &mut encoder {
+						Some(encoder) => encoder.keyframe(),
+						None => pending_keyframe = true,
+					}
 					// Mirror the source sequence so fetches and rendition
 					// switches map 1:1.
 					let info = moq_net::group::Info { sequence };
@@ -164,47 +287,64 @@ async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<()
 					// recovering from a lag. Wait for the next boundary.
 					let Some(output) = &mut current else { continue };
 
-					let keyframe = first;
-					first = false;
-					// The feed decodes at the source's native size; size this
-					// rung's copy here. A GPU frame resizes on the GPU and feeds
-					// the encoder without touching the CPU.
-					let encoded = if frame.size == rung.info.size {
-						encoder.encode(&frame, keyframe)?
-					} else {
-						let scaled = frame.resize(rung.info.size)?;
-						encoder.encode(&scaled, keyframe)?
+					// The feed decodes at the source's native size; size this rung's copy
+					// here. Supported GPU paths feed the encoder without touching the
+					// CPU. The resize carries the source's color space across, which is
+					// why the encoder is opened from the scaled frame rather than from
+					// this rung's size.
+					let frame: Arc<moq_video::Frame> = match frame.size() == rung.info.size {
+						true => frame,
+						false => Arc::new(frame.resize_with(rung.info.size, &rung.resize)?),
 					};
-					let timestamp = frame.timestamp;
-					write(output, encoded.into_iter().map(|packet| (timestamp, packet)).collect())?;
+					let encoder = match &mut encoder {
+						Some(encoder) => encoder,
+						None => {
+							let mut opened = rung.encode(frame.surface.color()).await?;
+							if std::mem::take(&mut pending_keyframe) {
+								opened.keyframe();
+							}
+							encoder.insert(opened)
+						}
+					};
+					write(output, &active, encoder.encode(frame).await?)?;
 				}
 				Some(Item::End) => {
 					if let Some(mut output) = current.take() {
+						// The source group is complete, so this one has to be too: a
+						// hardware encoder is still holding its last frames.
+						if let Some(encoder) = &mut encoder {
+							write(&mut output, &active, encoder.flush().await?)?;
+						}
 						output.finish()?;
+					}
+					if retiring {
+						break 'session;
 					}
 				}
 				Some(Item::Lagged) => {
 					// Fell behind the feed: abandon the group and resume at the
 					// next boundary rather than stalling other rungs.
-					if let Some(mut output) = current.take() {
+					if let Some(output) = current.take() {
 						output.abort(moq_net::Error::Cancel)?;
+					}
+					if retiring {
+						break 'session;
 					}
 				}
 				Some(Item::Finished) => {
 					// The source track ended: the derivative ends with it.
-					if let Some(mut output) = current.take() {
+					if let Some(output) = current.take() {
 						output.abort(moq_net::Error::Cancel)?;
 					}
-					producer.finish()?;
-					return Ok(());
+					return Ok(Ended::Open);
 				}
 				None => {
 					// The feed died mid-stream (source or decode error).
-					if let Some(mut output) = current.take() {
+					if let Some(output) = current.take() {
 						let _ = output.abort(moq_net::Error::Cancel);
 					}
-					producer.abort(moq_net::Error::Cancel)?;
-					return Ok(());
+					producer.clone().abort(moq_net::Error::Cancel)?;
+					return Ok(Ended::Closed);
 				}
 			}
 		}
@@ -216,40 +356,120 @@ async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<()
 /// The fetch path: serve requests for specific (past) groups.
 ///
 /// Fetch tasks run under a local [`JoinSet`](tokio::task::JoinSet) rather than
-/// detached: when `serve` cancels this future (the live path ended, or the
-/// output track closed), dropping the set aborts every in-flight fetch, so none
-/// keep a source subscription or an encoder session alive past teardown. A
-/// semaphore bounds how many run at once.
-async fn fetches(rung: &Rung, dynamic: &moq_net::track::Dynamic) -> Result<(), Error> {
+/// detached. Retirement takes whatever the handler already had queued, closes
+/// admission by dropping it, and drains every group below the track's final
+/// sequence. Other teardown aborts them, so no source subscription or encoder
+/// session survives a failed track. A semaphore bounds how many run at once.
+///
+/// Owns the handler rather than borrowing it, since closing admission is
+/// dropping it.
+async fn fetches(
+	rung: &Rung,
+	dynamic: moq_net::track::Dynamic,
+	finishing: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Error> {
 	let limit = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES));
 	let mut tasks = tokio::task::JoinSet::new();
+	let mut retire = rung.retire.clone();
+	let mut retired = false;
 
 	loop {
 		// Reap finished fetches so the set doesn't grow without bound.
 		while tasks.try_join_next().is_some() {}
 
-		let Ok(request) = dynamic.requested_group().await else {
-			// The output track closed; nothing more to serve.
-			return Ok(());
+		// Take a slot before popping a request, so retirement never strands one in
+		// the handler while all slots are busy.
+		let permit = tokio::select! {
+			biased;
+			() = retire.fired() => {
+				retired = true;
+				break;
+			},
+			_ = finishing.wait_for(|finished| *finished) => break,
+			permit = limit.clone().acquire_owned() => permit.expect("the semaphore stays open"),
 		};
 
-		// Take a slot before spawning the transcode. Under a burst this blocks
-		// here, so further requests queue in the dynamic handler (backpressure)
-		// instead of spawning unbounded pipelines. The semaphore is never closed,
-		// so acquire only fails if we drop it first.
-		let Ok(permit) = limit.clone().acquire_owned().await else {
-			return Ok(());
+		let request = tokio::select! {
+			biased;
+			() = retire.fired() => {
+				retired = true;
+				break;
+			},
+			_ = finishing.wait_for(|finished| *finished) => break,
+			request = dynamic.requested_group() => match request {
+				Ok(request) => request,
+				// The output track closed; nothing more to serve.
+				Err(_) => break,
+			},
 		};
 
-		let rung = rung.clone();
-		tasks.spawn(async move {
-			let _permit = permit;
-			let sequence = request.sequence();
-			if let Err(err) = fetch(rung, request).await {
-				tracing::warn!(%err, sequence, "transcode fetch failed");
-			}
-		});
+		spawn_fetch(&mut tasks, rung.clone(), request, permit);
 	}
+
+	if retired {
+		// A consumer that asked for a group before retirement is already waiting on
+		// it, whether or not this loop had reached it yet: the request queues on the
+		// dynamic handler the moment the fetch is made. Take what is queued now, so
+		// dropping the handler below does not cancel a fetch that beat retirement.
+		//
+		// Taken in one pass, before waiting on anything, and then the handler is
+		// dropped. A consumer holding the retired track can keep fetching, and the
+		// handler admits a cache miss for as long as it is alive, so a drain that
+		// waited for a slot with it still open would keep taking those in too and
+		// the rung would never finish. Dropping it closes admission and releases
+		// whatever arrived after the pass; the requests already popped are held
+		// here, so they are unaffected.
+		let mut queued = Vec::new();
+		loop {
+			tokio::select! {
+				biased;
+				request = dynamic.requested_group() => match request {
+					Ok(request) => queued.push(request),
+					// The output track closed; nothing left to serve.
+					Err(_) => break,
+				},
+				// Nothing queued: everything that beat retirement is spoken for.
+				() = std::future::ready(()) => break,
+			}
+		}
+		drop(dynamic);
+
+		for request in queued {
+			let permit = limit.clone().acquire_owned().await.expect("the semaphore stays open");
+			spawn_fetch(&mut tasks, rung.clone(), request, permit);
+		}
+
+		// Finish every group the handler accepted, or its producer stays open and
+		// the fetch stalls forever. Nothing has declared the track's final sequence
+		// yet: `serve` does that only once this returns, which is what leaves
+		// every one of these groups writable.
+		while let Some(result) = tasks.join_next().await {
+			if let Err(err) = result {
+				tracing::warn!(%err, "transcode fetch task panicked");
+			}
+		}
+	} else {
+		// A closed or failed track has no result left to preserve.
+		tasks.shutdown().await;
+	}
+
+	Ok(())
+}
+
+/// Spawn one fetch, holding its concurrency slot for the life of the task.
+fn spawn_fetch(
+	tasks: &mut tokio::task::JoinSet<()>,
+	rung: Rung,
+	request: moq_net::track::GroupRequest,
+	permit: tokio::sync::OwnedSemaphorePermit,
+) {
+	tasks.spawn(async move {
+		let _permit = permit;
+		let sequence = request.sequence();
+		if let Err(err) = fetch(rung, request).await {
+			tracing::warn!(%err, sequence, "transcode fetch failed");
+		}
+	});
 }
 
 /// Transcode one specifically requested group, fetching it from the source.
@@ -270,7 +490,7 @@ async fn fetch(rung: Rung, request: moq_net::track::GroupRequest) -> Result<(), 
 
 	// A fresh pipeline per fetched group: groups are independently decodable,
 	// so the encoder starts clean at the group's keyframe.
-	let (pipeline, container) = match rung.pipeline().and_then(|p| rung.container().map(|c| (p, c))) {
+	let (pipeline, container) = match rung.pipeline().await.and_then(|p| rung.container().map(|c| (p, c))) {
 		Ok(built) => built,
 		Err(err) => {
 			request.reject(moq_net::Error::Cancel);
@@ -278,24 +498,29 @@ async fn fetch(rung: Rung, request: moq_net::track::GroupRequest) -> Result<(), 
 		}
 	};
 
-	let mut output = match request.accept(None) {
+	let output = match request.accept(None) {
 		Ok(output) => output,
 		Err(err) => return Err(err.into()),
 	};
-	transcode_group(pipeline, &container, &mut source, &mut output).await?;
+	// A fetch builds its own pipeline, so it is billable work even when the
+	// live path is idle. Reference counted, so overlapping the live session
+	// bills the rendition once rather than twice.
+	let active = rung.active.attach(&rung.info);
+	transcode_group(pipeline, &container, &mut source, output, &active).await?;
 	Ok(())
 }
 
 /// Transcode one fetched source group to completion into one output group,
-/// draining the encoder at the end. (The live path rides the shared feed
-/// instead; see [`live`].)
+/// draining the decoder and encoder at the end. (The live path rides the shared
+/// feed instead; see [`live`].)
 async fn transcode_group(
 	pipeline: Pipeline,
 	container: &moq_mux::catalog::hang::Container,
 	source: &mut moq_net::group::Consumer,
-	output: &mut moq_net::group::Producer,
+	mut output: moq_net::group::Producer,
+	active: &crate::active::Guard,
 ) -> Result<(), Error> {
-	match transcode_group_inner(pipeline, container, source, output).await {
+	match transcode_group_inner(pipeline, container, source, &mut output, active).await {
 		Ok(()) => {
 			output.finish()?;
 			Ok(())
@@ -312,19 +537,13 @@ async fn transcode_group_inner(
 	container: &moq_mux::catalog::hang::Container,
 	source: &mut moq_net::group::Consumer,
 	output: &mut moq_net::group::Producer,
+	active: &crate::active::Guard,
 ) -> Result<(), Error> {
 	let mut first = true;
-	// The latest presentation time seen, tracked so a one-shot group can stamp any
-	// packets the encoder still holds at the end. `None` until the first frame:
-	// `Timestamp` compares by raw value at a fixed scale, so there's no scale-neutral
-	// zero to seed it with (the source's scale isn't known until a frame arrives).
-	let mut last_timestamp: Option<moq_net::Timestamp> = None;
 
 	while let Some(frames) = container.read(source).await? {
 		for frame in frames {
 			let timestamp = frame.timestamp;
-			// All source frames share one scale, so this `max` never crosses scales.
-			last_timestamp = Some(last_timestamp.map_or(timestamp, |last| last.max(timestamp)));
 
 			// A group opens on a keyframe by construction, so the first frame is
 			// an IDR. The low-level `Container::read` the transcoder uses does not
@@ -336,89 +555,210 @@ async fn transcode_group_inner(
 			let keyframe = frame.keyframe || first;
 			first = false;
 
-			write(output, pipeline.process(&frame.payload, timestamp, keyframe)?)?;
+			write(
+				output,
+				active,
+				pipeline.process(frame.payload, timestamp, keyframe).await?,
+			)?;
 		}
 	}
 
-	if let Some(last_timestamp) = last_timestamp {
-		// One-shot group: drain whatever the encoder still buffers, stamping it with
-		// the last presentation time we saw. No frames read means nothing to drain.
-		write(output, pipeline.finish(last_timestamp)?)?;
-	}
+	// One-shot group: drain both codec stages. Each packet keeps the timestamp of
+	// the frame it was encoded from, so the tail stays in step.
+	write(output, active, pipeline.finish().await?)?;
 	Ok(())
 }
 
-/// Append encoded packets to the output group in the legacy hang framing.
-fn write(output: &mut moq_net::group::Producer, packets: Vec<(moq_net::Timestamp, Bytes)>) -> Result<(), Error> {
-	for (timestamp, payload) in packets {
-		let frame = hang::container::Frame { timestamp, payload };
-		frame.write_to(output)?;
-	}
-	Ok(())
+/// Append encoded frames to the output group in the legacy hang framing, metering
+/// what reached the track.
+///
+/// The frames written before a failure are banked anyway: they are on the group
+/// and a consumer may already have read them, so dropping them from the meters
+/// would understate the bill exactly when something went wrong.
+fn write(
+	output: &mut moq_net::group::Producer,
+	active: &crate::active::Guard,
+	encoded: Vec<moq_video::encode::Encoded>,
+) -> Result<(), Error> {
+	let mut frames = 0;
+	let mut bytes = 0;
+
+	let result: Result<(), Error> = (|| {
+		for encoded in encoded {
+			let size = encoded.payload.len() as u64;
+			let frame = hang::container::Frame {
+				timestamp: encoded.timestamp,
+				payload: encoded.payload,
+			};
+			frame.write_to(output)?;
+			frames += 1;
+			bytes += size;
+		}
+		Ok(())
+	})();
+
+	active.produced(frames, bytes);
+	result
 }
 
 /// Decode -> resize -> encode for one fetched group of one rung.
 ///
-/// The decoder is asked to emit frames at the rung's resolution
-/// (`decode::Config::resize`). A decoder with a hardware scaler (NVDEC) does,
-/// and its GPU frames feed the encoder in place: the NVDEC -> NVENC path never
-/// touches the CPU. Frames that come back at any other size (software decode,
-/// or a hardware decoder without a scaler) get `Frame::resize` instead.
+/// Unless CPU scaling is forced, the decoder is asked to emit frames at the
+/// rung's resolution (`decode::Config::resize`). A decoder with a hardware
+/// scaler (NVDEC) does, and its GPU frames feed the encoder in place: the NVDEC
+/// -> NVENC path never touches the CPU. Frames that come back at any other size
+/// get `Frame::resize_with` instead.
 struct Pipeline {
-	decoder: moq_video::decode::Decoder,
-	encoder: moq_video::encode::Encoder,
+	decoder: moq_video::decode::Sink,
+	/// Opened from the first decoded frame, whose color space it has to declare.
+	/// `None` until one arrives; a keyframe requested before then waits in
+	/// `pending_keyframe`.
+	encoder: Option<moq_video::encode::Sink>,
+	pending_keyframe: bool,
+	rung: Rung,
 	size: moq_video::Size,
 }
 
 impl Pipeline {
-	fn new(rung: &Rung) -> Result<Self, Error> {
+	async fn new(rung: &Rung) -> Result<Self, Error> {
 		let mut decode = moq_video::decode::Config::new();
 		decode.kind = rung.decoder.clone();
-		decode.resize = Some(rung.info.size);
-		let decoder = moq_video::decode::Decoder::new(&rung.config, &decode)?;
+		decode.resize = decoder_resize(rung.info.size, rung.resize.acceleration);
+		// A `Sink` for the same reason as the encoder above: a fetch task holds this
+		// pipeline across `Container::read`, so the codec must own its thread.
+		let decoder = moq_video::decode::Sink::open(&rung.config, &decode).await?;
 
 		Ok(Self {
 			decoder,
-			encoder: rung.encode()?,
+			encoder: None,
+			pending_keyframe: false,
+			rung: rung.clone(),
 			size: rung.info.size,
 		})
 	}
 
-	/// Transcode one container payload into zero or more encoded packets, each
-	/// paired with its presentation timestamp.
-	fn process(
+	/// Transcode one container payload into zero or more encoded frames, each
+	/// carrying the presentation time of the picture it came from.
+	async fn process(
 		&mut self,
-		payload: &Bytes,
+		payload: Bytes,
 		timestamp: moq_net::Timestamp,
 		keyframe: bool,
-	) -> Result<Vec<(moq_net::Timestamp, Bytes)>, Error> {
-		let mut packets = Vec::new();
-		for raw in self.decoder.decode(payload, timestamp, keyframe)? {
-			let raw_timestamp = raw.timestamp;
-			let encoded = if raw.size == self.size {
-				// Already at the rung size (the decoder scaled): feed the frame
-				// through as-is, keeping a GPU frame on the GPU.
-				self.encoder.encode(&raw, keyframe)?
-			} else {
-				self.encoder.encode(&raw.resize(self.size)?, keyframe)?
-			};
-			for packet in encoded {
-				packets.push((raw_timestamp, packet));
+	) -> Result<Vec<moq_video::encode::Encoded>, Error> {
+		// This group opens on an IDR. The encoder holds the request until a picture
+		// actually arrives, which matters because a decoder that buffers returns
+		// nothing for the access unit that asked for one.
+		if keyframe {
+			match &mut self.encoder {
+				Some(encoder) => encoder.keyframe(),
+				None => self.pending_keyframe = true,
 			}
 		}
-		Ok(packets)
+
+		let mut encoded = Vec::new();
+		for raw in self.decoder.decode(payload, timestamp, keyframe).await? {
+			encoded.extend(self.encode_frame(raw).await?);
+		}
+		Ok(encoded)
 	}
 
-	/// Drain the encoder, pairing any buffered packets with `timestamp`.
+	/// Resize and encode one decoded frame.
+	async fn encode_frame(&mut self, raw: moq_video::Frame) -> Result<Vec<moq_video::encode::Encoded>, Error> {
+		// Already at the rung size (the decoder scaled): feed the frame through
+		// as-is, keeping a GPU frame on the GPU.
+		let raw = match raw.size() == self.size {
+			true => raw,
+			false => raw.resize_with(self.size, &self.rung.resize)?,
+		};
+		if self.encoder.is_none() {
+			let mut opened = self.rung.encode(raw.surface.color()).await?;
+			if std::mem::take(&mut self.pending_keyframe) {
+				opened.keyframe();
+			}
+			self.encoder = Some(opened);
+		}
+		let encoder = self.encoder.as_mut().expect("just opened");
+		Ok(encoder.encode(raw).await?)
+	}
+
+	/// Drain the decoder and then the encoder, keeping every frame's timestamp.
 	///
-	/// Consumes the pipeline, since flushing the encoder consumes it: a one-shot
-	/// group's pipeline is done once drained.
-	fn finish(self, timestamp: moq_net::Timestamp) -> Result<Vec<(moq_net::Timestamp, Bytes)>, Error> {
-		Ok(self
-			.encoder
-			.finish()?
-			.into_iter()
-			.map(|packet| (timestamp, packet))
-			.collect())
+	/// Consumes the pipeline, since finishing the encoder consumes it: a one-shot
+	/// group's pipeline is done once both codec stages are drained.
+	async fn finish(mut self) -> Result<Vec<moq_video::encode::Encoded>, Error> {
+		let mut encoded = Vec::new();
+		for raw in self.decoder.flush().await? {
+			encoded.extend(self.encode_frame(raw).await?);
+		}
+
+		if let Some(encoder) = self.encoder {
+			encoded.extend(encoder.finish().await?);
+		}
+		Ok(encoded)
+	}
+}
+
+/// Let a hardware decoder scale only when the caller has not forced the CPU.
+fn decoder_resize(size: moq_video::Size, acceleration: moq_video::resize::Acceleration) -> Option<moq_video::Size> {
+	(acceleration != moq_video::resize::Acceleration::Cpu).then_some(size)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use moq_video::resize::Acceleration;
+
+	/// A fetched NVDEC group reaches `Frame::resize_with` at native size when
+	/// CPU scaling is forced, rather than being resized in the decoder first.
+	#[test]
+	fn forced_cpu_skips_the_decoder_scaler() {
+		let size = moq_video::Size::new(160, 120);
+
+		assert_eq!(decoder_resize(size, Acceleration::Cpu), None);
+		assert_eq!(decoder_resize(size, Acceleration::Auto), Some(size));
+		assert_eq!(decoder_resize(size, Acceleration::Gpu), Some(size));
+	}
+
+	/// A frame that reached the group is billable even when a later frame in the
+	/// same batch fails: it is on the track and a consumer may already have read
+	/// it, so the meters must not lose it with the error.
+	#[test]
+	fn write_banks_the_frames_that_reached_the_group() {
+		let rung = Resolved {
+			name: "video/120p".to_string(),
+			height: 120,
+			size: moq_video::Size::new(160, 120),
+			bitrate: 100_000,
+			framerate: 30,
+		};
+
+		let active = crate::active::Producer::default();
+		active.declare(std::slice::from_ref(&rung));
+		let mut cursor = active.consume();
+		let rendition = cursor.try_next().expect("ladder").rendition;
+
+		let mut broadcast = moq_net::broadcast::Info::default().produce();
+		let mut track = broadcast
+			.create_track("video/120p", hang::container::track_info())
+			.unwrap();
+		let mut group = track.create_group(moq_net::group::Info { sequence: 0 }).unwrap();
+		let guard = active.attach(&rung);
+
+		// The second frame cannot be expressed in the container's timescale, so it
+		// fails to write while the first is already on the group.
+		let good = moq_video::encode::Encoded::new(
+			Bytes::from_static(b"hello"),
+			moq_net::Timestamp::from_micros(0).unwrap(),
+		);
+		let bad = moq_video::encode::Encoded::new(
+			Bytes::from_static(b"world"),
+			moq_net::Timestamp::from_secs(1 << 60).unwrap(),
+		);
+
+		assert!(write(&mut group, &guard, vec![good, bad]).is_err());
+		assert_eq!(rendition.frames(), 1);
+		assert_eq!(rendition.bytes(), 5);
+		// One frame is still a start, so the rendition reads as encoding.
+		assert!(cursor.try_next().expect("edge").encoding);
 	}
 }

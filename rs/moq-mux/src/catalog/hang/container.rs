@@ -1,4 +1,4 @@
-use std::task::Poll;
+use std::task::{Poll, ready};
 
 use crate::container::{Container as ContainerTrait, Frame, fmp4, legacy, loc};
 
@@ -27,12 +27,35 @@ impl TryFrom<&hang::catalog::Container> for Container {
 			hang::catalog::Container::Legacy => Ok(Self::Legacy),
 			hang::catalog::Container::Cmaf { init, .. } => Ok(Self::Cmaf(fmp4::Wire::from_init(init)?)),
 			hang::catalog::Container::Loc => Ok(Self::Loc),
+			hang::catalog::Container::Unknown(unknown) => Err(crate::Error::unsupported_container(unknown)),
 		}
+	}
+}
+
+/// Whether a rendition's frames can be parsed by this build, logging the ones dropped.
+///
+/// The hang spec requires a consumer to ignore a rendition whose container `kind` it does not
+/// recognize, so filter on this instead of failing the entire broadcast.
+pub(crate) fn supported(rendition: &str, container: &hang::catalog::Container) -> bool {
+	match container {
+		hang::catalog::Container::Unknown(unknown) => {
+			tracing::warn!(rendition, kind = unknown.kind(), "ignoring unknown container");
+			false
+		}
+		_ => true,
 	}
 }
 
 impl ContainerTrait for Container {
 	type Error = crate::Error;
+
+	fn end(&self, frame: &Frame) -> Option<moq_net::Timestamp> {
+		match self {
+			Self::Legacy => legacy::Wire.end(frame),
+			Self::Cmaf(cmaf) => cmaf.end(frame),
+			Self::Loc => loc::Wire.end(frame),
+		}
+	}
 
 	fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
 		match self {
@@ -49,7 +72,7 @@ impl ContainerTrait for Container {
 	) -> Poll<Result<Option<Vec<Frame>>, Self::Error>> {
 		match self {
 			Self::Legacy => legacy::Wire.poll_read(group, waiter),
-			Self::Cmaf(cmaf) => cmaf.poll_read(group, waiter).map(|r| r.map_err(Into::into)),
+			Self::Cmaf(cmaf) => Poll::Ready(Ok(ready!(cmaf.poll_read(group, waiter))?)),
 			Self::Loc => loc::Wire.poll_read(group, waiter),
 		}
 	}

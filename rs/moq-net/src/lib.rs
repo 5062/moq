@@ -70,14 +70,24 @@
 //! run on any executor.
 
 #![warn(missing_docs)]
+// The browser transport is `!Send`, so on wasm the shared state behind these `Arc`s is
+// too and clippy suggests `Rc`. The same code is genuinely cross-thread on native, so
+// `Arc` stays and the lint is unactionable here.
+#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 
 mod client;
 mod coding;
 mod error;
+// Not part of the public API: compiled only for the crate's own tests and for the
+// `fuzz/` harness.
+#[cfg(any(test, feature = "fuzz"))]
+#[doc(hidden)]
+pub mod fuzz;
 mod ietf;
 mod lite;
 mod model;
 mod path;
+mod recv;
 mod server;
 mod session;
 mod setup;

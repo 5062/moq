@@ -9,6 +9,7 @@ use moq_mux::container::fmp4::Muxer;
 
 use super::playlist::{Segment, Snapshot};
 use super::segments;
+use super::upstream::Upstream;
 use crate::Result;
 
 /// Fallback advertised bitrates when the catalog doesn't carry one.
@@ -83,8 +84,7 @@ pub struct Rendition {
 	live: Arc<segments::Producer>,
 	/// The largest `EXT-X-TARGETDURATION` advertised so far, in seconds. Latched monotonically:
 	/// HLS forbids a live playlist's target duration from changing, so it never shrinks even
-	/// after a long segment evicts from the window. Read only by the serve path's `playlist`.
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
+	/// after a long segment evicts from the window.
 	target_duration: std::sync::atomic::AtomicU64,
 	/// The init segment, built on first request.
 	init: tokio::sync::Mutex<Option<Bytes>>,
@@ -103,16 +103,11 @@ impl Rendition {
 
 	/// Build a video rendition and spawn its timeline watcher. `None` if the catalog doesn't
 	/// advertise a timeline (fetch-on-demand needs one).
-	pub(crate) fn video(
-		name: String,
-		config: &VideoConfig,
-		source: &moq_mux::Source,
-		window: Duration,
-	) -> Option<Self> {
+	pub(crate) fn video(name: String, config: &VideoConfig, upstream: &Upstream, window: Duration) -> Option<Self> {
 		let section = config.timeline.clone()?;
-		let live = Arc::new(segments::Producer::new());
+		let live = Arc::new(segments::Producer::new(upstream.local(config.broadcast.as_ref())));
 		let watcher = spawn_watcher(
-			source.clone(),
+			upstream.clone(),
 			config.broadcast.clone(),
 			section.clone(),
 			live.clone(),
@@ -136,16 +131,11 @@ impl Rendition {
 
 	/// Build an audio rendition and spawn its timeline watcher. `None` if the catalog doesn't
 	/// advertise a timeline.
-	pub(crate) fn audio(
-		name: String,
-		config: &AudioConfig,
-		source: &moq_mux::Source,
-		window: Duration,
-	) -> Option<Self> {
+	pub(crate) fn audio(name: String, config: &AudioConfig, upstream: &Upstream, window: Duration) -> Option<Self> {
 		let section = config.timeline.clone()?;
-		let live = Arc::new(segments::Producer::new());
+		let live = Arc::new(segments::Producer::new(upstream.local(config.broadcast.as_ref())));
 		let watcher = spawn_watcher(
-			source.clone(),
+			upstream.clone(),
 			config.broadcast.clone(),
 			section.clone(),
 			live.clone(),
@@ -185,15 +175,28 @@ impl Rendition {
 		self.watcher.abort();
 	}
 
-	/// Resolve once the playlist is renderable ([`is_playable`](Self::is_playable)). Bounding
-	/// the wait is the caller's policy (the serve path wraps this in its own timeout).
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
-	pub(crate) async fn playable(&self) {
+	/// Resolve once the playlist is renderable, i.e. once [`media_playlist`](Self::media_playlist)
+	/// would return `Some`. Bounding the wait is the caller's policy (the serve path wraps this
+	/// in its own timeout).
+	pub async fn playable(&self) {
 		kio::wait(|waiter| self.live.poll_playable(waiter)).await;
 	}
 
+	/// Render this rendition's media playlist from the current timeline window, or `None` when
+	/// there is nothing to serve yet (no complete segment, and the broadcast has not ended) --
+	/// a playlist with no segments confuses players, so a server should treat `None` as "not
+	/// ready" rather than serve it.
+	///
+	/// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
+	/// appended to every child URL (the init map and each segment), so a stock player that does
+	/// not replay request headers still carries a credential on its follow-up requests. It is an
+	/// argument rather than a [`Config`](super::Config) field because one broadcaster fans out
+	/// to viewers holding different tokens.
+	pub fn media_playlist(&self, query: Option<&str>) -> Option<String> {
+		self.is_playable().then(|| super::render_media(&self.playlist(), query))
+	}
+
 	/// Render the media playlist from the current timeline window.
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
 	pub(crate) fn playlist(&self) -> Snapshot {
 		let window = self.live.window();
 
@@ -228,7 +231,6 @@ impl Rendition {
 
 	/// Whether the playlist has anything to serve yet (at least one complete segment, or the
 	/// broadcast already ended).
-	#[cfg_attr(not(feature = "server"), allow(dead_code))]
 	pub(crate) fn is_playable(&self) -> bool {
 		self.live.is_playable()
 	}
@@ -236,9 +238,9 @@ impl Rendition {
 	/// The wall-clock time of a media timestamp, when the timeline advertises an anchor.
 	pub(crate) fn wall_clock(&self, pts: moq_net::Timestamp) -> Option<SystemTime> {
 		let wall = self.section.wall?;
-		let timescale = moq_net::Timescale::new(self.section.timescale as u64).ok()?;
-		let units = wall as u128 + pts.as_scale(timescale);
-		let unix_ms = MOQ_EPOCH_UNIX_MILLIS as u128 + units * 1000 / timescale.as_u64() as u128;
+		let timescale = moq_net::Timescale::new(u64::from(self.section.timescale)).ok()?;
+		let units = u128::from(wall) + pts.as_scale(timescale);
+		let unix_ms = u128::from(MOQ_EPOCH_UNIX_MILLIS) + units * 1000 / u128::from(timescale.as_u64());
 		Some(SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(unix_ms).ok()?))
 	}
 
@@ -260,7 +262,7 @@ impl Rendition {
 	///
 	/// For inline-parameter-set codecs (no catalog `description`), the parameter sets are
 	/// resolved by fetching the newest complete segment's group first.
-	pub(crate) async fn init(&self) -> Result<Option<Bytes>> {
+	pub async fn init(&self) -> Result<Option<Bytes>> {
 		let mut cache = self.init.lock().await;
 		if let Some(bytes) = cache.as_ref() {
 			return Ok(Some(bytes.clone()));
@@ -279,11 +281,11 @@ impl Rendition {
 				let Some(track) = self.track() else {
 					return Ok(None);
 				};
-				let Some(mut group) = fetch(&track, sequence).await? else {
+				let Ok(mut group) = fetch(&track, sequence).await? else {
 					return Ok(None);
 				};
 				// A cache eviction mid-read leaves the init unbuildable for now, not an error.
-				if read_group(&mut muxer, &mut group).await?.is_none() {
+				if read_group(&mut muxer, &mut group).await?.is_err() {
 					return Ok(None);
 				}
 				let Some(bytes) = muxer.init()? else {
@@ -301,7 +303,7 @@ impl Rendition {
 	/// Fetches every group the segment covers (audio timelines skip groups, so a segment may span
 	/// several) and encodes them as a single CMAF fragment. `None` when the segment isn't in the
 	/// playlist window or its groups already left the relay cache.
-	pub(crate) async fn segment(&self, sequence: u64) -> Result<Option<Bytes>> {
+	pub async fn segment(&self, sequence: u64) -> Result<Option<Bytes>> {
 		let Some((start, end)) = self.live.segment_groups(sequence) else {
 			return Ok(None);
 		};
@@ -332,22 +334,32 @@ impl Rendition {
 		// many groups.
 		let mut frames = Vec::new();
 		for sequence in start..end {
-			let Some(mut group) = fetch(&track, sequence).await? else {
-				// A missing group: a bounded segment left the relay cache (serve nothing); the
-				// open-ended final segment simply ends at the last present group.
-				if bounded {
-					return Ok(None);
-				}
-				break;
+			let miss = match fetch(&track, sequence).await? {
+				Ok(mut group) => match read_group(&mut muxer, &mut group).await? {
+					Ok(mut group_frames) => {
+						frames.append(&mut group_frames);
+						continue;
+					}
+					// The group was dropped by the cache while we were reading it.
+					Err(err) => err,
+				},
+				Err(err) => err,
 			};
-			let Some(mut group_frames) = read_group(&mut muxer, &mut group).await? else {
-				// The group aged out of the cache mid-read.
-				if bounded {
-					return Ok(None);
-				}
+			// A missing group: a bounded segment cannot be served whole (serve nothing); the
+			// open-ended final segment simply ends at the last present group.
+			if !bounded {
 				break;
-			};
-			frames.append(&mut group_frames);
+			}
+			// The timeline still holds this segment's record, so something advertised it and
+			// a player is now being refused. Name the group and the error: which one it is
+			// separates a window bug from a cache one, and nothing recovers it afterwards.
+			tracing::warn!(
+				segment = start,
+				group = sequence,
+				err = %miss,
+				"abandoning an advertised segment: a group is unavailable"
+			);
+			return Ok(None);
 		}
 
 		if frames.is_empty() {
@@ -363,11 +375,15 @@ impl Drop for Rendition {
 	}
 }
 
-/// Fetch one group, mapping "no longer (or not yet) servable" to `None`.
-async fn fetch(track: &moq_net::track::Consumer, sequence: u64) -> Result<Option<moq_net::group::Consumer>> {
+/// Fetch one group, mapping "no longer (or not yet) servable" to the error that says so
+/// rather than a bare `None`: a caller abandoning a segment can only explain itself with it.
+async fn fetch(
+	track: &moq_net::track::Consumer,
+	sequence: u64,
+) -> Result<std::result::Result<moq_net::group::Consumer, moq_net::Error>> {
 	match track.fetch_group(sequence, None).await {
-		Ok(group) => Ok(Some(group)),
-		Err(err) if is_cache_miss(&err) => Ok(None),
+		Ok(group) => Ok(Ok(group)),
+		Err(err) if is_cache_miss(&err) => Ok(Err(err)),
 		Err(err) => Err(err.into()),
 	}
 }
@@ -378,44 +394,57 @@ async fn fetch(track: &moq_net::track::Consumer, sequence: u64) -> Result<Option
 async fn read_group(
 	muxer: &mut Muxer,
 	group: &mut moq_net::group::Consumer,
-) -> Result<Option<Vec<moq_mux::container::Frame>>> {
+) -> Result<std::result::Result<Vec<moq_mux::container::Frame>, moq_net::Error>> {
 	match muxer.read(group).await {
-		Ok(frames) => Ok(Some(frames)),
-		Err(err) if is_cache_miss_mux(&err) => Ok(None),
-		Err(err) => Err(err.into()),
+		Ok(frames) => Ok(Ok(frames)),
+		Err(err) => {
+			let miss = net_errors(&err).find(|err| is_cache_miss(err)).cloned();
+			match miss {
+				Some(miss) => Ok(Err(miss)),
+				None => Err(err.into()),
+			}
+		}
 	}
 }
 
 /// True if a moq-net error means the group left (or hasn't reached) the relay cache: a 404, not
 /// a 500.
+///
+/// Compares WIRE CODES rather than variants, because the same miss arrives in two shapes: a
+/// LOCAL cache answers with the named variant, while anything that crossed a session arrives as
+/// [`moq_net::Error::Remote`] carrying the raw code (`from_transport` decodes only code 0, back
+/// to `Cancel`). In a relay the publisher we FETCH from is always remote, so the remote shape is
+/// the common one and matching variants alone would classify it as a server error.
 fn is_cache_miss(err: &moq_net::Error) -> bool {
-	matches!(
-		err,
-		moq_net::Error::NotFound | moq_net::Error::Old | moq_net::Error::Evicted
-	)
+	let code = err.to_code();
+	code == moq_net::Error::NotFound.to_code()
+		|| code == moq_net::Error::Old.to_code()
+		|| code == moq_net::Error::Evicted.to_code()
 }
 
-/// [`is_cache_miss`] through the moq-mux error layers a group read surfaces (plain transport, or
-/// wrapped in a CMAF decode error).
-fn is_cache_miss_mux(err: &moq_mux::Error) -> bool {
-	match err {
-		moq_mux::Error::Moq(err) => is_cache_miss(err),
-		moq_mux::Error::Cmaf(moq_mux::container::fmp4::Error::Moq(err)) => is_cache_miss(err),
-		_ => false,
-	}
+/// [`is_cache_miss`] for a group read, which reaches us wrapped in whichever container the track
+/// uses: plain transport for a raw read, `Hang` for the legacy container (what the JS and native
+/// encoders publish), `Cmaf` for fMP4.
+///
+/// Walks the source chain rather than matching those wrappings, since missing one turns that
+/// container's evictions back into server errors while the rest 404, and `moq_mux::Error` is
+/// `#[non_exhaustive]`: a container added later would silently reintroduce the bug.
+fn net_errors(err: &moq_mux::Error) -> impl Iterator<Item = &moq_net::Error> {
+	std::iter::successors(Some(err as &(dyn std::error::Error + 'static)), |err| err.source())
+		.filter_map(|err| err.downcast_ref::<moq_net::Error>())
 }
 
-/// Spawn the per-rendition watcher: resolve the (possibly sibling) broadcast, subscribe to
-/// the timeline track, and feed records into the shared window.
+/// Spawn the per-rendition watcher: settle which broadcast serves this rendition, subscribe to
+/// the timeline track on it, and feed records into the shared window.
 fn spawn_watcher(
-	source: moq_mux::Source,
+	upstream: Upstream,
 	broadcast: Option<moq_net::PathRelativeOwned>,
 	section: Timeline,
 	live: Arc<segments::Producer>,
 	window: Duration,
 ) -> tokio::task::JoinHandle<()> {
 	tokio::spawn(async move {
-		match watch(source, broadcast, &section, &live, window).await {
+		match watch(upstream, broadcast, &section, &live, window).await {
 			// The timeline finished cleanly: the publisher is done, so its media groups are
 			// finalized and the last record can become a servable (ENDLIST) segment.
 			Ok(()) => live.end(),
@@ -433,19 +462,79 @@ fn spawn_watcher(
 }
 
 async fn watch(
-	source: moq_mux::Source,
+	upstream: Upstream,
 	broadcast: Option<moq_net::PathRelativeOwned>,
 	section: &Timeline,
 	live: &segments::Producer,
 	window: Duration,
 ) -> Result<()> {
-	let broadcast = source.resolve(broadcast.as_ref()).await?;
-	// Publish the resolved broadcast so segment requests can FETCH from it.
-	let _ = live.broadcast.set(broadcast.clone());
+	// A self-referencing rendition already has its broadcast (the catalog's own), so take it
+	// rather than asking the origin again: the timeline and the media it describes must come from
+	// the same broadcast the catalog did, and a same-path takeover in between would hand back a
+	// different one. Only a named sibling still needs resolving, which cannot happen at
+	// construction because `renditions::Producer::sync` runs synchronously under a write lock.
+	let broadcast = match live.broadcast.get() {
+		Some(broadcast) => broadcast.clone(),
+		None => {
+			let resolved = upstream.source.resolve(broadcast.as_ref()).await?;
+			let _ = live.broadcast.set(resolved.clone());
+			resolved
+		}
+	};
 
 	let mut timeline = moq_mux::timeline::Consumer::<()>::subscribe(&broadcast, section).await?;
-	while let Some(entry) = timeline.next().await.map_err(moq_mux::Error::from)? {
+	while let Some(entry) = timeline.next().await? {
 		live.push(entry, window);
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_cache_miss_that_crossed_a_session_is_still_a_cache_miss() {
+		// A miss must classify the same whichever shape it arrives in. The remote shape is the
+		// one a relay actually sees: it always FETCHes from a remote publisher, and moq-net
+		// surfaces every wire reset code as `Error::Remote(code)` (only code 0 maps back to a
+		// named variant, `Cancel`).
+		for local in [moq_net::Error::NotFound, moq_net::Error::Old, moq_net::Error::Evicted] {
+			assert!(is_cache_miss(&local), "{local:?} locally");
+			let remote = moq_net::Error::Remote(local.to_code());
+			assert!(is_cache_miss(&remote), "{local:?} over the wire ({remote:?})");
+		}
+	}
+
+	#[test]
+	fn a_real_failure_is_not_a_cache_miss() {
+		// The mapping must not swallow genuine errors into a 404, in either shape.
+		for err in [
+			moq_net::Error::Unauthorized,
+			moq_net::Error::ProtocolViolation,
+			moq_net::Error::Timeout,
+		] {
+			assert!(!is_cache_miss(&err), "{err:?} locally");
+			let remote = moq_net::Error::Remote(err.to_code());
+			assert!(!is_cache_miss(&remote), "{err:?} over the wire ({remote:?})");
+		}
+	}
+
+	#[test]
+	fn a_cache_miss_is_recognised_through_the_mux_error_layers() {
+		// A group read wraps the same miss differently per container, and every wrapping has to
+		// resolve to 404. `Hang` is the shape a real relay produces most, since it is what the
+		// legacy container (the JS and native encoders) surfaces.
+		let remote = moq_net::Error::Remote(moq_net::Error::NotFound.to_code());
+		assert!(net_errors(&moq_mux::Error::Moq(remote.clone())).any(is_cache_miss));
+		assert!(net_errors(&moq_mux::Error::Hang(hang::Error::Moq(remote.clone()))).any(is_cache_miss));
+		assert!(net_errors(&moq_mux::Error::Cmaf(moq_mux::container::fmp4::Error::Moq(remote))).any(is_cache_miss));
+
+		// A genuine failure stays a failure through the same wrappings, and an error carrying no
+		// transport error at all is never a miss.
+		let denied = moq_net::Error::Unauthorized;
+		assert!(!net_errors(&moq_mux::Error::Moq(denied.clone())).any(is_cache_miss));
+		assert!(!net_errors(&moq_mux::Error::Hang(hang::Error::Moq(denied))).any(is_cache_miss));
+		assert!(!net_errors(&moq_mux::Error::UnknownFormat("nope".to_string())).any(is_cache_miss));
+	}
 }

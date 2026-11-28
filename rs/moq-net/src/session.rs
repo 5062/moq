@@ -2,7 +2,7 @@ use std::{
 	future::Future,
 	pin::Pin,
 	sync::Arc,
-	task::{Context, Poll},
+	task::{Context, Poll, ready},
 	time::Duration,
 };
 
@@ -125,18 +125,23 @@ impl Session {
 /// On native, driving requires a tokio runtime with a time driver (timers go
 /// through `web_async::time`); see the crate-level Async docs.
 pub struct Driver {
+	state: DriverState,
+	// Retains the waiter across `Future` polls so its kio registrations stay live.
+	// Kept out of `DriverState` so the borrow `hold` hands back doesn't collide with
+	// the `&mut` that polling the state needs.
+	park: kio::Park,
+}
+
+/// Everything the driver polls, split from the park so the two borrow disjointly.
+struct DriverState {
 	protocol: MaybeSendBox<'static, Result<(), Error>>,
 	// Bandwidth sampling, polled alongside the protocol. Its completion never ends
 	// the driver: the protocol owns the teardown. `None` once finished (or when the
 	// transport reports no send-rate estimate), since a completed future must not be
 	// polled again.
 	maintenance: Option<MaybeSendBox<'static, ()>>,
-	// Cached so a poll after completion (e.g. after `wait_ready` consumed the
-	// result) doesn't re-poll a finished future.
+	// Cached so a poll after completion doesn't re-poll a finished future.
 	result: Option<Result<(), Error>>,
-	// Retains the previous poll's waiter so its kio registrations stay live until
-	// the next poll replaces it (same dance as `kio::wait`).
-	waiter: Option<kio::Waiter>,
 }
 
 impl Driver {
@@ -145,6 +150,12 @@ impl Driver {
 	/// The `poll_*` counterpart of `.await`ing the driver, for callers composing it
 	/// into their own [`kio`]-style poll functions.
 	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
+		self.state.poll(waiter)
+	}
+}
+
+impl DriverState {
+	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		if let Some(result) = &self.result {
 			return Poll::Ready(result.clone());
 		}
@@ -162,25 +173,6 @@ impl Driver {
 		self.maintenance = None;
 		Poll::Ready(result)
 	}
-
-	/// Drive the session until `ready` resolves, so `connect` can block on the
-	/// initial announce set.
-	///
-	/// A session that dies first still resolves `ready`: the connecting producers
-	/// live inside the driver, so its completion drops them (waking `ready`) and
-	/// releases the barrier. The error isn't lost, it's cached for whoever drives
-	/// the session next.
-	pub(super) async fn wait_ready(&mut self, ready: impl Future<Output = ()>) {
-		let mut ready = std::pin::pin!(ready);
-		kio::wait(|waiter| {
-			if waiter.poll_future(ready.as_mut()).is_ready() {
-				return Poll::Ready(());
-			}
-			let _ = self.poll(waiter);
-			Poll::Pending
-		})
-		.await
-	}
 }
 
 impl Future for Driver {
@@ -188,12 +180,10 @@ impl Future for Driver {
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
 		let this = &mut *self;
-		// Replacing drops the previous waiter, keeping this one live until the next
-		// poll so any kio registrations it made survive (see `kio::wait`).
-		let waiter = kio::Waiter::new(cx.waker().clone());
-		let result = this.poll(&waiter);
-		this.waiter = Some(waiter);
-		result
+		// Disjoint field borrows: `hold` borrows the park for as long as the waiter
+		// lives, while the state is polled through its own `&mut`.
+		let waiter = this.park.hold(cx);
+		this.state.poll(waiter)
 	}
 }
 
@@ -249,10 +239,12 @@ impl Session {
 			recv_bandwidth,
 		};
 		let driver = Driver {
-			protocol,
-			maintenance,
-			result: None,
-			waiter: None,
+			state: DriverState {
+				protocol,
+				maintenance,
+				result: None,
+			},
+			park: kio::Park::default(),
 		};
 
 		(session, driver)
@@ -318,11 +310,9 @@ impl<S: web_transport_trait::Session> SendBandwidth<S> {
 		loop {
 			match &mut self.mode {
 				SendBandwidthMode::Idle => {
-					match self.producer.poll_used(waiter) {
-						// A consumer appeared: sample immediately, then on the interval.
-						Poll::Ready(Ok(())) => {}
-						Poll::Ready(Err(_)) => return Poll::Ready(()),
-						Poll::Pending => return Poll::Pending,
+					// A consumer appeared: sample immediately, then on the interval.
+					if ready!(self.producer.poll_used(waiter)).is_err() {
+						return Poll::Ready(());
 					}
 					if self.sample().is_err() {
 						return Poll::Ready(());

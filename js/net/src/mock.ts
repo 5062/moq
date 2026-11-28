@@ -4,6 +4,9 @@
  * Creates paired client/server transports connected via TransformStreams.
  */
 
+import type { TransportStats } from "./connection/stats.ts";
+import type { SendStream } from "./stream.ts";
+
 // High watermark to prevent writes from blocking on backpressure.
 // Real WebTransport has kernel buffers; we simulate this with a large queue.
 const WRITABLE_STRATEGY: QueuingStrategy<Uint8Array> = { highWaterMark: 256 };
@@ -23,7 +26,8 @@ function newStream(): TransformStream<Uint8Array, Uint8Array> {
 	);
 }
 
-class MockTransport implements WebTransport {
+/** A fake {@link WebTransport} backed by TransformStreams, paired with a peer. */
+export class MockTransport implements WebTransport {
 	readonly protocol: string;
 	readonly ready: Promise<undefined>;
 	readonly closed: Promise<WebTransportCloseInfo>;
@@ -34,6 +38,14 @@ class MockTransport implements WebTransport {
 	readonly datagrams: WebTransportDatagramDuplexStream;
 	readonly congestionControl: WebTransportCongestionControl;
 	readonly reliability: string;
+
+	/**
+	 * Every outgoing stream this transport opened, in call order, split by stream kind. Each
+	 * carries a live {@link SendStream.sendOrder} (set when it opened, and by any later
+	 * re-rank), so a test can assert how the wire layer prioritized it. The mock always
+	 * delivers in creation order, so nothing else observes it.
+	 */
+	readonly sendStreams: { uni: SendStream[]; bidi: SendStream[] } = { uni: [], bidi: [] };
 
 	#closeResolve!: (info: WebTransportCloseInfo) => void;
 	#bidiController!: ReadableStreamDefaultController<WebTransportBidirectionalStream>;
@@ -139,9 +151,7 @@ class MockTransport implements WebTransport {
 		this.#peer = peer;
 	}
 
-	async createBidirectionalStream(
-		_options?: WebTransportSendStreamOptions,
-	): Promise<WebTransportBidirectionalStream> {
+	async createBidirectionalStream(options?: WebTransportSendStreamOptions): Promise<WebTransportBidirectionalStream> {
 		const peer = this.#peer;
 		if (!peer) throw new Error("no peer");
 
@@ -152,7 +162,7 @@ class MockTransport implements WebTransport {
 		// Local side: writes to c2s, reads from s2c
 		const local = {
 			readable: s2c.readable,
-			writable: c2s.writable,
+			writable: this.#sendStream(c2s.writable, this.sendStreams.bidi, options),
 		} as WebTransportBidirectionalStream;
 
 		// Peer side: writes to s2c, reads from c2s
@@ -170,11 +180,15 @@ class MockTransport implements WebTransport {
 		return local;
 	}
 
-	async createUnidirectionalStream(_options?: WebTransportSendStreamOptions): Promise<WritableStream<Uint8Array>> {
+	async createUnidirectionalStream(options?: WebTransportSendStreamOptions): Promise<WritableStream<Uint8Array>> {
 		const peer = this.#peer;
 		if (!peer) throw new Error("no peer");
 
 		const c2s = newStream();
+
+		// Record before handing the peer its end, so a peer that waits for the stream to arrive
+		// always finds it here.
+		const stream = this.#sendStream(c2s.writable, this.sendStreams.uni, options);
 
 		try {
 			peer.#uniController.enqueue(c2s.readable);
@@ -182,7 +196,20 @@ class MockTransport implements WebTransport {
 			// Peer closed
 		}
 
-		return c2s.writable;
+		return stream;
+	}
+
+	// Give a writable the send order it opened with and record it, so a test sees both that
+	// order and any later re-rank (which assigns the same property, as on a real send stream).
+	#sendStream(
+		writable: WritableStream<Uint8Array>,
+		log: SendStream[],
+		options?: WebTransportSendStreamOptions,
+	): SendStream {
+		const stream = writable as SendStream;
+		stream.sendOrder = options?.sendOrder;
+		log.push(stream);
+		return stream;
 	}
 
 	close(_closeInfo?: WebTransportCloseInfo): void {
@@ -227,9 +254,11 @@ class MockTransport implements WebTransport {
 		}
 	}
 
-	// biome-ignore lint/suspicious/noExplicitAny: WebTransportStats type not available in all TS libs
-	async getStats(): Promise<any> {
-		return {};
+	/** The snapshot {@link getStats} resolves with (default empty). */
+	stats: TransportStats = {};
+
+	async getStats(): Promise<TransportStats> {
+		return this.stats;
 	}
 }
 
@@ -249,6 +278,9 @@ export interface MockTransportOptions {
 
 	/** Whether the incoming datagram readable stream is exposed. */
 	datagramReadable?: boolean;
+
+	/** The snapshot `getStats()` resolves with on both transports (default empty). */
+	stats?: TransportStats;
 }
 
 /**
@@ -261,10 +293,15 @@ export interface MockTransportOptions {
 export function createMockTransportPair(
 	protocol = "",
 	options?: MockTransportOptions,
-): { client: WebTransport; server: WebTransport } {
+): { client: MockTransport; server: MockTransport } {
 	const datagrams = options?.datagrams ?? true;
 	const client = new MockTransport(protocol, datagrams, options?.datagramWritable, options?.datagramReadable);
 	const server = new MockTransport(protocol, datagrams, options?.datagramWritable, options?.datagramReadable);
+	if (options?.stats) {
+		// Copy per side so a test advancing one transport's counters doesn't move the other's.
+		client.stats = { ...options.stats };
+		server.stats = { ...options.stats };
+	}
 	client.setPeer(server);
 	server.setPeer(client);
 	return { client, server };

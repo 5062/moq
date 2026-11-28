@@ -9,6 +9,10 @@ on:
   push:
     tags:
       - "moq-ffi-v*"
+  # Dry-run: build everything, publish nothing. Nightly calls every release
+  # workflow this way so a broken build surfaces before the tag is cut.
+  workflow_call:
+  workflow_dispatch:
   pull_request:
     paths:
       - ".github/workflows/release-go-ffi.yml"
@@ -26,7 +30,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UNIFFI_BINDGEN_GO_TAG: v0.7.1+v0.31.0
+  # A fork until NordSecurity ships a uniffi 0.32 generator; see flake.nix.
+  # The revision is the commit behind v0.8.0+v0.32.0.
+  UNIFFI_BINDGEN_GO_REPO: https://github.com/kixelated/uniffi-bindgen-go
+  UNIFFI_BINDGEN_GO_REV: 4f79e52bd8f518e5fa4d7acff9e586aee21e12a0
 
 jobs:
   parse-version:
@@ -36,22 +43,13 @@ jobs:
       version: ${{ steps.parse.outputs.version }}
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
       - name: Parse version
         id: parse
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            CARGO_VERSION=$(grep '^version' rs/moq-ffi/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
-            echo "version=$CARGO_VERSION" >> "$GITHUB_OUTPUT"
-            echo "Using version from Cargo.toml (PR dry-run): $CARGO_VERSION"
-          else
-            .github/scripts/release.sh parse-version moq-ffi
-          fi
+        run: .github/scripts/release.sh parse-version moq-ffi
 
   build:
     name: Build moq-ffi (${{ matrix.target }})
@@ -66,17 +64,13 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-apple-darwin
-            # macos-latest is arm64; the Intel target needs an Intel runner or
-            # the .a is mis-built for the wrong arch.
-            os: macos-15-intel
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
@@ -86,7 +80,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
         with:
           # Don't let untrusted PR builds populate caches reused by trusted runs.
           save-if: ${{ github.event_name != 'pull_request' }}
@@ -95,7 +89,9 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          # g++ as well as gcc: moq-video's openh264 fallback is C++, and
+          # cc-rs looks for aarch64-linux-gnu-g++ by name.
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
       - name: Build
         shell: bash
@@ -121,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
@@ -129,16 +125,16 @@ jobs:
         uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
 
       - name: Rust cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
         with:
           # Don't let untrusted PR builds populate caches reused by trusted runs.
           save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Install uniffi-bindgen-go
         run: |
-          cargo install uniffi-bindgen-go \
-            --git https://github.com/NordSecurity/uniffi-bindgen-go \
-            --tag "$UNIFFI_BINDGEN_GO_TAG"
+          cargo install --locked uniffi-bindgen-go \
+            --git "$UNIFFI_BINDGEN_GO_REPO" \
+            --rev "$UNIFFI_BINDGEN_GO_REV"
 
       - name: Generate bindings
         env:
@@ -161,7 +157,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
@@ -225,10 +221,10 @@ jobs:
     name: Publish to Go module mirror
     needs: [package, parse-version]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push'
+    if: github.ref_type == 'tag'
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 
@@ -236,7 +232,7 @@ jobs:
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         id: token
         with:
-          app-id: ${{ secrets.APP_ID }}
+          client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: moq-dev
           repositories: moq-go-ffi
@@ -262,10 +258,10 @@ jobs:
     name: Publish dry-run
     needs: [package, parse-version]
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.ref_type != 'tag'
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
         with:
           persist-credentials: false
 

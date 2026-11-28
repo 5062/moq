@@ -4,9 +4,13 @@ on:
   push:
     tags:
       - "moq-cli-v*"
+  # Dry-run: build everything, publish nothing. Nightly calls every release
+  # workflow this way so a broken build surfaces before the tag is cut.
+  workflow_call:
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: moq-cli-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -31,7 +35,7 @@ jobs:
             rpm-arch: aarch64
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -52,32 +56,22 @@ jobs:
         shell: bash
         # Pin to glibc 2.34 so one binary covers Ubuntu 22.04+ (.deb)
         # and AlmaLinux/RHEL/Rocky 9+ (.rpm).
-        run: cargo zigbuild --release --target ${{ matrix.target }}.2.34 -p moq-cli
+        run: cargo zigbuild --locked --release --target ${{ matrix.target }}.2.34 -p moq-cli
 
-      - name: Package bare binary
-        shell: bash
-        run: |
-          # The crate is named moq-cli but its `[[bin]]` ships as `moq`.
-          version="${{ steps.parse.outputs.version }}"
-          target="${{ matrix.target }}"
-          name="moq-cli-v${version}-${target}"
-          mkdir -p dist
-          cp "target/${target}/release/moq" "dist/${name}"
-
-      - name: Package tarball (Homebrew)
+      - name: Package release assets
         shell: bash
         env:
           VERSION: ${{ steps.parse.outputs.version }}
           TARGET: ${{ matrix.target }}
         run: |
-          name="moq-cli-${VERSION}-${TARGET}"
-          mkdir -p "dist/${name}/bin"
-          cp "target/${TARGET}/release/moq" "dist/${name}/bin/moq"
-          cp LICENSE-MIT LICENSE-APACHE "dist/${name}/"
-          if [[ -f rs/moq-cli/README.md ]]; then
-            cp rs/moq-cli/README.md "dist/${name}/"
-          fi
-          (cd dist && tar -czvf "${name}.tar.gz" "${name}" && rm -rf "${name}")
+          ./rs/scripts/package-binary.sh \
+            --crate moq-cli \
+            --bin moq \
+            --binary "target/${TARGET}/release/moq" \
+            --bare \
+            --version "$VERSION" \
+            --target "$TARGET" \
+            --output dist
 
       - name: Package .deb (Ubuntu 22.04 toolchain)
         shell: bash
@@ -86,12 +80,8 @@ jobs:
           ARCH: ${{ matrix.deb-arch }}
           BINARY_PATH: target/${{ matrix.target }}/release/moq
         run: |
-          # nfpm doesn't expand ${VAR} in contents[].src or templating
-          # there either, so render the env vars in ourselves.
-          # shellcheck disable=SC2016  # envsubst varlist must be single-quoted
-          envsubst '$VERSION $ARCH $BINARY_PATH' \
-            < packaging/moq-cli/nfpm.yaml > /tmp/nfpm.yaml
-          nfpm pkg --packager deb --config /tmp/nfpm.yaml --target dist/
+          rs/scripts/package-nfpm.sh packaging/moq-cli/nfpm.yaml deb dist/
+          rs/scripts/package-nfpm.sh packaging/moq-cli/transition.yaml deb dist/
 
       - name: Package .rpm
         shell: bash
@@ -99,11 +89,7 @@ jobs:
           VERSION: ${{ steps.parse.outputs.version }}
           ARCH: ${{ matrix.rpm-arch }}
           BINARY_PATH: target/${{ matrix.target }}/release/moq
-        run: |
-          # shellcheck disable=SC2016  # envsubst varlist must be single-quoted
-          envsubst '$VERSION $ARCH $BINARY_PATH' \
-            < packaging/moq-cli/nfpm.yaml > /tmp/nfpm.yaml
-          nfpm pkg --packager rpm --config /tmp/nfpm.yaml --target dist/
+        run: rs/scripts/package-nfpm.sh packaging/moq-cli/nfpm.yaml rpm dist/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -119,17 +105,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Both Apple targets build on the Apple Silicon runner. The
-          # Determinate Nix installer dropped Intel macOS, so x86_64 is
-          # cross-compiled (Apple clang is multi-arch) and its smoke test
-          # runs under Rosetta. See rs/scripts/package-binary.sh.
-          - target: x86_64-apple-darwin
-            os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -137,13 +117,6 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@1d87d45818068401a10cf16bdc5f00b24994a83f # main
         with:
           determinate: false
-
-      # The cross build links system libs only, but its dyld smoke test must
-      # actually run the x86_64 binary on this arm host. Idempotent no-op when
-      # Rosetta is already present.
-      - name: Install Rosetta (x86_64 smoke test)
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: softwareupdate --install-rosetta --agree-to-license
 
       - name: Parse version
         id: parse
@@ -177,7 +150,7 @@ jobs:
           - target: x86_64-pc-windows-msvc
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -217,13 +190,14 @@ jobs:
   release:
     name: Release
     needs: [build, build-tarball-macos, build-windows]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: write
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false

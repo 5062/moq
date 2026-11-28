@@ -14,11 +14,11 @@
 //!
 //! Every request is served. To gate access, wrap [`Server::router`] in your own
 //! [`axum`] middleware. It runs before routing, so a rejected request never reaches
-//! the origin, but it also sees the raw request URI rather than the path parameters
-//! axum decodes for the handlers. The broadcast is the first segment, still
-//! percent-encoded: `/li%76e/master.m3u8` serves the broadcast `live`. Decode a
-//! segment before matching it against a policy, or a name can be encoded past the
-//! check.
+//! the origin, but it also sees the raw request URI rather than the path segments
+//! the server decodes. A broadcast occupies every segment before the HLS resource
+//! suffix, still percent-encoded: `/project/li%76e/master.m3u8` serves the broadcast
+//! `project/live`. Decode each segment before matching it against a policy, or a
+//! name can be encoded past the check.
 //!
 //! ```no_run
 //! use axum::http::StatusCode;
@@ -84,7 +84,7 @@ impl Server {
 	/// Get or create the [`Broadcaster`] for `name`, resolving the broadcast from
 	/// the relay (waiting briefly for its announcement). Returns `None` if the
 	/// broadcast never shows up.
-	pub(crate) async fn broadcaster(&self, name: &str) -> Option<Arc<Broadcaster>> {
+	pub async fn broadcaster(&self, name: &str) -> Option<Arc<Broadcaster>> {
 		{
 			let mut broadcasters = self.inner.broadcasters.lock().unwrap();
 			if let Some(existing) = broadcasters.get(name) {
@@ -196,9 +196,35 @@ mod tests {
 		assert_eq!(allowed.headers()[header::CACHE_CONTROL], "no-store");
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn router_matches_multisegment_broadcast_when_nested() {
+		use axum::body::Body;
+		use axum::extract::Request;
+		use axum::http::{StatusCode, header};
+		use tower::ServiceExt;
+
+		let origin = moq_net::Origin::random().produce();
+		let server = Server::new(origin.consume(), Config::default());
+		let app = Router::new().nest("/hls", server.router());
+
+		let response = app
+			.oneshot(
+				Request::builder()
+					.uri("/hls/project/live/master.m3u8")
+					.body(Body::empty())
+					.unwrap(),
+			)
+			.await
+			.unwrap();
+
+		assert_eq!(response.status(), StatusCode::NOT_FOUND);
+		// The handler adds no-store. Axum's unmatched-route 404 does not.
+		assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+	}
+
 	async fn closed_broadcaster() -> Arc<Broadcaster> {
 		let origin = moq_net::Origin::random().produce();
-		let producer = origin
+		let mut producer = origin
 			.create_broadcast("gone", moq_net::broadcast::Route::new().with_announce(true))
 			.expect("publish allowed");
 		settle().await;
@@ -240,7 +266,7 @@ mod tests {
 		let origin = moq_net::Origin::random().produce();
 		let server = Server::new(origin.consume(), Config::default());
 		let old = closed_broadcaster().await;
-		let new_producer = origin
+		let mut new_producer = origin
 			.create_broadcast("live", moq_net::broadcast::Route::new().with_announce(true))
 			.expect("publish allowed");
 		settle().await;

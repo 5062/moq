@@ -1,5 +1,6 @@
-import * as z from "zod/mini";
+import * as z from "@zod/mini";
 import { ContainerSchema } from "./container";
+import { hexSchema } from "./hex";
 import { u53Schema } from "./integers";
 import { RelativeBroadcastSchema } from "./path";
 import { TimelineSchema } from "./timeline";
@@ -12,7 +13,7 @@ const TrackSchema = z.object({
 /** Schema for a single video rendition's decoder config. Mirrors WebCodecs VideoDecoderConfig. */
 export const VideoConfigSchema = z.object({
 	// Optional reference to another broadcast that publishes this track, expressed
-	// relative to the broadcast that served this catalog (e.g. "../source").
+	// relative to the broadcast that served this catalog (e.g. "./source").
 	// If unset, the track lives in the same broadcast as the catalog.
 	broadcast: z.optional(RelativeBroadcastSchema),
 
@@ -25,7 +26,7 @@ export const VideoConfigSchema = z.object({
 	// The description is used for some codecs.
 	// If provided, we can initialize the decoder based on the catalog alone.
 	// Otherwise, the initialization information is (repeated) before each key-frame.
-	description: z.optional(z.string()), // hex encoded TODO use base64
+	description: z.optional(hexSchema),
 
 	// The width and height of the video in pixels.
 	// NOTE: formats that don't use a description can adjust these values in-band.
@@ -44,6 +45,10 @@ export const VideoConfigSchema = z.object({
 	// The bitrate of the video in bits per second
 	// TODO: Support up to Number.MAX_SAFE_INTEGER
 	bitrate: z.optional(u53Schema),
+
+	// Whether the publisher recommends temporarily avoiding this rendition.
+	// The track remains available and may still be selected as a fallback.
+	stalled: z.optional(z.boolean()),
 
 	// If true, the decoder will optimize for latency.
 	// Default: true

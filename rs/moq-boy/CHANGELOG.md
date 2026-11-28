@@ -7,6 +7,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.16](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.15...moq-boy-v0.4.16) - 2026-09-17
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.15](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.14...moq-boy-v0.4.15) - 2026-09-13
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.14](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.13...moq-boy-v0.4.14) - 2026-09-09
+
+### Added
+
+- *(audio,video)* compile the device, render, and VAAPI code by default ([#3353](https://github.com/moq-dev/moq/pull/3353))
+
+### Fixed
+
+- *(moq-native)* stop logging credentials in relay URLs and RTMP stream keys ([#3379](https://github.com/moq-dev/moq/pull/3379))
+
+## [0.4.13](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.12...moq-boy-v0.4.13) - 2026-09-02
+
+### Added
+
+- *(moq-audio)* expose Opus DTX classification ([#3238](https://github.com/moq-dev/moq/pull/3238))
+
+## [0.4.12](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.11...moq-boy-v0.4.12) - 2026-09-01
+
+### Other
+
+- *(rs)* point shared dependencies at [workspace.dependencies] ([#3098](https://github.com/moq-dev/moq/pull/3098))
+
+## [0.4.11](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.10...moq-boy-v0.4.11) - 2026-08-26
+
+### Other
+
+- updated the following local packages: moq-net, moq-mux, moq-native, moq-video, hang, moq-json, moq-audio
+
+## [0.4.10](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.9...moq-boy-v0.4.10) - 2026-08-24
+
+### Other
+
+- updated the following local packages: moq-audio, moq-video, moq-json
+
+## [0.4.9](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.8...moq-boy-v0.4.9) - 2026-08-20
+
+### Added
+
+- *(video)* give the bindings the NVIDIA codecs, and warn when Auto falls to software ([#2950](https://github.com/moq-dev/moq/pull/2950))
+
+## [0.4.8](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.7...moq-boy-v0.4.8) - 2026-08-14
+
+### Other
+
+- updated the following local packages: moq-video
+
+## [0.4.7](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.6...moq-boy-v0.4.7) - 2026-08-13
+
+### Added
+
+- *(moq-video)* advertise the catalog rendition before the first keyframe ([#2768](https://github.com/moq-dev/moq/pull/2768))
+
+### Other
+
+- *(deps)* bump cargo group and support mp4-atom 0.15 ([#2728](https://github.com/moq-dev/moq/pull/2728))
+
+## [0.4.6](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.5...moq-boy-v0.4.6) - 2026-08-07
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.5](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.4...moq-boy-v0.4.5) - 2026-08-06
+
+### Fixed
+
+- *(libmoq)* unbreak the Linux C link list, and make VAAPI opt-in ([#2669](https://github.com/moq-dev/moq/pull/2669))
+
+## [0.4.4](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.3...moq-boy-v0.4.4) - 2026-08-05
+
+### Other
+
+- updated the following local packages: moq-json, moq-video
+
+## [0.4.3](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.2...moq-boy-v0.4.3) - 2026-08-03
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.2](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.1...moq-boy-v0.4.2) - 2026-07-29
+
+### Fixed
+
+- *(moq-boy,moq-native)* dial the relay via --client-connect again ([#2551](https://github.com/moq-dev/moq/pull/2551))
+
+## [0.4.1](https://github.com/moq-dev/moq/compare/moq-boy-v0.4.0...moq-boy-v0.4.1) - 2026-07-27
+
+### Other
+
+- updated the following local packages: moq-json, moq-audio
+
+## [0.4.0](https://github.com/moq-dev/moq/compare/moq-boy-v0.3.2...moq-boy-v0.4.0) - 2026-07-25
+
+### Other
+
+- *(moq-video)* [**breaking**] one raw Frame type, and carry timestamps through encode ([#2503](https://github.com/moq-dev/moq/pull/2503))
+
+## [0.3.2](https://github.com/moq-dev/moq/compare/moq-boy-v0.3.1...moq-boy-v0.3.2) - 2026-07-24
+
+### Added
+
+- *(moq-mux,moq-boy)* mark discontinuities, and never time a sample across one ([#2475](https://github.com/moq-dev/moq/pull/2475))
+
+## [0.3.1](https://github.com/moq-dev/moq/compare/moq-boy-v0.3.0...moq-boy-v0.3.1) - 2026-07-23
+
+### Other
+
+- *(rust)* pin the toolchain and correct the MSRV claims ([#2462](https://github.com/moq-dev/moq/pull/2462))
+
+## [0.3.0](https://github.com/moq-dev/moq/compare/moq-boy-v0.2.28...moq-boy-v0.3.0) - 2026-07-22
+
+### Other
+
+- *(net)* [**breaking**] route everything through create_broadcast, gate announce on Route.live ([#2396](https://github.com/moq-dev/moq/pull/2396))
+- Merge branch 'main' into dev
+
 ## [0.2.28](https://github.com/moq-dev/moq/compare/moq-boy-v0.2.27...moq-boy-v0.2.28) - 2026-07-18
 
 ### Other

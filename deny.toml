@@ -23,8 +23,15 @@ ignore = [
     "RUSTSEC-2024-0320",
 
     # gstreamer 0.23 pulls paste (proc-macro). gstreamer 0.25 drops it but
-    # requires Rust 1.92; workspace MSRV is 1.85. Build-time only.
+    # needs Rust 1.92, above the 1.91 workspace MSRV. Build-time only.
     "RUSTSEC-2024-0436",
+
+    # ttf-parser is unmaintained, with no upgrade available. Reachable only via
+    # winit -> sctk-adwaita -> ab_glyph, which parses the system font used to
+    # draw Wayland client-side decorations for `moq play`. Dropping winit's
+    # `wayland-csd-adwaita` feature would remove it, at the cost of a titlebar
+    # on GNOME. Awaits sctk-adwaita migrating to skrifa.
+    "RUSTSEC-2026-0192",
 
 ]
 
@@ -42,6 +49,8 @@ allow = [
     "ISC",
     "MIT",
     "MPL-2.0",
+    # libfuzzer-sys vendors LLVM's libFuzzer harness, which is NCSA licensed.
+    "NCSA",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",

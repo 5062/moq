@@ -13,8 +13,12 @@
 //! openh264; H.265 has no software fallback, so it simply has no decoder.
 //!
 //! Each Annex-B access unit goes in as an `IMFSample`; decoded NV12 comes back as
-//! a GPU texture (the DXVA decoder owns the output pool) that we download and
-//! deinterleave to packed I420.
+//! a GPU texture, which we blit into one of our own and hand out as
+//! [`Surface::Texture`] so the picture stays on the GPU for a renderer or a
+//! re-encode. It is downloaded to I420 only when a consumer asks. The blit is
+//! what makes the frame ours rather than a slot in the decoder's pool; see
+//! [`Texture::copy_from_sample`] for why a decoded picture can't just be handed
+//! out.
 //!
 //! The MFT learns the picture size from the bitstream, so unlike the encoder we
 //! don't know the dimensions up front: only after feeding the first access unit
@@ -24,29 +28,31 @@
 //! Used only from the one decode task (the consumer's `read` loop), so the COM
 //! handles are wrapped in a thread-confined `Send` type.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr;
 
 use bytes::Bytes;
 use moq_net::Timestamp;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
 	IMF2DBuffer, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES,
 	MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
-	MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-	MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+	MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MFCreateMediaType, MFCreateMemoryBuffer,
+	MFCreateSample, MFMediaType_Video, MFOffset, MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_DECODER,
+	MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
 	MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-	MFVideoFormat_NV12,
+	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264,
+	MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
 use windows::core::{GUID, Interface};
 
-use super::{Backend, Codec, Config, Decoded};
-use crate::Error;
+use super::{Backend, Codec, Config};
 use crate::frame::d3d11::Texture;
-use crate::frame::{Frame, I420};
+use crate::frame::{I420, Surface};
 use crate::mf::{ComGuard, create_d3d_device, mf_err, unpack_2x32};
+use crate::{Error, Frame};
 
 pub(crate) const NAME: &str = "mediafoundation";
 
@@ -56,6 +62,10 @@ pub(crate) const NAME: &str = "mediafoundation";
 /// 30fps tick.
 const HNS_PER_SEC: i64 = 10_000_000;
 const NOMINAL_FPS: i64 = 30;
+/// Maximum timestamps retained while accepted access units produce no picture.
+/// H.264 and H.265 decoded-picture buffers are smaller than this for the
+/// supported profiles, so anything older can no longer be a valid reorder.
+const MAX_PENDING: usize = 32;
 
 pub(crate) struct MediaFoundation {
 	transform: IMFTransform,
@@ -77,6 +87,12 @@ pub(crate) struct MediaFoundation {
 	/// Output buffer size to allocate when `provides_samples` is false.
 	output_size: u32,
 	sample_index: i64,
+	/// Container timestamps paired with the synthetic sample times fed to the MFT.
+	pending: VecDeque<(i64, Timestamp)>,
+	/// Last output timestamp, used only if the MFT emits an unmatched sample.
+	last_timestamp: Option<Timestamp>,
+	/// Mark the first accepted sample after a drain as a new stream epoch.
+	discontinuity: bool,
 	/// Kept alive for the MFT's lifetime; the MFT holds its own ref but we own the
 	/// pairing. Drops before `_com`.
 	_manager: IMFDXGIDeviceManager,
@@ -112,10 +128,8 @@ impl MediaFoundation {
 				.map_err(|e| mf_err("set D3D manager", e))?;
 		}
 
-		// Disable the decoder's output-reorder buffer so each access unit produces
-		// its frame right away. Our streams carry no B-frames, so this adds no
-		// latency and avoids holding frames until an end-of-stream drain (which the
-		// per-access-unit `Backend` interface never signals).
+		// Ask the decoder to minimize its reorder delay. This is advisory, so stream
+		// boundaries still perform the explicit Media Foundation drain sequence.
 		let attrs = unsafe { transform.GetAttributes().map_err(|e| mf_err("MFT GetAttributes", e))? };
 		unsafe {
 			let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -131,6 +145,9 @@ impl MediaFoundation {
 			provides_samples: false,
 			output_size: 0,
 			sample_index: 0,
+			pending: VecDeque::new(),
+			last_timestamp: None,
+			discontinuity: false,
 			_manager: manager,
 			_com: com,
 		};
@@ -198,13 +215,30 @@ impl MediaFoundation {
 		}
 	}
 
+	/// The size the pictures we hand out are: the display aperture where the stream
+	/// declares one, and the coded size otherwise.
+	///
+	/// `MF_MT_FRAME_SIZE` is the coded size, which is whole macroblocks: a 1080p
+	/// stream codes as 1088 rows and a 180-row one as 192. Those extra rows are
+	/// padding the encoder invented, not picture, and the stream says so in its
+	/// display aperture.
 	fn read_frame_size(&mut self, media: &IMFMediaType) -> Result<(), Error> {
 		let packed = unsafe {
 			media
 				.GetUINT64(&MF_MT_FRAME_SIZE)
 				.map_err(|e| mf_err("frame size", e))?
 		};
-		let (width, height) = unpack_2x32(packed);
+		let (coded_width, coded_height) = unpack_2x32(packed);
+		// Clamped to what the decoder actually allocated, because the aperture comes
+		// from the stream and the stream comes off the network. A larger one would
+		// put the GPU copy's source region outside the decoder's texture, and
+		// `CopySubresourceRegion` returns no status: the frame would report the
+		// oversized dimensions over a texture nothing ever wrote.
+		let (width, height) = match display_aperture(media) {
+			Some((width, height)) => (width.min(coded_width), height.min(coded_height)),
+			None => (coded_width, coded_height),
+		};
+
 		// I420 chroma is 2x2 subsampled, so the download needs even dimensions.
 		if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
 			return Err(Error::Codec(anyhow::anyhow!(
@@ -255,7 +289,7 @@ impl MediaFoundation {
 			sample.AddBuffer(&buffer).map_err(|e| mf_err("AddBuffer", e))?;
 			let tick = HNS_PER_SEC / NOMINAL_FPS;
 			sample
-				.SetSampleTime(self.sample_index * tick)
+				.SetSampleTime(self.sample_time())
 				.map_err(|e| mf_err("SetSampleTime", e))?;
 			sample
 				.SetSampleDuration(tick)
@@ -264,21 +298,33 @@ impl MediaFoundation {
 		Ok(sample)
 	}
 
+	/// Synthetic Media Foundation timestamp for the next input sample.
+	fn sample_time(&self) -> i64 {
+		self.sample_index * (HNS_PER_SEC / NOMINAL_FPS)
+	}
+
 	/// Pull every frame the MFT has ready, stopping when it asks for more input.
 	/// No-op until the output type is configured (the decoder rejects
 	/// `ProcessOutput` before then).
-	fn drain_output(&mut self, out: &mut Vec<I420>) -> Result<(), Error> {
+	///
+	/// Reports whether the decoder got anywhere, which is not the same as whether
+	/// it handed back a picture: renegotiating the output type is progress too, and
+	/// it produces no frame.
+	fn drain_output(&mut self, out: &mut Vec<Frame>) -> Result<bool, Error> {
 		if !self.output_configured {
-			return Ok(());
+			return Ok(false);
 		}
-		while self.process_output(out)? {}
-		Ok(())
+		let mut progressed = false;
+		while self.process_output(out)? {
+			progressed = true;
+		}
+		Ok(progressed)
 	}
 
 	/// One `ProcessOutput`. Returns `true` if it produced a frame or handled a
 	/// stream change (so the caller keeps draining), `false` on
 	/// `MF_E_TRANSFORM_NEED_MORE_INPUT` (the decoder wants the next access unit).
-	fn process_output(&mut self, out: &mut Vec<I420>) -> Result<bool, Error> {
+	fn process_output(&mut self, out: &mut Vec<Frame>) -> Result<bool, Error> {
 		// In DXVA mode the MFT provides its own texture-backed sample, so we pass a
 		// null slot; otherwise we hand it a system-memory buffer to fill.
 		let provided = if self.provides_samples {
@@ -305,7 +351,9 @@ impl MediaFoundation {
 		match result {
 			Ok(()) => {
 				if let Some(sample) = sample {
-					out.push(self.sample_to_i420(&sample)?);
+					let sample_time = unsafe { sample.GetSampleTime() }.ok();
+					let surface = self.sample_to_surface(&sample)?;
+					out.push(Frame::new(surface, self.take_timestamp(sample_time)));
 				}
 				Ok(true)
 			}
@@ -318,25 +366,42 @@ impl MediaFoundation {
 		}
 	}
 
-	/// Download a decoded NV12 output sample to packed I420. The DXVA path hands
-	/// back a GPU texture (reusing the capture staging-copy); a system-memory
-	/// fallback deinterleaves the contiguous NV12 directly.
-	fn sample_to_i420(&self, sample: &IMFSample) -> Result<I420, Error> {
+	/// Pair an output sample back to the container timestamp of its input.
+	fn take_timestamp(&mut self, sample_time: Option<i64>) -> Timestamp {
+		let found = sample_time.and_then(|time| self.pending.iter().position(|(fed, _)| *fed == time));
+		let matched = match found {
+			Some(index) => self.pending.remove(index),
+			None => {
+				let oldest = self.pending.pop_front();
+				if oldest.is_some() {
+					tracing::debug!(?sample_time, "decoder output did not match a fed sample time");
+				}
+				oldest
+			}
+		};
+
+		match matched {
+			Some((_, timestamp)) => {
+				self.last_timestamp = Some(timestamp);
+				timestamp
+			}
+			None => {
+				tracing::warn!("decoder produced output with no access unit outstanding");
+				self.last_timestamp.unwrap_or(Timestamp::ZERO)
+			}
+		}
+	}
+
+	/// Wrap a decoded output sample as a [`Surface`]. The DXVA path keeps the
+	/// picture on the GPU, blitting it out of the decoder's pool into a texture of
+	/// ours; a system-memory fallback deinterleaves the contiguous NV12 to packed
+	/// I420.
+	fn sample_to_surface(&self, sample: &IMFSample) -> Result<Surface, Error> {
 		let buffer = unsafe { sample.GetBufferByIndex(0).map_err(|e| mf_err("get output buffer", e))? };
 
-		if let Ok(dxgi) = buffer.cast::<IMFDXGIBuffer>() {
-			// GetResource returns a fresh ref (`AddRef`) we take ownership of.
-			let mut raw: *mut c_void = ptr::null_mut();
-			unsafe {
-				dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
-					.map_err(|e| mf_err("get DXGI resource", e))?;
-			}
-			let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
-			let subresource = unsafe {
-				dxgi.GetSubresourceIndex()
-					.map_err(|e| mf_err("get subresource index", e))?
-			};
-			return Texture::new(self.device.clone(), texture, subresource, self.width, self.height).download_i420();
+		if buffer.cast::<IMFDXGIBuffer>().is_ok() {
+			let texture = Texture::copy_from_sample(&self.device, sample, self.width, self.height)?;
+			return Ok(Surface::Texture(texture));
 		}
 
 		// System-memory NV12: prefer the 2D copy (strips per-row stride padding).
@@ -354,26 +419,45 @@ impl MediaFoundation {
 				.ContiguousCopyTo(&mut nv12)
 				.map_err(|e| mf_err("contiguous copy", e))?;
 		}
-		I420::from_nv12(&nv12, self.width, self.height)
+		Ok(Surface::I420(I420::from_nv12(&nv12, self.width, self.height)?))
 	}
 }
 
 impl Backend for MediaFoundation {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<Vec<Decoded>, Error> {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<Vec<Frame>, Error> {
 		let mut out = Vec::new();
 
 		let sample = self.build_sample(&access_unit)?;
+		if self.discontinuity {
+			unsafe { sample.SetUINT32(&MFSampleExtension_Discontinuity, 1) }
+				.map_err(|e| mf_err("mark discontinuity", e))?;
+		}
 		// The decoder accepts one access unit at a time. If it's still holding
 		// output it returns NOTACCEPTING; drain that, then the input goes in.
 		loop {
 			match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
 				Ok(()) => break,
 				Err(e) if e.code() == MF_E_NOTACCEPTING => {
-					self.drain_output(&mut out)?;
+					// A drain that gets nowhere means the MFT will not take this access
+					// unit and has nothing to hand back either, so retrying can only
+					// spin. Report it instead of hanging the decode task.
+					//
+					// Progress, not frames: a stream that changes resolution mid-track
+					// renegotiates the output type here and produces no picture doing
+					// it, and that is exactly the case where feeding the same access
+					// unit again is the right move.
+					if !self.drain_output(&mut out)? {
+						return Err(Error::Codec(anyhow::anyhow!(
+							"decoder rejected the access unit with no output to drain"
+						)));
+					}
 				}
 				Err(e) => return Err(mf_err("ProcessInput", e)),
 			}
 		}
+		self.discontinuity = false;
+		let sample_time = self.sample_time();
+		remember_timestamp(&mut self.pending, sample_time, timestamp);
 		self.sample_index += 1;
 
 		// The decoder only reports the picture size once it has parsed the first
@@ -384,20 +468,68 @@ impl Backend for MediaFoundation {
 		}
 
 		self.drain_output(&mut out)?;
-		// The synchronous MFT drains within the call, so every output frame
-		// belongs to the access unit just submitted.
-		Ok(out
-			.into_iter()
-			.map(|i420| Decoded {
-				timestamp,
-				frame: Frame::I420(i420),
-			})
-			.collect())
+		Ok(out)
+	}
+
+	fn flush(&mut self) -> Result<Vec<Frame>, Error> {
+		let mut out = Vec::new();
+		if self.output_configured {
+			unsafe {
+				self.transform
+					.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+					.map_err(|e| mf_err("drain", e))?;
+			}
+			self.drain_output(&mut out)?;
+			// A synchronous MFT may accept input immediately after NEED_MORE_INPUT.
+			// START_OF_STREAM is still useful to implementations that track the
+			// notification, but it is optional for this MFT category.
+			unsafe {
+				let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+			}
+		}
+		self.pending.clear();
+		self.discontinuity = true;
+		Ok(out)
 	}
 
 	fn name(&self) -> &str {
 		NAME
 	}
+}
+
+/// Remember which container timestamp belongs to an accepted sample while
+/// bounding streams whose pictures are repeatedly dropped.
+fn remember_timestamp(pending: &mut VecDeque<(i64, Timestamp)>, sample_time: i64, timestamp: Timestamp) {
+	pending.push_back((sample_time, timestamp));
+	while pending.len() > MAX_PENDING {
+		pending.pop_front();
+	}
+}
+
+/// The picture region of a decoder output type, from its minimum display
+/// aperture: the part of the coded frame that is actually the image.
+///
+/// `None` when the stream declares none, and when it puts the picture at an
+/// offset rather than the top left. Nothing produces the latter in practice (the
+/// cropping that turns 1088 coded rows into 1080 trims the bottom), and taking
+/// the whole coded frame keeps the picture inside it rather than sliding it.
+fn display_aperture(media: &IMFMediaType) -> Option<(u32, u32)> {
+	let mut area = MFVideoArea::default();
+	// SAFETY: the attribute is a blob of exactly this struct, and the slice
+	// covers the value we are filling in.
+	let bytes =
+		unsafe { std::slice::from_raw_parts_mut(std::ptr::from_mut(&mut area).cast::<u8>(), size_of::<MFVideoArea>()) };
+	unsafe { media.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, None) }.ok()?;
+
+	// A 16.16 fixed-point offset; anything but zero means the picture starts
+	// somewhere we do not crop to.
+	let origin = |offset: MFOffset| offset.value == 0 && offset.fract == 0;
+	if !origin(area.OffsetX) || !origin(area.OffsetY) {
+		return None;
+	}
+	let width = u32::try_from(area.Area.cx).ok()?;
+	let height = u32::try_from(area.Area.cy).ok()?;
+	(width > 0 && height > 0).then_some((width, height))
 }
 
 /// Pick the first synchronous decoder MFT (`subtype` in, NV12 out). The Microsoft
@@ -434,10 +566,10 @@ fn enumerate_decoder(subtype: GUID) -> Result<IMFTransform, Error> {
 	let mut transform: Option<IMFTransform> = None;
 	for slot in entries.iter_mut() {
 		let Some(activate) = slot.take() else { continue };
-		if transform.is_none() {
-			if let Ok(mft) = unsafe { activate.ActivateObject::<IMFTransform>() } {
-				transform = Some(mft);
-			}
+		if transform.is_none()
+			&& let Ok(mft) = unsafe { activate.ActivateObject::<IMFTransform>() }
+		{
+			transform = Some(mft);
 		}
 	}
 	unsafe {
@@ -445,4 +577,24 @@ fn enumerate_decoder(subtype: GUID) -> Result<IMFTransform, Error> {
 	}
 
 	transform.ok_or_else(|| Error::Codec(anyhow::anyhow!("failed to activate decoder MFT")))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn pending_timestamps_are_bounded() {
+		let mut pending = VecDeque::new();
+		for index in 0..MAX_PENDING + 5 {
+			remember_timestamp(
+				&mut pending,
+				index as i64,
+				Timestamp::from_micros(index as u64).unwrap(),
+			);
+		}
+
+		assert_eq!(pending.len(), MAX_PENDING);
+		assert_eq!(pending.front().map(|(sample, _)| *sample), Some(5));
+	}
 }

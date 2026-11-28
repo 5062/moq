@@ -1,398 +1,175 @@
 ---
 title: Configuration
-description: TOML configuration reference for moq-relay
+description: TOML reference for moq-relay
 ---
 
 # Configuration
 
-moq-relay is configured via a TOML file. Pass the path as the only positional argument:
+`moq-relay relay.toml`. Every key is also a CLI flag (`--server-bind`) and
+environment variable (`MOQ_SERVER_BIND`), named by joining the section and key.
 
-```bash
-moq-relay relay.toml
-```
-
-## Minimal Example
+## \[server]
 
 ```toml
 [server]
-listen = "0.0.0.0:4443"
+bind = "[::]:443"                    # QUIC (UDP). Omit for a stream-only relay.
+version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all.
 
 [server.tls]
-cert = "cert.pem"
+cert = "cert.pem"                    # Certificate chain and key. Reloaded on change.
 key = "key.pem"
-```
+generate = ["localhost"]             # Or: a self-signed cert for development.
+root = ["peer-ca.pem"]               # Optional: CAs whose client certs get full access (mTLS).
 
-## Full Reference
+[server.quic]
+congestion_control = "delay"         # "delay" (BBR, the default) or "loss" (CUBIC).
 
-### \[log]
-
-Logging configuration.
-
-```toml
-[log]
-# Log level: trace, debug, info, warn, error
-# The RUST_LOG environment variable takes precedence
-level = "info"
-```
-
-### \[server]
-
-QUIC/WebTransport server settings. Optionally add plaintext qmux stream
-listeners for trusted local workers. Every connection authenticates through the
-same JWT / public-access path; QUIC additionally accepts an mTLS client
-certificate, and Unix sockets add optional peer-credential gating.
-
-```toml
-[server]
-# QUIC (UDP) bind. Omit to run stream-only (no QUIC) when a tcp/unix listener
-# is configured below.
-bind = "[::]:443"
-
-# Plaintext qmux over TCP (no TLS, carries no peer identity). Trusted networks
-# only; a non-loopback bind logs a warning. Requires the `tcp` build feature.
-[server.tcp]
+[server.tcp]                         # Plaintext qmux over TCP for trusted local workers.
 bind = "127.0.0.1:4444"
 
-# Plaintext qmux over a Unix socket, for local workers (e.g. the protocol
-# gateways or a stats publisher). Requires the `uds` build feature. Restrict
-# callers by peer credentials (each list AND across, OR within; empty = no
-# constraint).
-[server.unix]
+[server.unix]                        # Plaintext qmux over a Unix socket, gated by peer credentials.
 bind = "/run/moq/internal.sock"
-
-[server.unix.allow]
-uid = [1001]
-# gid = [2000]
-# pid = [12345]
+allow.uid = [1001]
 ```
 
-No-JWT connections on the stream transports resolve through the same
-public-access rules as tokenless QUIC clients (see [`[auth]`](#auth) `public`).
-See [Stream Listeners](/bin/relay/auth#stream-listeners) for details.
+The `quinn` (default), `quiche`, and `noq` QUIC backends are compile-time
+features selected with `backend`. `"delay"` is BBR on all of them, but the
+generation differs: BBRv1 on quinn, BBRv2 on quiche, BBRv3 on noq and iroh.
 
-### \[server.tls]
-
-TLS configuration for the QUIC endpoint.
-
-```toml
-[server.tls]
-# Option 1: Provide certificate files
-cert = "/path/to/cert.pem"   # Certificate chain
-key = "/path/to/key.pem"     # Private key
-
-# Option 2: Generate self-signed certificates (development only)
-generate = ["localhost", "127.0.0.1"]
-
-# Optional: root CAs to accept for mTLS peer authentication.
-# Clients that present a cert signed by one of these CAs are granted
-# full access (publish/subscribe/cluster). Intended for relay clustering.
-# Supported by the quinn and noq backends.
-root = ["/path/to/peer-ca.pem"]
-```
-
-For production, use certificates from Let's Encrypt or another CA.
-
-### \[web.http]
-
-HTTP server for debugging endpoints.
+## \[web]
 
 ```toml
 [web.http]
-# Listen address for HTTP (TCP)
-# Defaults to disabled if not specified
-listen = "0.0.0.0:4443"
-```
+listen = "[::]:4443"                 # HTTP: fingerprint, announced, fetch, health.
 
-See [HTTP Endpoints](/bin/relay/http) for available endpoints.
-
-### \[web.https]
-
-HTTPS/WSS server for TCP fallback.
-
-```toml
 [web.https]
-# Listen address for HTTPS/WSS (TCP)
-listen = "0.0.0.0:443"
-
-# TLS certificates (can be the same as server.tls)
+listen = "[::]:443"                  # HTTPS plus the WebSocket fallback.
 cert = "cert.pem"
 key = "key.pem"
+
+[internal]
+listen = "127.0.0.1:9101"            # Unauthenticated /health, /metrics, /nodes. Keep private.
 ```
 
-### \[auth]
+See [HTTP endpoints](/bin/relay/http).
 
-Authentication configuration.
+## \[auth]
 
 ```toml
 [auth]
-# Path to the JWT verification key
-# - Symmetric: the shared secret key
-# - Asymmetric: the public key
-key = "root.jwk"
+# Pick one key source:
+key = "public.jwk"                   # one verification key
+# key_dir = "/etc/moq/keys/"         # or a directory of {kid}.jwk files
+# auth_api = "https://api.example.com/auth"   # or one call returning key, public access, alias, and tier
 
-# Path prefix for anonymous access
-# Omit to require authentication everywhere
-public = "anon"
+public = "anon"                      # Anonymous publish and subscribe under this prefix.
+# [auth.public]                      # Or split them:
+# subscribe = ["anon", "demo"]
+# publish = ["anon"]
 ```
 
-See [Authentication](/bin/relay/auth) for details on token generation.
+See [Authentication](/bin/relay/auth).
 
-### \[cluster]
-
-Clustering configuration for multi-relay deployments.
+## \[cluster]
 
 ```toml
 [cluster]
-# Peers this relay dials, as full URLs. The topology is whatever you draw with
-# these links. A JWT may be supplied inline as a ?jwt= query parameter. A bare
-# host or "host:port" is deprecated but still accepted (wrapped in https://.../).
-connect = ["https://us-east.example.com/?jwt=..."]
-
-# Optional. This relay's own externally-reachable URL (identity). Advertised to
-# peers when gossip is on, and sent to connect_api as ?node=.
-node = "us-west.example.com:4443"
-
-# Optional. Enable gossip discovery: advertise `node` so peers find you
-# automatically. Boolean; requires `node` to be set.
-mesh = true
-
-# Optional. Fetch the peer list from an HTTP(S) endpoint or local file (a JSON
-# array of hostnames) and reconcile it at runtime, no restart needed.
-connect_api = "https://api.example.com/cluster/connect"
-
-# JWT for outbound cluster dials (alternative to mTLS), applied to any peer
-# whose URL has no inline ?jwt=. Required to authenticate gossip / connect_api
-# discovered peers; for static `connect` peers, prefer an inline ?jwt=.
-token = "cluster.jwt"
+connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost prices the link.
+node = "https://us-west.example.com/"                 # This relay's own URL.
+mesh = true                                           # Gossip: peers discover and dial `node`.
+connect_api = "https://api.example.com/peers"        # Or fetch the peer list (JSON array) live.
+token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
+id = 12345                                            # Stable origin id across restarts.
+linger = "5s"                                         # Keep a broadcast announced this long after its publisher vanishes.
 ```
 
-See [Clustering](/bin/relay/cluster) for topology choices and the trade-off between hand-listed peers and gossip.
+See [Clustering](/bin/relay/cluster).
 
-### \[client]
+## \[client]
 
-Client settings used when connecting to other relays (clustering).
+Settings for outbound dials (cluster peers, auth API).
 
 ```toml
 [client]
-# Disable TLS verification (development only!)
-tls.disable_verify = true
+timeout = "30s"                      # Dial plus handshake. "0" waits forever.
+tls.root = ["ca.pem"]                # Trust these CAs (replaces system roots unless system_roots = true).
+tls.cert = "relay.pem"               # Present a client certificate (mTLS to peers and the auth API).
+tls.key = "relay.key"
 
-# Or provide trusted root certificates. By default these replace the system
-# roots, so the relay trusts only these CAs.
-# tls.root = ["/path/to/root.pem"]
-
-# Set this to also trust the platform's system roots alongside any custom root,
-# e.g. to dial a local relay with a private CA and a remote one with a public CA.
-# Defaults to true only when no custom root is set.
-# tls.system_roots = true
+[client.quic]
+congestion_control = "delay"
 ```
 
-### \[stats]
-
-Per-node stats publishing. When enabled, the relay publishes stats broadcasts
-carrying JSON snapshots of the broadcasts it's currently serving and of the
-sessions currently connected to it. By default, it publishes a single
-`<prefix>/node/<node>` broadcast (or `<prefix>/node` when `node` is unset).
-Set `depth` to bucket stats by the first N broadcast path segments and publish
-one broadcast per bucket at `<prefix>/<bucket>/node/<node>`.
-
-```toml
-[stats]
-# Master switch (defaults to false)
-enabled = true
-
-# Top-level path under which stats broadcasts are published (defaults to ".stats")
-prefix = ".stats"
-
-# Seconds between snapshot publishes (defaults to 1)
-interval = 1
-
-# Node identifier appended to the advertised path to disambiguate broadcasts
-# when multiple relays share a cluster origin. May be multi-segment, e.g.
-# "sjc/1" / "sjc/2" for two hosts nested under a shared region key.
-# Single-relay deployments can omit this.
-node = "sjc/1"
-
-# Number of leading broadcast path segments to bucket stats by (defaults to 0).
-# Set to 1 for one stats broadcast per first path segment, e.g. per tenant.
-depth = 1
-```
-
-Each stats broadcast splits traffic by **tier**, an arbitrary label chosen by
-business logic (see the auth API's [`tier`](/bin/relay/auth#unified-auth-api-auth-api)
-field). The default tier is unprefixed; a named tier prefixes its track names
-with its label. So per tier the broadcast carries a publisher, a subscriber, and
-a session track:
-
-| Track                       | What it covers                              |
-|-----------------------------|---------------------------------------------|
-| `publisher.json`            | default-tier egress                         |
-| `subscriber.json`           | default-tier ingress                        |
-| `<tier>/publisher.json`    | named-tier egress (e.g. `region/sjc/publisher.json`) |
-| `<tier>/subscriber.json`   | named-tier ingress                          |
-| `sessions.json`             | default-tier connected sessions, keyed by root |
-| `<tier>/sessions.json`     | named-tier connected sessions, keyed by root |
-
-Each track also has a compressed sibling with a `.z` suffix (e.g.
-`publisher.json.z`) carrying the same data for a fraction of the bytes. It's
-encoded by [moq-json](https://docs.rs/moq-json): each group starts with a full
-snapshot and continues with RFC 7396 merge-patch deltas, all DEFLATE-compressed
-in one shared window. Read it with the
-[moq-stats](https://docs.rs/moq-stats) consumer (or `moq-json` directly), not
-as raw JSON frames; the plain `.json` tracks remain one full JSON object per
-frame.
-
-The default-tier tracks always exist (emitting `{}` while idle). A named tier's
-tracks are created the first time traffic routes to that label.
-
-All traffic records on the default unprefixed tier unless configured otherwise.
-Use `--cluster-tier` for relay-to-relay dials, `--auth-mtls-tier` for mTLS peers
-when the auth API does not return a `tier`, or the auth API's `tier` field to
-select a named tier.
-
-Each per-broadcast frame is a JSON object mapping broadcast path to a
-cumulative counter snapshot. An entry surfaces on any tick where the
-broadcast is live (any open counter still exceeds its `*_closed`
-counterpart, so a subscription could begin at any moment) or its snapshot
-changed since the previous tick. Once every counter equals its `*_closed`
-counterpart no traffic can flow, so the entry is dropped:
-
-```json
-{
-  "demo/bbb": {
-    "announced": 1, "announced_closed": 0, "announced_bytes": 8,
-    "broadcasts": 1, "broadcasts_closed": 0,
-    "subscriptions": 5, "subscriptions_closed": 2,
-    "bytes": 12345, "frames": 678, "groups": 9
-  },
-  "anon/foo": {
-    "announced": 1, "announced_closed": 0, "announced_bytes": 8,
-    "broadcasts": 1, "broadcasts_closed": 0,
-    "subscriptions": 2, "subscriptions_closed": 0,
-    "bytes": 234, "frames": 12, "groups": 1
-  }
-}
-```
-
-Field semantics:
-
-- `announced` / `announced_closed`: cumulative count of every broadcast
-  announce/unannounce event on this `(tier, role)` slot, regardless of
-  whether any subscription happened. Use this for "all known broadcasts".
-- `announced_bytes`: cumulative broadcast-name length summed over each
-  announce and unannounce of this broadcast. It counts the name, not the
-  encoded message size, so a broadcast isn't charged for hop chains or
-  framing overhead (and the count is the same across protocol versions).
-  Separate from `bytes`, which is media payload.
-- `broadcasts` / `broadcasts_closed`: per-(broadcast, session)
-  subscription sentinel. The first active subscription a peer session
-  opens for a broadcast bumps `broadcasts`; the last one it closes bumps
-  `broadcasts_closed`. Summed across sessions, `broadcasts -
-  broadcasts_closed` is the number of distinct sessions currently
-  subscribed to the broadcast (i.e. viewers on the egress side), which is
-  typically what billing and UI want.
-- `subscriptions` / `subscriptions_closed`: cumulative count of
-  track-level subscription guards opened and dropped.
-- `bytes` / `frames` / `groups`: cumulative payload counters from the
-  session loops (both the `moq-lite` and IETF `moq-transport` paths).
-
-The session tracks (`sessions.json` and any `<tier>/sessions.json`) instead map
-each auth root to a `{ sessions, sessions_closed }` snapshot. `sessions`
-bumps when a session authenticated under that root connects and
-`sessions_closed` when it disconnects, so `sessions - sessions_closed` is
-the number of sessions currently connected under the root. This counts
-presence regardless of whether any data flows, so a client connected to
-e.g. `/acme` is billable even while idle. A root entry is emitted while live
-or on the tick it changed, then dropped once no session under it remains:
-
-```json
-{
-  "acme":   { "sessions": 3, "sessions_closed": 1 },
-  "globex": { "sessions": 1, "sessions_closed": 0 }
-}
-```
-
-Tier, role, and node are implied by the track and broadcast paths, so
-they aren't repeated inside the frame. Counters are cumulative and
-strictly monotonic; a counter going *backwards* across successive
-snapshots means the underlying entry was garbage-collected and
-re-created (relay restart or a long idle gap). Downstream consumers
-should treat decreases as a fresh session segment and sum across resets
-when computing lifetime totals.
-
-Each snapshot reads `*_closed` atomics before their open counterparts,
-which guarantees the emitted snapshot never shows `closed > open` even
-under concurrent bumps (it can momentarily show an inflated *open* count,
-which is logically valid).
-
-Frames for any one `(tier, role)` are skipped when nothing changed since
-the last emitted frame; new subscribers still pick up a baseline
-immediately via track-latest semantics.
-
-Every flag also accepts an equivalent CLI argument (`--stats-enabled`,
-`--stats-prefix`, `--stats-interval`, `--stats-node`, `--stats-depth`) and
-environment variable (`MOQ_STATS_ENABLED`, `MOQ_STATS_PREFIX`,
-`MOQ_STATS_INTERVAL`, `MOQ_STATS_NODE`, `MOQ_STATS_DEPTH`).
-
-### \[cache]
-
-Memory budget for cached groups. Old (non-latest) groups stay cached until their
-track's TTL expires or the pool runs out of room, whichever comes first; under
-memory pressure the least-recently-read groups are evicted first. The latest
-group of every track is always retained. With neither knob set the cache is
-unbounded and only the per-track TTL limits memory.
+## \[cache]
 
 ```toml
 [cache]
-# Maximum bytes of cached group payload. Accepts absolute sizes ("8GiB",
-# "512MB") or a percentage of memory ("75%", respecting the cgroup limit
-# inside containers). Unbounded when unset.
-capacity = "8GiB"
-
-# Keep at least this much system memory available ("2GiB" or "10%"). Enables a
-# background governor that re-sizes the cache every few seconds: it grows into
-# idle memory and shrinks (evicting) when the rest of the system needs it, so
-# the cache is effectively the lowest-priority user of RAM. Combine with
-# `capacity` to also cap the absolute size.
-headroom = "2GiB"
+capacity = "8GiB"                    # Target bytes of cached groups. "75%" of memory also works.
+headroom = "2GiB"                    # Or: keep this much system memory free and grow into the rest.
+duration = "30s"                     # Cap how long a non-latest group is kept, whatever the publisher asked.
 ```
 
-The `capacity` budget counts group payload bytes, not process RSS, so leave
-slack below physical memory (or just use `headroom`, which measures actual
-available memory).
+Unset, the cache is bounded only by each track's own retention window. The
+latest group of every track is always kept.
 
-Both flags also accept CLI arguments (`--cache-capacity`, `--cache-headroom`)
-and environment variables (`MOQ_CACHE_CAPACITY`, `MOQ_CACHE_HEADROOM`).
+`headroom` starts a background task that re-samples system memory every few
+seconds and resizes the pool. Embedders calling `CacheConfig::init` directly
+should know that the task is owned by the `cache::Pool` it resizes, not by the
+`Cache` struct or the `Relay`: it stops on its next tick once the last `Pool`
+clone drops. Handing the `Cache` to `Cluster::with_cache` therefore moves the
+task's lifetime onto the cluster, and keeping a `Pool` clone of your own keeps
+the task running for as long as you hold it.
 
-### \[iroh]
+## \[stats]
 
-Experimental P2P support via iroh.
+```toml
+[stats]
+enabled = true
+prefix = ".stats"                    # Broadcasts appear under <prefix>/node/<node>.
+interval = 1                         # Seconds between snapshots.
+node = "sjc/1"                       # Disambiguates relays sharing a cluster.
+depth = 1                            # Also bucket by the first N path segments (per tenant).
+```
+
+Each stats broadcast carries `publisher.json`, `subscriber.json`, and
+`sessions.json` tracks (plus compressed `.z` twins) with cumulative counters
+per broadcast: bytes, frames, groups, datagrams, subscriptions, announces, and
+connected sessions. Traffic is split by an arbitrary **tier** label chosen by
+the auth API, `--cluster-tier`, or `--auth-mtls-tier`, which is what makes
+billing per customer or per region possible. Read them with the
+[`moq-stats`](https://docs.rs/moq-stats) crate.
+
+## \[iroh]
 
 ```toml
 [iroh]
-# Enable iroh for P2P connections
-enabled = false
-
-# Path to persist the iroh secret key
-secret = "./relay-iroh-secret.key"
+enabled = true
+secret = "./iroh-secret.key"         # Persist the key so the endpoint id survives restarts.
+# disable_relay = true               # Direct addresses only. Right on a LAN, wrong on the internet.
 ```
 
-## Example Configurations
+See [Transport](/concept/transport#iroh-peer-to-peer-experimental).
 
-See the [`demo/relay/`](https://github.com/moq-dev/moq/tree/main/demo/relay) directory for working configuration files:
+## \[log]
 
-- **Development** - [`demo/relay/root.toml`](https://github.com/moq-dev/moq/blob/main/demo/relay/root.toml)
-- **Production** - [`demo/relay/prod.toml`](https://github.com/moq-dev/moq/blob/main/demo/relay/prod.toml)
-- **Cluster Leaf Node** - [`demo/relay/leaf0.toml`](https://github.com/moq-dev/moq/blob/main/demo/relay/leaf0.toml)
+```toml
+[log]
+level = "info"                       # RUST_LOG overrides this.
+```
 
-## Environment Variables
+At `info` the relay logs one `listening` record for the `[server]` QUIC socket
+and each public `[web]` listener as it binds. Each record carries the bound
+address and a `kind` naming the listener:
 
-- `RUST_LOG` - Override the log level (e.g., `RUST_LOG=debug`)
-- `MOQ_IROH_SECRET` - Set the iroh secret key directly
+```
+INFO listening addr=[::]:4443 kind=quic
+INFO listening addr=[::]:4443 kind=http
+INFO listening addr=[::]:8443 kind=https
+```
 
-## See Also
-
-- [Authentication](/bin/relay/auth) - JWT setup
-- [HTTP Endpoints](/bin/relay/http) - Debug endpoints
-- [Clustering](/bin/relay/cluster) - Multi-relay deployments
-- [Production Deployment](/setup/prod) - Production checklist
+For these listeners, `addr` is the address the socket bound, not the one
+configured, so a `listen` port of `0` reports the port the OS picked. That is
+the only way to learn it from outside the process, and the QUIC and TCP ports
+are chosen independently.
+A relay with no `[server]` UDP socket logs `listening (stream transports only)`
+instead of the `quic` line.

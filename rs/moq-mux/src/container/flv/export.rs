@@ -235,19 +235,18 @@ impl Export {
 				continue;
 			}
 			loop {
-				match track.source.poll_read(waiter) {
-					Poll::Ready(Ok(Some(frame))) => {
+				match track.source.poll_read(waiter)? {
+					Poll::Ready(Some(frame)) => {
 						if waiting_for_header && !track.source.header_ready() {
 							continue;
 						}
 						track.pending = Some(frame);
 						break;
 					}
-					Poll::Ready(Ok(None)) => {
+					Poll::Ready(None) => {
 						track.finished = true;
 						break;
 					}
-					Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
 					Poll::Pending => break,
 				}
 			}
@@ -301,7 +300,9 @@ impl Export {
 		!self.video.is_empty() || !self.audio.is_empty()
 	}
 
-	fn update_catalog(&mut self, catalog: Catalog) -> anyhow::Result<()> {
+	fn update_catalog(&mut self, mut catalog: Catalog) -> anyhow::Result<()> {
+		self.source.retain_valid_media(&mut catalog);
+
 		// A single-track FLV stream binds only the first rendition of each kind;
 		// multitrack binds them all. Bind newly-seen renditions in name order (the
 		// catalog is a BTreeMap) so each keeps a stable track id.
@@ -349,7 +350,9 @@ impl Export {
 				(VideoCodec::AV1(av1), None) => Some(Bytes::copy_from_slice(&av1c_bytes(av1))),
 				_ => None,
 			};
-			let source = ExportSource::for_video(&self.source, name, config, self.latency)?;
+			let Some(source) = ExportSource::for_video(&self.source, name, config, self.latency)? else {
+				continue;
+			};
 			let track_id = u8::try_from(self.video.len()).context("too many FLV video tracks")?;
 			self.video.push(FlvTrack {
 				name: name.clone(),
@@ -377,7 +380,9 @@ impl Export {
 			}
 			let flavor = audio_flavor(config)?;
 			ensure_legacy(&config.container, "audio", name)?;
-			let source = ExportSource::for_audio(&self.source, name, config, self.latency)?;
+			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.latency)? else {
+				continue;
+			};
 			let track_id = u8::try_from(self.audio.len()).context("too many FLV audio tracks")?;
 			self.audio.push(FlvTrack {
 				name: name.clone(),
@@ -643,6 +648,10 @@ fn ensure_legacy(container: &Container, kind: &str, name: &str) -> anyhow::Resul
 	match container {
 		Container::Legacy | Container::Loc => Ok(()),
 		Container::Cmaf { .. } => anyhow::bail!("FLV export does not support CMAF {kind} track '{name}'"),
+		Container::Unknown(unknown) => anyhow::bail!(
+			"FLV export does not support container '{}' on {kind} track '{name}'",
+			unknown.kind().unwrap_or("<missing>")
+		),
 	}
 }
 

@@ -30,20 +30,21 @@ impl<E: CatalogExt> Import<E> {
 		track: moq_net::track::Producer,
 		reserved: crate::catalog::Reserved<E>,
 		hint: crate::catalog::VideoHint,
-	) -> Self {
+	) -> crate::Result<Self> {
 		let rendition = reserved.video(track.name());
-		let catalog = crate::codec::video::Catalog::new(&reserved, track.name(), hint);
+		// The hint names the container; the writer is built from that same value so the wire
+		// cannot disagree with what the rendition advertises.
+		let wire = crate::catalog::hang::Container::try_from(&hint.container)?;
+		let catalog = crate::codec::video::Catalog::new(&reserved, track.name(), hint)?;
 		let mut import = Self {
-			track: reserved
-				.producer()
-				.media_producer(track, crate::catalog::hang::Container::Legacy),
+			track: reserved.producer().media_producer(track, wire)?,
 			rendition,
 			catalog,
 		};
 		if let Some(config) = import.catalog.initial_config() {
 			import.apply_config(config);
 		}
-		import
+		Ok(import)
 	}
 
 	/// Initialize the importer.
@@ -63,7 +64,6 @@ impl<E: CatalogExt> Import<E> {
 		let mut config = hang::catalog::VideoConfig::new(vp9);
 		config.coded_width = Some(width as u32);
 		config.coded_height = Some(height as u32);
-		config.container = hang::catalog::Container::Legacy;
 
 		self.apply_config(config);
 		Ok(())
@@ -89,19 +89,13 @@ impl<E: CatalogExt> Import<E> {
 		}
 
 		let pts = self.rendition.timestamp(pts)?;
-		// A key frame starts a new group: close the previous one for the bitrate detector.
-		if header.keyframe {
-			self.rendition.record_group_end(Some(pts));
-		}
-		let bytes = frame.as_ref().len();
 		self.track.write(Frame {
 			timestamp: pts,
 			payload: frame.into_bytes(),
 			keyframe: header.keyframe,
 			duration: None,
 		})?;
-
-		self.rendition.record_frame(pts, bytes);
+		self.estimate();
 
 		Ok(())
 	}
@@ -113,28 +107,34 @@ impl<E: CatalogExt> Import<E> {
 
 	/// Finish the track, flushing the current group.
 	pub fn finish(&mut self) -> crate::Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.finish()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(&mut self, err: moq_net::Error) {
+	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
+	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
+	}
+
+	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
+	/// the fields its config didn't supply.
+	fn estimate(&mut self) {
+		self.rendition.estimate(self.track.estimate());
 	}
 
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
-		self.rendition.record_group_end(end);
 		self.track.cut(end)?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Close the current group and open the next one at `sequence`.
 	pub fn seek(&mut self, sequence: u64) -> crate::Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.seek(sequence)?;
+		self.estimate();
 		Ok(())
 	}
 }
@@ -158,7 +158,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn imports_keyframe_then_interframe() {
 		let (track, catalog) = setup();
-		let mut import = super::Import::new(track, catalog.reserve(), Default::default());
+		let mut import = super::Import::new(track, catalog.reserve(), Default::default()).unwrap();
 
 		import.initialize(&[]).unwrap();
 		assert!(catalog.snapshot().video.renditions.is_empty());
@@ -184,7 +184,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn rejects_interframe_first() {
 		let (track, catalog) = setup();
-		let mut import = super::Import::new(track, catalog.reserve(), Default::default());
+		let mut import = super::Import::new(track, catalog.reserve(), Default::default()).unwrap();
 
 		let interframe = Bytes::from_static(&[0x84, 0x00, 0x00]);
 		assert!(

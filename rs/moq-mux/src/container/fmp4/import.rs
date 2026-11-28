@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::Error;
 use crate::Result;
-use crate::container::jitter::Metrics;
+use crate::catalog::Estimator;
 
 /// Converts fMP4/CMAF files into MoQ broadcast streams using CMAF passthrough.
 ///
@@ -72,11 +72,21 @@ struct Fmp4Track {
 	track: moq_net::track::Producer,
 	group: Option<moq_net::group::Producer>,
 
+	// Indexes this track's group opens into its `<name>.timeline.z` timeline, advertised in the
+	// rendition's config. Passthrough writes groups by hand (no `container::Producer`), so the
+	// recorder is fed directly at each keyframe rather than through `with_recorder`.
+	// `None` once recording has failed, matching `container::Producer`: the timeline is an
+	// optional sidecar, so losing it must not take the media down with it.
+	recorder: Option<crate::timeline::Recorder>,
+
 	// The minimum buffer required for the track.
 	jitter: Option<Timestamp>,
 
 	// The last timestamp seen for this track.
 	last_timestamp: Option<Timestamp>,
+
+	// The decode time of the last fragment, which the next one has to advance past.
+	last_decode_time: Option<u64>,
 
 	// The minimum duration between frames for this track.
 	min_duration: Option<Timestamp>,
@@ -84,11 +94,14 @@ struct Fmp4Track {
 	// Sequence to use for the next group, set by `Import::seek`.
 	pending_sequence: Option<u64>,
 
-	// Detects the track bitrate from fragment sizes, used only when the CMAF descriptor didn't
-	// declare one. Jitter comes from the fragment timing above, not this detector.
-	metrics: Metrics,
+	// Measures the track bitrate from fragment sizes, used only when the CMAF descriptor didn't
+	// declare one. Jitter comes from the fragment timing above, not this estimator.
+	estimator: Estimator,
 
-	// Whether the descriptor left the bitrate unset, so the detector should fill it.
+	// The last bitrate written to the catalog, so an unchanged one doesn't republish it.
+	bitrate: Option<u64>,
+
+	// Whether the descriptor left the bitrate unset, so the estimator should fill it.
 	detect_bitrate: bool,
 }
 
@@ -226,19 +239,25 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			let timescale = moq_net::Timescale::new(trak.mdia.mdhd.timescale as u64)?;
 			let track = self.broadcast.create_track(
 				self.broadcast.unique_name(suffix),
-				moq_net::track::Info::default().with_timescale(timescale),
+				self.catalog.track_info().with_timescale(timescale),
 			)?;
+
+			// Each track indexes its own group opens: audio and video group boundaries differ, so a
+			// per-track timeline (the 1:1 default) is correct here, not a shared one.
+			let timeline = self.catalog.timeline(track.name())?;
 
 			let detect_bitrate = match kind {
 				TrackKind::Video => {
-					let config = self.init_video(trak, &moov)?;
+					let mut config = self.init_video(trak, &moov)?;
 					let detect = config.bitrate.is_none();
+					config.timeline = Some(timeline.section());
 					catalog.video.renditions.insert(track.name().to_string(), config);
 					detect
 				}
 				TrackKind::Audio => {
-					let config = self.init_audio(trak, &moov)?;
+					let mut config = self.init_audio(trak, &moov)?;
 					let detect = config.bitrate.is_none();
+					config.timeline = Some(timeline.section());
 					catalog.audio.renditions.insert(track.name().to_string(), config);
 					detect
 				}
@@ -250,11 +269,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					kind,
 					track,
 					group: None,
+					recorder: Some(timeline.recorder()),
 					jitter: None,
 					last_timestamp: None,
+					last_decode_time: None,
 					min_duration: None,
 					pending_sequence: None,
-					metrics: Metrics::new(),
+					estimator: Estimator::new(),
+					bitrate: None,
 					detect_bitrate,
 				},
 			);
@@ -431,18 +453,13 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				// The descriptor's bitrate is optional: a 0 means "unknown", so leave the field unset
 				// and let the frame-size detector fill it instead of publishing a bogus 0.
 				let bitrate = desc.avg_bitrate.max(desc.max_bitrate);
-				let profile = desc.dec_specific.profile;
+				let dec_specific = desc.dec_specific.as_ref().ok_or(Error::MissingDecoderSpecific)?;
+				let profile = dec_specific.profile;
 				let sample_rate = mp4a.audio.sample_rate.integer() as u32;
 				let channel_count = mp4a.audio.channel_count as u32;
 
-				// Build the AudioSpecificConfig (ISO 14496-3 §1.6.2.1)
-				// This is what GStreamer/WebCodecs need as codec_data.
-				let description = crate::codec::aac::Config {
-					profile,
-					sample_rate,
-					channel_count,
-				}
-				.encode();
+				// Keep the complete AudioSpecificConfig so SBR/PS extensions reach the decoder.
+				let description = bytes::Bytes::copy_from_slice(&dec_specific.raw);
 
 				let mut config = AudioConfig::new(AAC { profile }, sample_rate, channel_count);
 				if bitrate > 0 {
@@ -544,6 +561,21 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			let tfdt = traf.tfdt.as_ref().ok_or(Error::MissingTfdt)?;
 			let mut dts = tfdt.base_media_decode_time;
 			let timescale = moq_net::Timescale::new(trak.mdia.mdhd.timescale as u64)?;
+
+			// Every fragment restates its decode time, so a stale one puts two different samples
+			// on the same timestamp, which reads downstream as an undeclared hole.
+			if let Some(previous) = track.last_decode_time
+				&& dts <= previous
+			{
+				return Err(Error::NonMonotonicDecodeTime {
+					track: track_id,
+					decode_time: Timestamp::new(dts, timescale)?,
+					previous: Timestamp::new(previous, timescale)?,
+				}
+				.into());
+			}
+
+			track.last_decode_time = Some(dts);
 
 			let mut offset = traf.tfhd.base_data_offset.unwrap_or_default() as usize;
 			let mut track_data_start: Option<usize> = None;
@@ -751,13 +783,26 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			// consumer still drives playback from the fragment's internal timing.
 			let timestamp = min_timestamp.ok_or(Error::MissingTrun)?;
 
+			// A keyframe fragment just opened a new group; index it in the track's timeline (throttled
+			// to the recorder's granularity) so a playlist/seek/VOD reader can map time to group.
+			// The timeline is an optional sidecar (consumers extrapolate across gaps), so a recording
+			// failure must NOT abort the passthrough. Drop the recorder and carry on.
+			if contains_keyframe {
+				let timeline_err = match track.recorder.as_mut() {
+					Some(recorder) => recorder.record(g.sequence, timestamp).err(),
+					None => None,
+				};
+				if let Some(err) = timeline_err {
+					tracing::warn!(?err, "timeline recording failed; dropping the timeline for this track");
+					track.recorder = None;
+				}
+			}
+
 			// A keyframe fragment starts a new group: close the previous one for the bitrate
-			// detector (used only when the descriptor didn't declare a bitrate).
-			if track.detect_bitrate
-				&& contains_keyframe
-				&& let Some(bitrate) = track.metrics.finish_group(Some(timestamp))
-			{
-				set_detected_bitrate(&mut self.catalog, track, bitrate)?;
+			// estimator (used only when the descriptor didn't declare a bitrate).
+			if contains_keyframe {
+				track.estimator.cut(Some(timestamp));
+				sync_bitrate(&mut self.catalog, track)?;
 			}
 			let fragment_len = fragment_bytes.len();
 
@@ -770,9 +815,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 			track.group = Some(g);
 
-			if track.detect_bitrate {
-				track.metrics.record_frame(timestamp, fragment_len);
-			}
+			track.estimator.write(timestamp, fragment_len);
 
 			if let (Some(min), Some(max), Some(min_duration)) = (min_timestamp, max_timestamp, track.min_duration) {
 				// All three share the track timescale (min/max are this fragment's frame
@@ -814,11 +857,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// Finish all tracks, flushing current groups.
 	pub fn finish(&mut self) -> Result<()> {
 		for track in self.tracks.values_mut() {
-			if track.detect_bitrate
-				&& let Some(bitrate) = track.metrics.finish_group(None)
-			{
-				set_detected_bitrate(&mut self.catalog, track, bitrate)?;
-			}
+			track.estimator.cut(None);
+			sync_bitrate(&mut self.catalog, track)?;
 			if let Some(mut g) = track.group.take() {
 				g.finish()?;
 			}
@@ -828,13 +868,29 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// Abort all tracks with `err` instead of finishing, so subscribers see the real
-	/// cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(&mut self, err: moq_net::Error) {
-		for track in self.tracks.values_mut() {
-			if let Some(mut g) = track.group.take() {
+	/// cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
+	pub fn abort(mut self, err: moq_net::Error) {
+		self.unregister();
+		for mut track in std::mem::take(&mut self.tracks).into_values() {
+			if let Some(g) = track.group.take() {
 				let _ = g.abort(err.clone());
 			}
 			let _ = track.track.abort(err.clone());
+		}
+	}
+
+	/// Drop every rendition this importer registered from the catalog.
+	fn unregister(&mut self) {
+		let mut catalog = self.catalog.lock();
+		for track in self.tracks.values() {
+			match track.kind {
+				TrackKind::Video => {
+					catalog.video.renditions.remove(track.track.name());
+				}
+				TrackKind::Audio => {
+					catalog.audio.renditions.remove(track.track.name());
+				}
+			}
 		}
 	}
 
@@ -844,21 +900,39 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// control is intentionally not exposed.
 	pub fn seek(&mut self, sequence: u64) -> Result<()> {
 		for track in self.tracks.values_mut() {
-			if track.detect_bitrate
-				&& let Some(bitrate) = track.metrics.finish_group(None)
-			{
-				set_detected_bitrate(&mut self.catalog, track, bitrate)?;
-			}
+			track.estimator.cut(None);
+			sync_bitrate(&mut self.catalog, track)?;
 			if let Some(mut g) = track.group.take() {
 				g.finish()?;
 			}
 			track.pending_sequence = Some(sequence);
+			track.last_decode_time = None;
 		}
 		Ok(())
 	}
 }
 
-/// Apply a detector-supplied bitrate to a track's catalog config, keeping the maximum seen.
+/// Advertise the measured bitrate when it moves, for a passthrough track whose CMAF descriptor
+/// didn't declare one.
+fn sync_bitrate<E: crate::catalog::hang::CatalogExt>(
+	catalog: &mut crate::catalog::Producer<E>,
+	track: &mut Fmp4Track,
+) -> Result<()> {
+	if !track.detect_bitrate {
+		return Ok(());
+	}
+	let Some(bitrate) = track.estimator.estimate().bitrate else {
+		return Ok(());
+	};
+	if track.bitrate == Some(bitrate) {
+		return Ok(());
+	}
+	track.bitrate = Some(bitrate);
+
+	set_detected_bitrate(catalog, track, bitrate)
+}
+
+/// Apply a measured bitrate to a track's catalog config, keeping the maximum seen.
 fn set_detected_bitrate<E: crate::catalog::hang::CatalogExt>(
 	catalog: &mut crate::catalog::Producer<E>,
 	track: &Fmp4Track,
@@ -891,17 +965,6 @@ fn set_detected_bitrate<E: crate::catalog::hang::CatalogExt>(
 
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	fn drop(&mut self) {
-		let mut catalog = self.catalog.lock();
-
-		for track in self.tracks.values() {
-			match track.kind {
-				TrackKind::Video => {
-					catalog.video.renditions.remove(track.track.name());
-				}
-				TrackKind::Audio => {
-					catalog.audio.renditions.remove(track.track.name());
-				}
-			}
-		}
+		self.unregister();
 	}
 }

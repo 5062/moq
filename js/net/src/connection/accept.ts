@@ -30,6 +30,12 @@ export async function accept(transport: WebTransport, url: URL, props?: AcceptPr
 
 	const discovery = props?.discovery ?? true;
 
+	if (protocol === Ietf.ALPN.DRAFT_21) {
+		return acceptAlpn(transport, url, Ietf.Version.DRAFT_21, discovery);
+	}
+	if (protocol === Ietf.ALPN.DRAFT_20) {
+		return acceptAlpn(transport, url, Ietf.Version.DRAFT_20, discovery);
+	}
 	if (protocol === Ietf.ALPN.DRAFT_19) {
 		return acceptAlpn(transport, url, Ietf.Version.DRAFT_19, discovery);
 	} else if (protocol === Ietf.ALPN.DRAFT_18) {
@@ -65,14 +71,16 @@ async function acceptAlpn(
 	version: Ietf.IetfVersion,
 	discovery: boolean,
 ): Promise<Established> {
-	const controlStream = await exchangeSetup(transport, version, "moq-lite-js");
+	const { control, solicit, cluster } = await exchangeSetup(transport, version, "moq-lite-js");
 
 	return new Ietf.Connection({
 		discovery,
 		client: false,
 		url,
 		quic: transport,
-		control: controlStream,
+		control,
+		solicit,
+		cluster,
 		// v17+ uses NativeSession which manages its own request IDs; maxRequestId is unused.
 		maxRequestId: 0n,
 		version,
@@ -98,7 +106,7 @@ async function acceptSetup(
 		throw new Error(`unexpected client message type: 0x${clientCompat.toString(16)}`);
 	}
 
-	await Ietf.ClientSetup.decode(stream.reader, version);
+	const client = await Ietf.ClientSetup.decode(stream.reader, version);
 
 	await stream.writer.u53(Lite.StreamId.ServerCompat);
 
@@ -106,6 +114,7 @@ async function acceptSetup(
 	const params = new Ietf.SetupOptions();
 	params.setVarint(Ietf.SetupOption.MaxRequestId, 42069n);
 	params.setBytes(Ietf.SetupOption.Implementation, encoder.encode("moq-lite-js"));
+	Ietf.solicitIntoSetup(params);
 
 	const server = new Ietf.ServerSetup({ version, parameters: params });
 	await server.encode(stream.writer, version);
@@ -120,6 +129,7 @@ async function acceptSetup(
 		control: stream,
 		maxRequestId,
 		version,
+		solicit: Ietf.solicitFromSetup(client.parameters),
 	});
 }
 
@@ -158,6 +168,7 @@ async function acceptNegotiated(transport: WebTransport, url: URL, props?: Accep
 	const params = new Ietf.SetupOptions();
 	params.setVarint(Ietf.SetupOption.MaxRequestId, 42069n);
 	params.setBytes(Ietf.SetupOption.Implementation, encoder.encode("moq-lite-js"));
+	Ietf.solicitIntoSetup(params);
 
 	const server = new Ietf.ServerSetup({ version: selectedVersion, parameters: params });
 	await server.encode(stream.writer, setupVersion);
@@ -180,6 +191,7 @@ async function acceptNegotiated(transport: WebTransport, url: URL, props?: Accep
 			control: stream,
 			maxRequestId,
 			version: selectedVersion as Ietf.IetfVersion,
+			solicit: Ietf.solicitFromSetup(client.parameters),
 		});
 	} else {
 		throw new Error(`unsupported version: ${selectedVersion.toString(16)}`);

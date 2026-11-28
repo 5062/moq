@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use crate::Result;
 use bytes::{Buf, Bytes, BytesMut};
-use hang::catalog::{AAC, AudioCodec, AudioConfig, Container, H264, H265, VP9, VideoCodec, VideoConfig};
+use hang::catalog::{AAC, AudioCodec, AudioConfig, H264, H265, VP9, VideoCodec, VideoConfig};
 use moq_net::Timestamp;
 use mp4_atom::Atom;
 use webm_iterable::WebmIterator;
@@ -41,6 +41,7 @@ const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000;
 pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
+	container: hang::catalog::Container,
 
 	/// Held until the Tracks element is processed, so the catalog is withheld from the broadcast
 	/// until every rendition is in (and, when composed with other importers, until they finish too).
@@ -77,9 +78,11 @@ struct MkvTrack {
 
 impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	pub fn new(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> Self {
+		let container = hang::catalog::Container::default();
 		Self {
 			broadcast,
 			catalog: reserved.producer(),
+			container,
 			initial_reservation: Some(reserved),
 			buffer: BytesMut::new(),
 			tracks_seen: false,
@@ -87,6 +90,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			cluster_timestamp: 0,
 			tracks: HashMap::default(),
 		}
+	}
+
+	/// Select the container this importer wraps decoded media renditions in.
+	///
+	/// [`Legacy`](hang::catalog::Container::Legacy) unless selected. It applies to every rendition
+	/// this input demuxes, since the tracks are discovered rather than named by the caller.
+	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
+		self.container = container;
+		self
 	}
 
 	/// Append the buffer to the internal scratch and parse as many tags as possible.
@@ -227,10 +239,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn handle_tracks(&mut self, entries: Vec<MatroskaSpec>) -> Result<()> {
 		for entry in entries {
-			if let MatroskaSpec::TrackEntry(Master::Full(children)) = entry {
-				if let Err(e) = self.add_track(children) {
-					tracing::warn!(error = ?e, "skipping MKV track");
-				}
+			if let MatroskaSpec::TrackEntry(Master::Full(children)) = entry
+				&& let Err(e) = self.add_track(children)
+			{
+				tracing::warn!(error = ?e, "skipping MKV track");
 			}
 		}
 		Ok(())
@@ -272,18 +284,28 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 		let track = self
 			.broadcast
-			.create_track(self.broadcast.unique_name(suffix), hang::container::track_info())?;
+			.create_track(self.broadcast.unique_name(suffix), self.catalog.track_info())?;
+		let name = track.name().to_string();
+
+		// Build the media producer before publishing the rendition. It is fallible (its
+		// timeline track can collide), and a rendition published for a track we then fail
+		// to produce would be advertised to consumers but never served.
+		let wire = crate::catalog::hang::Container::try_from(&self.container)?;
+		let media = self.catalog.media_producer(track, wire)?;
+
 		let mut catalog = self.catalog.clone();
 		let mut catalog = catalog.lock();
 
 		match kind {
 			TrackKind::Video => {
-				let config = build_video_config(&codec_id, codec_private.as_ref(), video_children.as_deref())?;
-				catalog.video.renditions.insert(track.name().to_string(), config);
+				let mut config = build_video_config(&codec_id, codec_private.as_ref(), video_children.as_deref())?;
+				config.container = self.container.clone();
+				catalog.video.renditions.insert(name, config);
 			}
 			TrackKind::Audio => {
-				let config = build_audio_config(&codec_id, codec_private.as_ref(), audio_children.as_deref())?;
-				catalog.audio.renditions.insert(track.name().to_string(), config);
+				let mut config = build_audio_config(&codec_id, codec_private.as_ref(), audio_children.as_deref())?;
+				config.container = self.container.clone();
+				catalog.audio.renditions.insert(name, config);
 			}
 		}
 
@@ -293,9 +315,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			track_number,
 			MkvTrack {
 				kind,
-				track: self
-					.catalog
-					.media_producer(track, crate::catalog::hang::Container::Legacy),
+				track: media,
 				group: None,
 				last_emitted_ticks: None,
 			},
@@ -368,10 +388,8 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Manage groups: new group on video keyframe; audio always finishes its group immediately.
 		match track.kind {
 			TrackKind::Video => {
-				if keyframe {
-					if let Some(mut prev) = track.group.take() {
-						prev.finish()?;
-					}
+				if keyframe && let Some(mut prev) = track.group.take() {
+					prev.finish()?;
 				}
 				track.track.write(frame)?;
 			}
@@ -407,19 +425,19 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	}
 
 	/// Abort all tracks with `err` instead of finishing, so subscribers see the real
-	/// cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(&mut self, err: moq_net::Error) {
-		for track in self.tracks.values_mut() {
-			if let Some(mut g) = track.group.take() {
+	/// cause rather than [`moq_net::Error::Dropped`]. Consumes the importer.
+	pub fn abort(mut self, err: moq_net::Error) {
+		self.unregister();
+		for mut track in std::mem::take(&mut self.tracks).into_values() {
+			if let Some(g) = track.group.take() {
 				let _ = g.abort(err.clone());
 			}
 			track.track.abort(err.clone());
 		}
 	}
-}
 
-impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
-	fn drop(&mut self) {
+	/// Drop every rendition this importer registered from the catalog.
+	fn unregister(&mut self) {
 		let mut catalog = self.catalog.lock();
 		for track in self.tracks.values() {
 			match track.kind {
@@ -431,6 +449,12 @@ impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 				}
 			}
 		}
+	}
+}
+
+impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
+	fn drop(&mut self) {
+		self.unregister();
 	}
 }
 
@@ -459,7 +483,6 @@ fn build_video_config(
 			let mut config = VideoConfig::new(VideoCodec::VP8);
 			config.coded_width = width;
 			config.coded_height = height;
-			config.container = Container::Legacy;
 			config
 		}
 		"V_VP9" => {
@@ -475,7 +498,6 @@ fn build_video_config(
 			});
 			config.coded_width = width;
 			config.coded_height = height;
-			config.container = Container::Legacy;
 			config
 		}
 		"V_MPEG4/ISO/AVC" => build_h264_config(codec_private)?,
@@ -528,7 +550,7 @@ fn build_audio_config(
 				if cfg_rate > 0 { cfg_rate } else { sample_rate },
 				if cfg_channels > 0 { cfg_channels } else { channels },
 			);
-			config.container = Container::Legacy;
+			config.description = codec_private.cloned();
 			Ok(config)
 		}
 		"A_AAC" => {
@@ -553,7 +575,6 @@ fn build_audio_config(
 				},
 			);
 			config.description = Some(priv_data.clone());
-			config.container = Container::Legacy;
 			Ok(config)
 		}
 		"A_FLAC" => {
@@ -582,15 +603,12 @@ fn build_audio_config(
 				},
 			);
 			config.description = Some(priv_data.clone());
-			config.container = Container::Legacy;
 			Ok(config)
 		}
 		"A_MPEG/L3" => {
 			// MP3 carries its config in band, so there's no codec private; the track
 			// header's SamplingFrequency/Channels are the only config source.
-			let mut config = AudioConfig::new(AudioCodec::Mp3, sample_rate, channels);
-			config.container = Container::Legacy;
-			Ok(config)
+			Ok(AudioConfig::new(AudioCodec::Mp3, sample_rate, channels))
 		}
 		other => Err(Error::UnsupportedAudioCodec(other.to_string()).into()),
 	}
@@ -612,7 +630,6 @@ fn build_h264_config(codec_private: Option<&Bytes>) -> Result<VideoConfig> {
 	config.description = Some(avcc_bytes.clone());
 	config.coded_width = avcc.coded_width;
 	config.coded_height = avcc.coded_height;
-	config.container = Container::Legacy;
 	Ok(config)
 }
 
@@ -637,7 +654,6 @@ fn build_h265_config(codec_private: Option<&Bytes>) -> Result<VideoConfig> {
 		constraint_flags: hvcc.general_constraint_indicator_flags,
 	});
 	config.description = Some(description.freeze());
-	config.container = Container::Legacy;
 	Ok(config)
 }
 
@@ -654,6 +670,5 @@ fn build_av1_config(codec_private: Option<&Bytes>) -> Result<VideoConfig> {
 
 	let mut config = VideoConfig::new(crate::codec::av1::av1_from_av1c(&av1c));
 	config.description = Some(description.freeze());
-	config.container = Container::Legacy;
 	Ok(config)
 }

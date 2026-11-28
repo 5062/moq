@@ -1,13 +1,25 @@
 import type * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
+import * as Filter from "./filter.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
-import { Parameters } from "./parameters.ts";
+import { type MessageLocation, Parameters } from "./parameters.ts";
 import * as Properties from "./properties.ts";
 import { type IetfVersion, Version } from "./version.ts";
 
 // we only support Group Order descending
 const GROUP_ORDER = 0x02;
+
+/**
+ * The filter this implementation joins a live track with.
+ *
+ * moq-lite joins at the start of the current group, which is a decodable point, and
+ * draft-20's relative form is the first that can name it without knowing Largest Object.
+ * Earlier drafts request unfiltered delivery because this client does not send joining FETCH.
+ */
+export function joinFilter(version: IetfVersion): Filter.Filter {
+	return Filter.isDraft20(version) ? { kind: "relative", groups: 1n } : { kind: "unfiltered" };
+}
 
 export class Subscribe {
 	static id = 0x03;
@@ -17,21 +29,39 @@ export class Subscribe {
 	trackName: string;
 	subscriberPriority: number;
 
+	/** Which Objects the subscription delivers, resolved by the publisher against the live edge. */
+	filter: Filter.Filter;
+
+	/** The draft-20 backfill requested alongside it, or `undefined` for none. */
+	fill?: Filter.Fill;
+
+	/** Whether the subscriber wants Track Properties on the response (INCLUDE_PROPERTIES). */
+	propertiesWanted: boolean;
+
 	constructor({
 		requestId,
 		trackNamespace,
 		trackName,
 		subscriberPriority,
+		filter,
+		fill,
+		propertiesWanted,
 	}: {
 		requestId: bigint;
 		trackNamespace: Path.Valid;
 		trackName: string;
 		subscriberPriority: number;
+		filter?: Filter.Filter;
+		fill?: Filter.Fill;
+		propertiesWanted?: boolean;
 	}) {
 		this.requestId = requestId;
 		this.trackNamespace = trackNamespace;
 		this.trackName = trackName;
 		this.subscriberPriority = subscriberPriority;
+		this.filter = filter ?? { kind: "unfiltered" };
+		this.fill = fill;
+		this.propertiesWanted = propertiesWanted ?? true;
 	}
 
 	async #encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -46,7 +76,7 @@ export class Subscribe {
 			await w.u8(this.subscriberPriority);
 			await w.u8(GROUP_ORDER);
 			await w.bool(true); // forward = true
-			await w.u53(0x2); // filter type = LargestObject
+			await w.write(Filter.encode(this.filter, version));
 			await w.u53(0); // no parameters
 		} else {
 			// v15+: fields moved into parameters
@@ -54,7 +84,21 @@ export class Subscribe {
 			params.subscriberPriority = this.subscriberPriority;
 			params.groupOrder = GROUP_ORDER;
 			params.forward = true;
-			params.subscriptionFilter = 0x2; // LargestObject
+			params.subscriptionFilter = Filter.encode(this.filter, version);
+
+			// FILL_PARAMETERS and INCLUDE_PROPERTIES arrived in draft-20. An older peer reads
+			// either as an unknown parameter, which is a protocol violation, so they are
+			// dropped rather than downgraded.
+			if (Filter.isDraft20(version)) {
+				if (this.fill) {
+					params.fillParameters = Filter.encodeFill(this.fill, version);
+				}
+				// The default is 1, so only the opt-out is worth bytes.
+				if (!this.propertiesWanted) {
+					params.includeProperties = false;
+				}
+			}
+
 			await params.encode(w, version);
 		}
 	}
@@ -91,14 +135,11 @@ export class Subscribe {
 				throw new Error(`unsupported forward value: ${forward}`);
 			}
 
-			const filterType = await r.u53();
-			if (filterType !== 0x1 && filterType !== 0x2) {
-				throw new Error(`unsupported filter type: ${filterType}`);
-			}
+			const filter = await Filter.decodeInline(r);
 
 			await Parameters.decode(r, version); // ignore parameters
 
-			return new Subscribe({ requestId, trackNamespace, trackName, subscriberPriority });
+			return new Subscribe({ requestId, trackNamespace, trackName, subscriberPriority, filter });
 		}
 		// v15+: fields are in parameters
 		const params = await Parameters.decode(r, version);
@@ -116,12 +157,30 @@ export class Subscribe {
 			throw new Error(`unsupported forward value: ${forward}`);
 		}
 
-		const filterType = params.subscriptionFilter ?? 0x2;
-		if (filterType !== 0x1 && filterType !== 0x2) {
-			throw new Error(`unsupported filter type: ${filterType}`);
+		// FILL_PARAMETERS and INCLUDE_PROPERTIES are draft-20 additions. An unknown message
+		// parameter is a protocol violation, so they stay rejected on the drafts that predate
+		// them rather than being quietly tolerated.
+		const draft20 = Filter.isDraft20(version);
+		if ((params.fillParameters !== undefined || params.includeProperties !== undefined) && !draft20) {
+			throw new Error("FILL_PARAMETERS and INCLUDE_PROPERTIES need draft-20");
 		}
 
-		return new Subscribe({ requestId, trackNamespace, trackName, subscriberPriority });
+		// An absent LOCATION_FILTER means the subscription is unfiltered.
+		const raw = params.subscriptionFilter;
+		const filter = raw !== undefined ? Filter.decode(raw, version) : { kind: "unfiltered" as const };
+		const rawFill = params.fillParameters;
+		const fill = rawFill !== undefined ? Filter.decodeFill(rawFill, version) : undefined;
+
+		return new Subscribe({
+			requestId,
+			trackNamespace,
+			trackName,
+			subscriberPriority,
+			filter,
+			fill,
+			// Defaults to 1, so an absent parameter means the subscriber wants them.
+			propertiesWanted: params.includeProperties ?? true,
+		});
 	}
 }
 
@@ -131,9 +190,36 @@ export class SubscribeOk {
 	requestId: bigint | undefined;
 	trackAlias: bigint;
 
-	constructor({ requestId, trackAlias }: { requestId?: bigint; trackAlias: bigint }) {
+	/**
+	 * The largest Location in the track (LARGEST_OBJECT), which the draft requires once the
+	 * track has content. It is what a subscriber sizes a fill against.
+	 */
+	largest: MessageLocation | undefined;
+
+	/**
+	 * The Track Properties to send (draft-17+): the track's Timescale and our group order.
+	 *
+	 * Empty opts the response out of properties entirely, which is what a peer that sent
+	 * INCLUDE_PROPERTIES=0 asked for; declaring no Timescale also opts the track out of
+	 * timestamps, so the subscriber times objects by arrival.
+	 */
+	properties: Properties.Properties;
+
+	constructor({
+		requestId,
+		trackAlias,
+		largest,
+		properties,
+	}: {
+		requestId?: bigint;
+		trackAlias: bigint;
+		largest?: MessageLocation;
+		properties?: Properties.Properties;
+	}) {
 		this.requestId = requestId;
 		this.trackAlias = trackAlias;
+		this.largest = largest;
+		this.properties = properties ?? {};
 	}
 
 	async #encode(w: Writer, version: IetfVersion): Promise<void> {
@@ -145,14 +231,30 @@ export class SubscribeOk {
 
 		if (version === Version.DRAFT_14) {
 			await w.u62(0n); // expires = 0
-			await w.u8(GROUP_ORDER);
-			await w.bool(false); // content exists = false
+			await w.u8(this.properties.groupOrder ?? GROUP_ORDER);
+			await w.bool(this.largest !== undefined);
+			if (this.largest !== undefined) {
+				await w.u62(this.largest.groupId);
+				await w.u62(this.largest.objectId);
+			}
 			await w.u53(0); // no parameters
 		} else {
 			// v15+: just parameters after track_alias
 			const params = new Parameters();
-			params.groupOrder = GROUP_ORDER;
+			// GROUP_ORDER is a legal SUBSCRIBE_OK parameter only through draft-15; a later peer
+			// closes the session with PROTOCOL_VIOLATION when it sees one. The publisher's
+			// preference is a DEFAULT_PUBLISHER_GROUP_ORDER track property instead, which we
+			// write from draft-17 on. Draft-16 gets neither form; see Properties.encode.
+			if (version === Version.DRAFT_15 && this.properties.groupOrder !== undefined) {
+				params.groupOrder = this.properties.groupOrder;
+			}
+			if (this.largest !== undefined) {
+				params.largest = this.largest;
+			}
 			await params.encode(w, version);
+
+			// Track Properties are the final field, so nothing may follow.
+			await Properties.encode(w, this.properties, version);
 		}
 	}
 
@@ -170,6 +272,8 @@ export class SubscribeOk {
 				? await r.u62()
 				: undefined;
 		const trackAlias = await r.u62();
+		let largest: MessageLocation | undefined;
+		let properties: Properties.Properties = {};
 
 		if (version === Version.DRAFT_14) {
 			const expires = await r.u62();
@@ -181,19 +285,21 @@ export class SubscribeOk {
 
 			const contentExists = await r.bool();
 			if (contentExists) {
-				// Ignore largest group/object
-				await r.u62();
-				await r.u62();
+				const groupId = await r.u62();
+				const objectId = await r.u62();
+				largest = { groupId, objectId };
 			}
 
 			await Parameters.decode(r, version); // ignore parameters
 		} else {
-			// v15+: parameters followed by Track Properties (draft-17+)
-			await Parameters.decode(r, version);
-			await Properties.skip(r, version);
+			// v15+: parameters followed by Track Properties (draft-17+). LARGEST_OBJECT is
+			// required on every draft once the track has content, so rejecting it would tear
+			// down a session over a parameter compliant publishers must send.
+			largest = (await Parameters.decode(r, version)).largest;
+			properties = await Properties.decode(r, version);
 		}
 
-		return new SubscribeOk({ requestId, trackAlias });
+		return new SubscribeOk({ requestId, trackAlias, largest, properties });
 	}
 }
 

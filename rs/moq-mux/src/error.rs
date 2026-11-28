@@ -95,6 +95,10 @@ pub enum Error {
 	#[error("url: {0}")]
 	Url(#[from] url::ParseError),
 
+	/// Video metadata was supplied for an audio track.
+	#[error("video hint is not supported for audio tracks")]
+	UnexpectedVideoHint,
+
 	/// Unknown media format.
 	#[error("unknown format: {0}")]
 	UnknownFormat(String),
@@ -118,10 +122,31 @@ pub enum Error {
 	#[error("{0}")]
 	Other(std::sync::Arc<anyhow::Error>),
 
+	/// A timeline catalog section declared a timescale that isn't a valid
+	/// [`moq_net::Timescale`] (zero, or too large).
+	#[error("invalid timeline timescale: {0}")]
+	InvalidTimescale(u32),
+
 	/// Tried to set an application catalog section whose name collides with a
 	/// reserved media section (`video`/`audio`).
 	#[error("reserved catalog section: {0}")]
 	ReservedSection(String),
+
+	/// A rendition declared a container `kind` this build does not recognize, so its
+	/// frames cannot be parsed. Such a rendition must be ignored, not guessed at.
+	#[error("unsupported container: {0}")]
+	UnsupportedContainer(String),
+
+	/// A rendition's relative broadcast reference escaped above the origin root.
+	#[error("broadcast reference escapes above the root: {0}")]
+	InvalidBroadcastReference(String),
+}
+
+impl Error {
+	/// The error for a rendition whose container this build does not recognize.
+	pub(crate) fn unsupported_container(container: &hang::catalog::UnknownContainer) -> Self {
+		Self::UnsupportedContainer(container.kind().unwrap_or("<missing>").to_string())
+	}
 }
 
 impl From<anyhow::Error> for Error {

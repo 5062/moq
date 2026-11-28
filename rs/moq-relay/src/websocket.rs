@@ -1,5 +1,5 @@
 use futures::{Sink, Stream};
-use qmux::tungstenite;
+use qmux::ws::tungstenite;
 use std::{
 	pin::Pin,
 	sync::{Arc, atomic::Ordering},
@@ -8,11 +8,11 @@ use std::{
 
 use axum::{
 	extract::{Extension, OriginalUri, State, WebSocketUpgrade, ws::rejection::WebSocketUpgradeRejection},
-	http::{HeaderMap, StatusCode, Uri, header::HOST},
+	http::{HeaderMap, HeaderValue, StatusCode, Uri, header::HOST},
 	response::Response,
 };
 use moq_net::origin;
-use moq_net::stats::Handle;
+use moq_net::stats::Session;
 
 use crate::{Auth, AuthParams, web::MtlsPeer, web::WebState, web::landing_response};
 
@@ -21,6 +21,8 @@ pub(crate) async fn serve_ws(
 	OriginalUri(uri): OriginalUri,
 	headers: HeaderMap,
 	mtls: Option<Extension<MtlsPeer>>,
+	socket_stats: Option<Extension<crate::web::SocketStats>>,
+	Extension(versions): Extension<moq_net::Versions>,
 	State(state): State<Arc<WebState>>,
 ) -> axum::response::Result<Response> {
 	// If this isn't a WebSocket upgrade (e.g. a plain browser visit), serve
@@ -29,15 +31,12 @@ pub(crate) async fn serve_ws(
 		return Ok(landing_response());
 	};
 
-	// Advertise the full qmux × moq-net subprotocol matrix, with bare qmux
-	// fallbacks last. axum picks the first entry that the client also offered,
-	// so a modern client lands on `qmux-00.moq-lite-04`; old clients still
-	// match `webtransport` or `qmux-00.moql` and negotiate via SETUP.
-	let ws = ws.protocols(supported_subprotocols());
+	let alpns = versions.alpns();
+	let ws = negotiate_subprotocol(ws, &alpns)?;
 
 	let host = uri
 		.authority()
-		.map(|authority| authority.as_str())
+		.map(axum::http::uri::Authority::as_str)
 		.or_else(|| headers.get(HOST).and_then(|value| value.to_str().ok()))
 		.ok_or(StatusCode::BAD_REQUEST)?;
 	let mut params = request_auth_params(&state.auth, host, &uri)?;
@@ -50,7 +49,7 @@ pub(crate) async fn serve_ws(
 	};
 	let publish = state.cluster.publisher(&token);
 	let subscribe = state.cluster.subscriber(&token);
-	let stats = state.cluster.stats.tier(token.tier.clone());
+	let stats = state.cluster.stats.tier(token.tier.clone()).session(&token.root);
 
 	if publish.is_none() && subscribe.is_none() {
 		// Bad token, we can't publish or subscribe.
@@ -67,7 +66,18 @@ pub(crate) async fn serve_ws(
 		// Unfortunately, we need to convert from Axum to Tungstenite.
 		// Axum uses Tungstenite internally, but it's not exposed to avoid semvar issues.
 		let socket = WebSocketAdapter::new(socket);
-		let _ = handle_socket(id, socket, alpn, publish, subscribe, stats).await;
+		let session = SessionInputs {
+			id,
+			alpn,
+			versions,
+			publish,
+			subscribe,
+			stats,
+			socket_stats: socket_stats.map(|Extension(s)| s),
+		};
+		let auth = state.auth.clone();
+		let expired = async move { auth.expired(&token).await };
+		let _ = handle_socket(socket, session, expired).await;
 	}))
 }
 
@@ -78,14 +88,23 @@ fn request_auth_params(auth: &Auth, host: &str, uri: &Uri) -> Result<AuthParams,
 	Ok(auth.params_from_url(&url))
 }
 
-#[tracing::instrument("ws", err, skip_all, fields(id = _id))]
-async fn handle_socket<T>(
-	_id: u64,
-	socket: T,
+struct SessionInputs {
+	id: u64,
 	alpn: Option<String>,
+	versions: moq_net::Versions,
 	publish: Option<origin::Producer>,
 	subscribe: Option<origin::Producer>,
-	stats: Handle,
+	stats: Session,
+	/// The kernel's view of the socket under the upgrade, captured at accept time.
+	socket_stats: Option<crate::web::SocketStats>,
+}
+
+/// Serve one upgraded WebSocket until it closes or its credential expires.
+#[tracing::instrument("ws", err, skip_all, fields(id = session.id))]
+async fn handle_socket<T>(
+	socket: T,
+	session: SessionInputs,
+	expired: impl Future<Output = crate::Expired>,
 ) -> anyhow::Result<()>
 where
 	T: futures::Stream<Item = Result<tungstenite::Message, tungstenite::Error>>
@@ -94,10 +113,34 @@ where
 		+ Unpin
 		+ 'static,
 {
+	let SessionInputs {
+		id: _,
+		alpn,
+		versions,
+		publish,
+		subscribe,
+		stats,
+		socket_stats,
+	} = session;
+
 	// Wrap the WebSocket in a WebTransport compatibility layer. We have to
 	// forward the negotiated subprotocol explicitly; axum performed the
 	// upgrade, so qmux can't sniff it from the handshake.
-	let upgraded = qmux::ws::Upgraded::new(socket);
+	//
+	// Keep-alive is not optional here. A peer whose host crashes or whose
+	// network drops sends no FIN, so without a Ping/timeout the session stays
+	// open until OS-level TCP keep-alive probes it, typically hours. Every
+	// broadcast it published stays announced for that entire window and the
+	// announce propagates to the rest of the cluster. QUIC gets this from its
+	// idle timeout; WebSocket has no equivalent of its own.
+	let mut upgraded = qmux::ws::Upgraded::new(socket).with_keep_alive(qmux::ws::KeepAlive::default());
+	// Hand qmux the socket we captured before the upgrade erased it, so the session
+	// reports the kernel's RTT (and, on Linux, its delivery rate) from the start
+	// rather than only what QX_PING can measure a round trip later. This is what
+	// fills in the moq-lite PROBE for a WebSocket viewer.
+	if let Some(crate::web::SocketStats(stats)) = socket_stats {
+		upgraded = upgraded.with_socket_stats(stats);
+	}
 	let upgraded = match alpn.as_deref() {
 		Some(alpn) => upgraded.with_alpn(alpn),
 		None => upgraded,
@@ -106,7 +149,7 @@ where
 	// Only set the side the token actually grants. moq-net defaults the
 	// unset side to a fresh no-op origin, which is fine for a
 	// publish-only or subscribe-only token.
-	let mut server = moq_net::Server::new().with_stats(stats);
+	let mut server = moq_net::Server::new().with_versions(versions).with_stats(stats);
 	if let Some(subscribe) = subscribe {
 		server = server.with_publisher(&subscribe);
 	}
@@ -114,33 +157,91 @@ where
 		server = server.with_subscriber(publish);
 	}
 	// Hold the session so it doesn't close early; the driver serves it in place.
-	let (_session, driver) = server.accept(ws).await?;
-	driver.await.map_err(Into::into)
+	let (session, driver) = server.accept(ws).await?;
+	let mut driver = std::pin::pin!(driver);
+	tokio::select! {
+		res = &mut driver => res.map_err(Into::into),
+		reason = expired => {
+			tracing::info!(%reason, "credential no longer valid, closing session");
+			session.abort(moq_net::Error::Unauthorized);
+			// Drive the teardown so the close reaches the peer.
+			driver.await.map_err(Into::into)
+		}
+	}
+}
+
+/// Pick a subprotocol for the upgrade, or fail the handshake outright.
+///
+/// We advertise the configured qmux × moq-net subprotocol matrix, with bare
+/// qmux fallbacks last. axum picks the first entry that the client also offered, so
+/// a modern client lands on `qmux-01.moq-lite-05`; old clients still match
+/// `webtransport` or `qmux-00.moql` and negotiate via SETUP.
+///
+/// When the client offered subprotocols and none of them are ours, the
+/// qmux-over-WebSocket draft requires us to fail the handshake rather than
+/// upgrade with no selection: the client MUST treat a missing
+/// `Sec-WebSocket-Protocol` response header as a failure anyway, so upgrading
+/// only wastes a connection that has already agreed on nothing.
+///
+/// A client that offers no subprotocol at all is left alone: it upgrades and
+/// negotiates the moq version over moq-lite SETUP instead.
+fn negotiate_subprotocol(ws: WebSocketUpgrade, alpns: &[&str]) -> Result<WebSocketUpgrade, StatusCode> {
+	let supported = supported_subprotocols(alpns);
+
+	if !subprotocols_acceptable(ws.requested_protocols().map(HeaderValue::as_bytes), &supported) {
+		tracing::debug!("rejecting WebSocket upgrade: no supported subprotocol offered");
+		return Err(StatusCode::BAD_REQUEST);
+	}
+
+	Ok(ws.protocols(supported))
+}
+
+/// Whether the offered subprotocols leave us something to select.
+///
+/// True when the client offered one we support, or offered none at all. Empty
+/// entries are ignored so a blank header reads as "offered nothing" instead of
+/// as an identifier we don't know.
+fn subprotocols_acceptable<'a>(requested: impl IntoIterator<Item = &'a [u8]>, supported: &[String]) -> bool {
+	let mut offered = false;
+
+	for protocol in requested {
+		let protocol = protocol.trim_ascii();
+		if protocol.is_empty() {
+			continue;
+		}
+		offered = true;
+
+		if supported.iter().any(|s| s.as_bytes() == protocol) {
+			return true;
+		}
+	}
+
+	!offered
 }
 
 /// QMux wire-format versions that can ride under a `{prefix}.{alpn}` pair.
 /// Newest first so axum's exact-string match picks the freshest one.
 const QMUX_VERSIONS: &[qmux::Version] = &[qmux::Version::QMux01, qmux::Version::QMux00];
 
-/// moq-transport-18 and -19 require qmux-01, so we never pair them with qmux-00.
+/// moq-transport-18 and newer require qmux-01, so we never pair them with qmux-00.
 /// Mirrors `js/net`'s `connect.ts` and moq-native's `websocket_subprotocols`.
-const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-19"];
+const QMUX01_ONLY_ALPNS: &[&str] = &["moqt-18", "moqt-19", "moqt-20", "moqt-21"];
 
 /// Subprotocols to advertise on the WebSocket upgrade.
 ///
-/// Generates the cross product of [`QMUX_VERSIONS`] × `moq_net::ALPNS`, with
+/// Generates the cross product of `alpns` × [`QMUX_VERSIONS`], with
 /// the bare qmux fallbacks (`qmux-01`, `qmux-00`, `webtransport`) appended
 /// last so versioned subprotocols always win the exact-string match axum
 /// performs. Without the versioned entries, axum picks bare `webtransport`,
 /// qmux can't resolve a moq version from it, and the relay silently
 /// downgrades clients to Lite02 via SETUP-based negotiation.
 ///
-/// `qmux-00.moqt-1{8,9}` is excluded: moq-transport-18 and -19 require qmux-01, so
-/// those pairs are illegal.
-fn supported_subprotocols() -> Vec<String> {
-	let mut out = Vec::with_capacity(QMUX_VERSIONS.len() * moq_net::ALPNS.len() + qmux::ALPNS.len());
-	for &version in QMUX_VERSIONS {
-		for &alpn in moq_net::ALPNS {
+/// `qmux-00.moqt-{18,19,20,21}` is excluded: moq-transport-18 and newer require
+/// qmux-01, so those pairs are illegal.
+fn supported_subprotocols(alpns: &[&str]) -> Vec<String> {
+	let mut out = Vec::with_capacity(QMUX_VERSIONS.len() * alpns.len() + qmux::ALPNS.len());
+	for &alpn in alpns {
+		for &version in QMUX_VERSIONS {
 			if version == qmux::Version::QMux00 && QMUX01_ONLY_ALPNS.contains(&alpn) {
 				continue;
 			}
@@ -210,14 +311,14 @@ fn map_axum_error(err: axum::Error) -> tungstenite::Error {
 
 fn axum_to_tungstenite(message: axum::extract::ws::Message) -> tungstenite::Message {
 	match message {
-		axum::extract::ws::Message::Text(text) => tungstenite::Message::Text(text.to_string().into()),
-		axum::extract::ws::Message::Binary(bin) => tungstenite::Message::Binary(Vec::from(bin).into()),
-		axum::extract::ws::Message::Ping(ping) => tungstenite::Message::Ping(Vec::from(ping).into()),
-		axum::extract::ws::Message::Pong(pong) => tungstenite::Message::Pong(Vec::from(pong).into()),
+		axum::extract::ws::Message::Text(text) => tungstenite::Message::Text(axum_text_to_tungstenite(text)),
+		axum::extract::ws::Message::Binary(bin) => tungstenite::Message::Binary(bin),
+		axum::extract::ws::Message::Ping(ping) => tungstenite::Message::Ping(ping),
+		axum::extract::ws::Message::Pong(pong) => tungstenite::Message::Pong(pong),
 		axum::extract::ws::Message::Close(close) => {
 			tungstenite::Message::Close(close.map(|c| tungstenite::protocol::CloseFrame {
 				code: c.code.into(),
-				reason: c.reason.to_string().into(),
+				reason: axum_text_to_tungstenite(c.reason),
 			}))
 		}
 	}
@@ -225,18 +326,30 @@ fn axum_to_tungstenite(message: axum::extract::ws::Message) -> tungstenite::Mess
 
 fn tungstenite_to_axum(message: tungstenite::Message) -> axum::extract::ws::Message {
 	match message {
-		tungstenite::Message::Text(text) => axum::extract::ws::Message::Text(text.to_string().into()),
-		tungstenite::Message::Binary(bin) => axum::extract::ws::Message::Binary(Vec::from(bin).into()),
-		tungstenite::Message::Ping(ping) => axum::extract::ws::Message::Ping(Vec::from(ping).into()),
-		tungstenite::Message::Pong(pong) => axum::extract::ws::Message::Pong(Vec::from(pong).into()),
+		tungstenite::Message::Text(text) => axum::extract::ws::Message::Text(tungstenite_text_to_axum(text)),
+		tungstenite::Message::Binary(bin) => axum::extract::ws::Message::Binary(bin),
+		tungstenite::Message::Ping(ping) => axum::extract::ws::Message::Ping(ping),
+		tungstenite::Message::Pong(pong) => axum::extract::ws::Message::Pong(pong),
 		tungstenite::Message::Frame(_frame) => unreachable!(),
 		tungstenite::Message::Close(close) => {
 			axum::extract::ws::Message::Close(close.map(|c| axum::extract::ws::CloseFrame {
 				code: c.code.into(),
-				reason: c.reason.to_string().into(),
+				reason: tungstenite_text_to_axum(c.reason),
 			}))
 		}
 	}
+}
+
+fn axum_text_to_tungstenite(text: axum::extract::ws::Utf8Bytes) -> tungstenite::Utf8Bytes {
+	axum::body::Bytes::from(text)
+		.try_into()
+		.expect("axum text is valid UTF-8")
+}
+
+fn tungstenite_text_to_axum(text: tungstenite::Utf8Bytes) -> axum::extract::ws::Utf8Bytes {
+	axum::body::Bytes::from(text)
+		.try_into()
+		.expect("tungstenite text is valid UTF-8")
 }
 
 #[cfg(test)]
@@ -245,7 +358,7 @@ mod tests {
 	use crate::AuthConfig;
 	use axum::{Router, extract::WebSocketUpgrade, routing::any};
 	use futures::SinkExt;
-	use std::{io, time::Duration};
+	use std::{io, sync::atomic::AtomicBool, time::Duration};
 	use tokio::sync::mpsc;
 	// Brings `qmux::Session::protocol` and `::closed` into scope.
 	use web_transport_trait::Session as _;
@@ -291,6 +404,50 @@ mod tests {
 		assert!(matches!(close, Err(tungstenite::Error::ConnectionClosed)));
 	}
 
+	#[test]
+	fn websocket_binary_conversion_is_zero_copy() {
+		let payload = axum::body::Bytes::from(vec![1, 2, 3]);
+		let retained = payload.clone();
+		let tungstenite::Message::Binary(converted) = axum_to_tungstenite(axum::extract::ws::Message::Binary(payload))
+		else {
+			panic!("expected binary message");
+		};
+		assert_eq!(converted, retained);
+		assert_eq!(converted.as_ptr(), retained.as_ptr());
+
+		let payload = axum::body::Bytes::from(vec![4, 5, 6]);
+		let retained = payload.clone();
+		let axum::extract::ws::Message::Binary(converted) = tungstenite_to_axum(tungstenite::Message::Binary(payload))
+		else {
+			panic!("expected binary message");
+		};
+		assert_eq!(converted, retained);
+		assert_eq!(converted.as_ptr(), retained.as_ptr());
+	}
+
+	#[test]
+	fn websocket_text_conversion_is_zero_copy() {
+		let payload = axum::body::Bytes::from("hello from axum");
+		let retained = payload.clone();
+		let text = axum::extract::ws::Utf8Bytes::try_from(payload).expect("valid UTF-8");
+		let tungstenite::Message::Text(converted) = axum_to_tungstenite(axum::extract::ws::Message::Text(text)) else {
+			panic!("expected text message");
+		};
+		let converted = axum::body::Bytes::from(converted);
+		assert_eq!(converted, retained);
+		assert_eq!(converted.as_ptr(), retained.as_ptr());
+
+		let payload = axum::body::Bytes::from("hello from tungstenite");
+		let retained = payload.clone();
+		let text = tungstenite::Utf8Bytes::try_from(payload).expect("valid UTF-8");
+		let axum::extract::ws::Message::Text(converted) = tungstenite_to_axum(tungstenite::Message::Text(text)) else {
+			panic!("expected text message");
+		};
+		let converted = axum::body::Bytes::from(converted);
+		assert_eq!(converted, retained);
+		assert_eq!(converted.as_ptr(), retained.as_ptr());
+	}
+
 	#[tokio::test]
 	async fn websocket_auth_applies_subdomain_routing() {
 		let config: AuthConfig = serde_json::from_value(serde_json::json!({
@@ -309,7 +466,7 @@ mod tests {
 	}
 
 	/// The newest moq ALPN both sides agree on. Derived from the same source
-	/// of truth that `supported_subprotocols` and `qmux::Client::with_protocols`
+	/// of truth that `supported_subprotocols` and `qmux::ws::Client::with_protocols`
 	/// consume, so adding a new ALPN doesn't break these tests independently
 	/// of the production logic.
 	fn newest_moq_alpn() -> &'static str {
@@ -322,17 +479,17 @@ mod tests {
 
 	#[test]
 	fn supported_subprotocols_lists_full_matrix() {
-		// Guard the literals: they must stay the IETF draft-18/19 ALPNs
-		// (wire 0xff000012 / 0xff000013).
+		// Guard the literals: they must stay the IETF draft-18-and-newer ALPNs
+		// (wire 0xff000012 through 0xff000015).
 		assert_eq!(
 			QMUX01_ONLY_ALPNS
 				.iter()
 				.map(|&a| moq_net::Version::from_alpn(a).map(|v| v.code()))
 				.collect::<Vec<_>>(),
-			vec![Some(0xff000012), Some(0xff000013)]
+			vec![Some(0xff000012), Some(0xff000013), Some(0xff000014), Some(0xff000015)]
 		);
 
-		let list = supported_subprotocols();
+		let list = supported_subprotocols(moq_net::ALPNS);
 
 		// Newest moq ALPN under the preferred prefix must come first so axum
 		// picks it whenever the client offers it.
@@ -340,7 +497,7 @@ mod tests {
 		assert_eq!(list.first().map(String::as_str), Some(expected_first.as_str()));
 
 		// Every moq ALPN must appear under every qmux wire version, except the
-		// illegal `qmux-00.moqt-1{8,9}` pairs (moq-transport-18/19 need qmux-01).
+		// illegal `qmux-00.moqt-{18,19,20,21}` pairs (moq-transport-18 and newer need qmux-01).
 		for &version in QMUX_VERSIONS {
 			for &alpn in moq_net::ALPNS {
 				let entry = format!("{}{alpn}", version.prefix());
@@ -372,6 +529,130 @@ mod tests {
 		}
 	}
 
+	#[test]
+	fn supported_subprotocols_only_lists_configured_alpns() {
+		let list = supported_subprotocols(&["moqt-16"]);
+
+		assert!(list.contains(&"qmux-01.moqt-16".to_string()));
+		assert!(list.contains(&"qmux-00.moqt-16".to_string()));
+		assert!(list.iter().all(|entry| !entry.contains("moq-lite")));
+		assert!(list.iter().all(|entry| !entry.contains("moqt-19")));
+	}
+
+	#[test]
+	fn supported_subprotocols_preserves_moq_preference_across_qmux_versions() {
+		let list = supported_subprotocols(&["moqt-16", "moqt-18"]);
+		let preferred = list
+			.iter()
+			.position(|entry| entry == "qmux-00.moqt-16")
+			.expect("missing preferred moqt-16 pair");
+		let newer_qmux = list
+			.iter()
+			.position(|entry| entry == "qmux-01.moqt-18")
+			.expect("missing moqt-18 pair");
+
+		assert!(
+			preferred < newer_qmux,
+			"configured MoQ preference must outrank QMux version preference: {list:?}",
+		);
+	}
+
+	#[test]
+	fn subprotocols_acceptable_requires_a_match_when_any_are_offered() {
+		let supported = supported_subprotocols(moq_net::ALPNS);
+		let known = supported.first().expect("no supported subprotocols").clone();
+
+		// Offering nothing is the legacy route: upgrade and negotiate via SETUP.
+		assert!(subprotocols_acceptable([], &supported));
+		// A blank header carries no identifier, so it reads the same way.
+		assert!(subprotocols_acceptable([b"" as &[u8], b"  "], &supported));
+
+		// Something we know, alone or among identifiers we don't.
+		assert!(subprotocols_acceptable([known.as_bytes()], &supported));
+		assert!(subprotocols_acceptable(
+			[b"bogus-99" as &[u8], known.as_bytes()],
+			&supported
+		));
+
+		// Nothing we know: the draft says fail the handshake.
+		assert!(!subprotocols_acceptable([b"bogus-99" as &[u8]], &supported));
+		assert!(!subprotocols_acceptable([b"bogus-99" as &[u8], b"soap"], &supported));
+
+		// Near misses must not sneak through a prefix or substring match.
+		assert!(!subprotocols_acceptable(
+			[format!("{known}-next").as_bytes()],
+			&supported
+		));
+	}
+
+	/// Send a raw WebSocket handshake and return its HTTP status line.
+	///
+	/// `protocols` is the `Sec-WebSocket-Protocol` request header, omitted when
+	/// `None`. Hand-rolled because a qmux client always appends the bare
+	/// fallbacks we support, so it can't express "offers only what we reject".
+	async fn handshake_status(addr: std::net::SocketAddr, protocols: Option<&str>) -> String {
+		use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+		let mut request = format!(
+			"GET / HTTP/1.1\r\n\
+			 Host: {addr}\r\n\
+			 Upgrade: websocket\r\n\
+			 Connection: Upgrade\r\n\
+			 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+			 Sec-WebSocket-Version: 13\r\n"
+		);
+		if let Some(protocols) = protocols {
+			request.push_str(&format!("Sec-WebSocket-Protocol: {protocols}\r\n"));
+		}
+		request.push_str("\r\n");
+
+		let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+		stream.write_all(request.as_bytes()).await.expect("write request");
+
+		// Read through the newline rather than taking whatever one read returns:
+		// TCP is free to split the status line across segments. We never read
+		// past it, so the headers and body stay in the socket.
+		let mut stream = BufReader::new(stream);
+		let mut status = Vec::new();
+		tokio::time::timeout(Duration::from_secs(5), stream.read_until(b'\n', &mut status))
+			.await
+			.expect("server did not respond")
+			.expect("read response");
+
+		String::from_utf8_lossy(&status).trim_end().to_owned()
+	}
+
+	/// A client offering only subprotocols we don't support must fail the
+	/// handshake, per draft-lcurley-qmux-websocket. Upgrading anyway leaves the
+	/// connection with no negotiated ALPN, which the client is required to treat
+	/// as a failure regardless.
+	#[tokio::test]
+	async fn axum_ws_rejects_unsupported_subprotocols() {
+		let (addr, _rx) = spawn_test_server().await;
+
+		let status = handshake_status(addr, Some("bogus-99, soap")).await;
+		assert!(
+			status.starts_with("HTTP/1.1 400"),
+			"unsupported subprotocols must fail the handshake, got {status:?}",
+		);
+
+		// A supported identifier still upgrades.
+		let supported = supported_subprotocols(moq_net::ALPNS);
+		let known = supported.first().expect("no supported subprotocols");
+		let status = handshake_status(addr, Some(&format!("bogus-99, {known}"))).await;
+		assert!(
+			status.starts_with("HTTP/1.1 101"),
+			"a supported subprotocol must upgrade, got {status:?}",
+		);
+
+		// No header at all is the legacy route: upgrade, negotiate via SETUP.
+		let status = handshake_status(addr, None).await;
+		assert!(
+			status.starts_with("HTTP/1.1 101"),
+			"offering no subprotocol must still upgrade, got {status:?}",
+		);
+	}
+
 	/// What a single accepted WebSocket connection negotiated, as seen by the server.
 	#[derive(Debug)]
 	struct Observed {
@@ -391,8 +672,8 @@ mod tests {
 		let route = any(move |ws: WebSocketUpgrade| {
 			let tx = tx.clone();
 			async move {
-				let ws = ws.protocols(supported_subprotocols());
-				ws.on_upgrade(move |socket| async move {
+				let ws = negotiate_subprotocol(ws, moq_net::ALPNS)?;
+				Ok::<_, StatusCode>(ws.on_upgrade(move |socket| async move {
 					let wire = socket.protocol().and_then(|h| h.to_str().ok()).map(str::to_owned);
 					let socket = WebSocketAdapter::new(socket);
 
@@ -409,7 +690,7 @@ mod tests {
 					// Hold the session open so the client stays alive long enough
 					// to observe the negotiated subprotocol.
 					let _ = session.closed().await;
-				})
+				}))
 			}
 		});
 
@@ -447,7 +728,7 @@ mod tests {
 	async fn axum_ws_negotiates_newest_moq_alpn() {
 		let (addr, mut rx) = spawn_test_server().await;
 
-		let session = qmux::Client::new()
+		let session = qmux::ws::Client::new()
 			.with_protocols(moq_net::ALPNS.iter().map(|&a| (a, &[] as &[qmux::Version])))
 			.connect(&format!("ws://{addr}/"))
 			.await
@@ -479,14 +760,14 @@ mod tests {
 		let (addr, mut rx) = spawn_test_server().await;
 		let url = format!("ws://{addr}/");
 
-		for entry in supported_subprotocols() {
+		for entry in supported_subprotocols(moq_net::ALPNS) {
 			// Bare fallbacks can't be offered in isolation via the qmux client API;
 			// they're covered by `axum_ws_negotiates_newest_moq_alpn`.
 			let Some((version, app)) = split_pair(&entry) else {
 				continue;
 			};
 
-			let session = qmux::Client::new()
+			let session = qmux::ws::Client::new()
 				.with_protocol(app, &[version])
 				.connect(&url)
 				.await
@@ -508,7 +789,7 @@ mod tests {
 		// rather than failing: we always accept a bare web-transport connection, and
 		// there's no other qmux version worth negotiating for moqt-18. It just never
 		// lands on `moqt-18`.
-		let session = qmux::Client::new()
+		let session = qmux::ws::Client::new()
 			.with_protocol("moqt-18", &[qmux::Version::QMux00])
 			.connect(&url)
 			.await
@@ -526,5 +807,124 @@ mod tests {
 			observed.wire,
 		);
 		drop(session);
+	}
+
+	/// One leg of an in-memory WebSocket pair.
+	///
+	/// Reading can be frozen: once the flag is set the stream parks forever
+	/// instead of yielding `None`. That is the failure this is here to model --
+	/// a peer whose host or network vanished sends no close frame and no FIN, so
+	/// the socket stays readable-but-silent indefinitely.
+	struct Pipe {
+		incoming: mpsc::UnboundedReceiver<tungstenite::Message>,
+		outgoing: mpsc::UnboundedSender<tungstenite::Message>,
+		frozen: Arc<AtomicBool>,
+	}
+
+	impl Pipe {
+		fn new(
+			incoming: mpsc::UnboundedReceiver<tungstenite::Message>,
+			outgoing: mpsc::UnboundedSender<tungstenite::Message>,
+			frozen: Arc<AtomicBool>,
+		) -> Self {
+			Self {
+				incoming,
+				outgoing,
+				frozen,
+			}
+		}
+	}
+
+	impl Stream for Pipe {
+		type Item = Result<tungstenite::Message, tungstenite::Error>;
+
+		fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+			if self.frozen.load(Ordering::Relaxed) {
+				return Poll::Pending;
+			}
+			self.incoming.poll_recv(cx).map(|msg| msg.map(Ok))
+		}
+	}
+
+	impl Sink<tungstenite::Message> for Pipe {
+		type Error = tungstenite::Error;
+
+		fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn start_send(self: Pin<&mut Self>, message: tungstenite::Message) -> Result<(), Self::Error> {
+			// A receiver that went away is the peer hanging up, not an error we
+			// need to surface: the read half reports the close.
+			let _ = self.outgoing.send(message);
+			Ok(())
+		}
+
+		fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+			Poll::Ready(Ok(()))
+		}
+
+		fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+			Poll::Ready(Ok(()))
+		}
+	}
+
+	/// Regression: a WebSocket peer that goes silent without closing must be
+	/// reaped by the keep-alive, not held open forever.
+	///
+	/// Without `with_keep_alive` on the server's upgrade, nothing in the stack
+	/// bounds this: qmux's handshake timeout has already passed, WebSocket has no
+	/// idle timeout of its own, and the OS won't probe for hours. The session --
+	/// and every broadcast announced through it -- would live until the process
+	/// restarts. Time is paused, so the 5s ping / 30s deadline elapse instantly.
+	#[tokio::test(start_paused = true)]
+	async fn keep_alive_reaps_a_silent_peer() {
+		let alpn = format!("{}{}", preferred_qmux_prefix(), newest_moq_alpn());
+		let (client_to_server, server_incoming) = mpsc::unbounded_channel();
+		let (server_to_client, client_incoming) = mpsc::unbounded_channel();
+		let frozen = Arc::new(AtomicBool::new(false));
+
+		let session = SessionInputs {
+			id: 0,
+			alpn: Some(alpn.clone()),
+			versions: moq_net::Versions::all(),
+			publish: None,
+			subscribe: None,
+			stats: Session::default(),
+			// No descriptor to hand over: this drives the transport directly rather
+			// than through an accepted socket.
+			socket_stats: None,
+		};
+		let server = tokio::spawn(handle_socket(
+			Pipe::new(server_incoming, server_to_client, frozen.clone()),
+			session,
+			std::future::pending::<crate::Expired>(),
+		));
+
+		// A real qmux peer, so the transport handshake completes and its 10s
+		// timeout is out of the picture before we go silent. It never speaks moq,
+		// so the server is parked awaiting SETUP -- exactly where an idle
+		// publisher's session sits between groups.
+		let client = qmux::ws::Upgraded::new(Pipe::new(
+			client_incoming,
+			client_to_server,
+			Arc::new(AtomicBool::new(false)),
+		))
+		.with_alpn(&alpn)
+		.connect();
+
+		// Paused time only advances once every task is idle, so this resolves
+		// exactly when both ends have settled.
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		frozen.store(true, Ordering::Relaxed);
+
+		// Generous versus the 30s deadline: this asserts termination, not timing.
+		tokio::time::timeout(Duration::from_secs(300), server)
+			.await
+			.expect("a silent WebSocket peer must be reaped by the keep-alive")
+			.expect("server task panicked")
+			.expect_err("the session ends on the keep-alive timeout, never cleanly");
+
+		drop(client);
 	}
 }

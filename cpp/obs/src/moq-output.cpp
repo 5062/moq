@@ -2,52 +2,123 @@
 #include <obs.hpp>
 
 #include "moq-output.h"
+#include "moq-settings.h"
+#include "moq-url.h"
+#include "logger.h"
 #include "util/util_uint64.h"
+
+#include <cstring>
+#include <string>
 
 extern "C" {
 #include "moq.h"
 }
 
+namespace {
+
+bool LooksGenericOffline(const std::string &reason)
+{
+	if (reason.empty() || reason == "offline")
+		return true;
+	// Case-insensitive contains for "offline" only as a whole-ish token.
+	for (size_t i = 0; i + 6 < reason.size() + 1; i++) {
+		char buf[8] = {};
+		for (int j = 0; j < 7 && i + j < reason.size(); j++) {
+			char c = reason[i + j];
+			buf[j] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+		}
+		if (std::strncmp(buf, "offline", 7) == 0)
+			return true;
+	}
+	return false;
+}
+
+bool IsAuthFailure(int code, const std::string &reason)
+{
+	if (code == -34 || code == -35)
+		return true;
+	std::string lower = reason;
+	for (char &c : lower) {
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<char>(c - 'A' + 'a');
+	}
+	return lower.find("unauthorized") != std::string::npos || lower.find("forbidden") != std::string::npos;
+}
+
+// Dial URL scheme only. https races WebTransport vs WebSocket in moq-native;
+// libmoq does not yet expose which won, so do not invent a transport name here.
+std::string DialSchemeLabel(const std::string &url)
+{
+	const auto colon = url.find(':');
+	if (colon == std::string::npos || colon == 0)
+		return {};
+	std::string scheme = url.substr(0, colon);
+	for (char &c : scheme) {
+		if (c >= 'A' && c <= 'Z')
+			c = static_cast<char>(c - 'A' + 'a');
+	}
+	if (scheme == "moqt" || scheme == "moql" || scheme == "quic")
+		return "quic";
+	if (scheme == "tcp")
+		return "tcp";
+	if (scheme == "unix")
+		return "unix";
+	return scheme;
+}
+
+} // namespace
+
 MoQOutput::MoQOutput(obs_data_t *, obs_output_t *output)
 	: output(output),
-	  server_url(),
+	  state(std::make_shared<SessionState>(output)),
 	  path(),
 	  total_bytes_sent(0),
-	  connect_time_ms(0),
 	  origin(moq_origin_create()),
-	  session(0),
-	  broadcast(0),
-	  outstanding_sessions(0)
+	  broadcast(0)
 {
 }
 
 MoQOutput::~MoQOutput()
 {
-	// Finish the broadcast before closing the origin, matching the libmoq
-	// teardown order (broadcast first). Stop() skips it once zeroed.
-	if (broadcast > 0) {
-		moq_publish_finish(broadcast);
-		broadcast = 0;
-	}
-	moq_origin_close(origin);
-
+	// Retires the attempt, so a terminal callback that is still in flight won't
+	// signal a stop on an output that is going away.
 	Stop();
 
-	// Wait for any outstanding session terminal callback to fire before `this`
-	// is freed, so a late callback on the libmoq runtime thread can't touch freed
-	// memory. Bounded so a missing terminal degrades to a warning, not a hang.
-	std::unique_lock<std::mutex> lock(session_mutex);
-	if (!session_cv.wait_for(lock, std::chrono::seconds(2), [this] { return outstanding_sessions == 0; }))
-		LOG_WARNING("Output teardown timed out with %d MoQ session callback(s) outstanding",
-			    outstanding_sessions);
+	// Reset() closed the session and finished the tracks and the broadcast, so
+	// the origin has no children left.
+	moq_origin_close(origin);
+
+	// Give up the frontend. A terminal callback still in flight holds its own
+	// reference to the shared state, so nothing here waits on the libmoq runtime:
+	// whenever it arrives it finds the state detached and reports nothing.
+	state->Detach();
+}
+
+void MoQOutput::SessionState::Detach()
+{
+	// A callback that has already decided to report parks here, so this returns
+	// only once nothing is inside an OBS call and the output can be freed.
+	std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
+	output = nullptr;
+}
+
+void MoQOutput::SessionState::SignalStop(int code)
+{
+	std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
+	if (output)
+		obs_output_signal_stop(output, code);
 }
 
 bool MoQOutput::Start()
 {
+	// OBS restarts a reconnecting output by calling start again with no stop in
+	// between, so drop whatever the previous attempt left behind.
+	Reset();
+
 	obs_service_t *service = obs_output_get_service(output);
 	if (!service) {
 		LOG_ERROR("Failed to get service from output");
-		obs_output_signal_stop(output, OBS_OUTPUT_ERROR);
+		state->SignalStop(OBS_OUTPUT_ERROR);
 		return false;
 	}
 
@@ -62,10 +133,10 @@ bool MoQOutput::Start()
 	}
 
 	const char *server_value = obs_service_get_connect_info(service, OBS_SERVICE_CONNECT_INFO_SERVER_URL);
-	server_url = server_value ? server_value : "";
-	if (server_url.empty()) {
+	const std::string url = server_value ? server_value : "";
+	if (url.empty()) {
 		LOG_ERROR("Server URL is empty");
-		obs_output_signal_stop(output, OBS_OUTPUT_BAD_PATH);
+		state->SignalStop(OBS_OUTPUT_BAD_PATH);
 		return false;
 	}
 
@@ -86,50 +157,76 @@ bool MoQOutput::Start()
 		return false;
 	}
 
-	LOG_INFO("Connecting to MoQ server: %s", server_url.c_str());
-
-	connect_start = std::chrono::steady_clock::now();
-
-	// Create a callback to log when the session is connected or closed.
-	// libmoq status codes (>= 0.3.0): > 0 = (re)connected (epoch), 0 = closed
-	// cleanly (terminal), < 0 = fatal/reconnect-gave-up (terminal).
-	auto session_connect_callback = [](void *user_data, int code) {
-		auto self = static_cast<MoQOutput *>(user_data);
-
-		if (code > 0) {
-			auto elapsed = std::chrono::steady_clock::now() - self->connect_start;
-			self->connect_time_ms = static_cast<int>(
-				std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
-			LOG_INFO("MoQ session connected (%d ms, epoch %d): %s", self->connect_time_ms.load(), code,
-				 self->server_url.c_str());
-		} else {
-			// Terminal callback (0 = clean close, < 0 = fatal): the session task
-			// has ended and will not touch `self` again. Release the lifetime
-			// reference the destructor waits on. This is the last access to `self`.
-			LOG_INFO("MoQ session closed (%d): %s", code, self->server_url.c_str());
-			std::lock_guard<std::mutex> lock(self->session_mutex);
-			if (--self->outstanding_sessions == 0)
-				self->session_cv.notify_all();
-		}
-	};
-
-	// Pre-account for the session subscription before handing `this` to libmoq:
-	// the connection can fail and fire its terminal callback before connect
-	// returns, and the destructor must wait for that callback.
-	{
-		std::lock_guard<std::mutex> lock(session_mutex);
-		outstanding_sessions++;
+	// Advanced settings live on the service alongside the URL and path. A 0 handle
+	// means the group is switched off, which moq_client_connect reads as "defaults":
+	// the same dial moq_session_connect would have made.
+	OBSDataAutoRelease service_settings = obs_service_get_settings(service);
+	int client = MoQSettings::CreateClient(service_settings);
+	if (client < 0) {
+		// CreateClient logged which setting was rejected and why. Refusing to start
+		// beats connecting with a setting the user asked for quietly dropped.
+		obs_output_set_last_error(output, "Invalid advanced MoQ settings; see the log for details.");
+		state->SignalStop(OBS_OUTPUT_CONNECT_FAILED);
+		return false;
 	}
+
+	LOG_INFO("Connecting to MoQ server: %s", MoQRedactUrl(url).c_str());
+
+	// Held from the connect through obs_output_begin_data_capture. The status
+	// callback takes the same lock before reporting anything, so this attempt's
+	// terminal cannot signal a failure against an output that is only half
+	// started: it waits until the output is committed, and OBS then handles the
+	// stop through its normal active-output path.
+	std::lock_guard<std::recursive_mutex> signal_lock(state->signal_mutex);
+
+	uint64_t attempt;
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		attempt = state->attempt;
+		state->url = url;
+	}
+
+	// Everything the callbacks need about this attempt, copied so they never read
+	// a member the next Start() may be rewriting, plus the reference that keeps
+	// the shared state alive. Freed by the terminal callback, so it outlives this
+	// scope.
+	auto ref = new SessionRef{state, attempt, url, std::chrono::steady_clock::now()};
 
 	// Start establishing a session with the MoQ server
 	// NOTE: You could publish the same broadcasts to multiple sessions if you want (redundant ingest).
-	session = moq_session_connect(server_url.data(), server_url.size(), origin, 0, session_connect_callback, this);
-	if (session < 0) {
-		LOG_ERROR("Failed to initialize MoQ server: %d", session);
-		// No subscription was created, so no terminal will fire; undo the ref.
-		std::lock_guard<std::mutex> lock(session_mutex);
-		if (--outstanding_sessions == 0)
-			session_cv.notify_all();
+	int handle =
+		moq_client_connect(url.data(), url.size(), (uint32_t)client, origin, 0, MoQOutput::SessionStatus, ref);
+
+	// The connect copied the config, so the handle has done its job either way.
+	if (client > 0)
+		moq_client_close(client);
+
+	if (handle < 0) {
+		const char *reason = moq_error();
+		LOG_ERROR("Failed to initialize MoQ server: %d: %s", handle, reason ? reason : "unknown error");
+		obs_output_set_last_error(output, reason ? reason : "Failed to initialize MoQ connection");
+		// No subscription was created, so no terminal will fire; drop the reference.
+		delete ref;
+		return false;
+	}
+
+	bool superseded;
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		// Holding signal_mutex keeps this attempt current: libmoq delivers the
+		// terminal on its runtime thread, which parks in SessionState::Closed until
+		// we commit. The check stands guard over that assumption rather than
+		// trusting libmoq's threading to stay as it is.
+		superseded = state->attempt != attempt;
+		if (!superseded)
+			state->session = handle;
+	}
+
+	if (superseded) {
+		// The session died during connect without going through the callback's
+		// signal path. Refuse the start rather than capturing into a dead session;
+		// OBS surfaces the last error we recorded when info.start returns false.
+		LOG_ERROR("MoQ session failed before the output started: %s", MoQRedactUrl(url).c_str());
 		return false;
 	}
 
@@ -155,11 +252,41 @@ bool MoQOutput::Start()
 
 void MoQOutput::Stop(bool signal)
 {
-	// Close the session
-	if (session > 0) {
-		moq_session_close(session);
-		session = 0;
+	std::lock_guard<std::recursive_mutex> signal_lock(state->signal_mutex);
+
+	Reset();
+
+	if (signal) {
+		state->SignalStop(OBS_OUTPUT_SUCCESS);
 	}
+}
+
+void MoQOutput::Reset()
+{
+	// Excludes the status callback's report: retiring the attempt and signalling
+	// a failure must not interleave, or a stop that already happened gets followed
+	// by a failure OBS turns into a reconnect.
+	std::lock_guard<std::recursive_mutex> signal_lock(state->signal_mutex);
+
+	int stale;
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		// Retire the attempt so an in-flight terminal callback stays out of the way.
+		state->attempt++;
+		state->connected = false;
+		state->connect_time_ms = 0;
+		state->epoch = 0;
+		state->url.clear();
+		state->last_failure_code = 0;
+		state->last_failure_reason.clear();
+		stale = state->session;
+		state->session = 0;
+	}
+
+	// Outside the lock: the status callback takes state->mutex, and libmoq is
+	// free to run it on its own thread while we're here.
+	if (stale > 0)
+		moq_session_close(stale);
 
 	for (auto &[encoder, handle] : video_tracks) {
 		if (handle > 0)
@@ -179,19 +306,191 @@ void MoQOutput::Stop(bool signal)
 		moq_publish_finish(broadcast);
 		broadcast = 0;
 	}
+}
 
-	if (signal) {
-		obs_output_signal_stop(output, OBS_OUTPUT_SUCCESS);
+bool MoQOutput::TryGetConnectionStats(ConnectionStats *out)
+{
+	if (!out)
+		return false;
+
+	uint32_t handle;
+	uint64_t attempt;
+	std::string dialUrl;
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		if (state->session == 0)
+			return false;
+		handle = static_cast<uint32_t>(state->session);
+		attempt = state->attempt;
+		dialUrl = state->url;
 	}
 
-	return;
+	moq_connection_snapshot connection{};
+	const int32_t rc = moq_session_snapshot(handle, &connection);
+	if (rc != 0) {
+		const char *message = moq_error();
+		const std::string next = message && *message ? message : "offline";
+		std::lock_guard<std::mutex> lock(state->mutex);
+		if (state->attempt != attempt)
+			return false;
+		// Keep a more specific prior failure (unauthorized) over a generic offline blip.
+		if (state->last_failure_reason.empty() || LooksGenericOffline(state->last_failure_reason) ||
+		    !LooksGenericOffline(next) || IsAuthFailure(rc, next)) {
+			state->last_failure_code = rc;
+			state->last_failure_reason = next;
+		}
+		return false;
+	}
+
+	const auto &raw = connection.stats;
+	ConnectionStats snapshot;
+	snapshot.reconnects = GetReconnectCount();
+	snapshot.rtt_valid = raw.rtt_valid;
+	snapshot.rtt_ms = raw.rtt_valid ? static_cast<double>(raw.rtt_us) / 1000.0 : 0;
+	snapshot.send_rate_valid = raw.send_rate_valid;
+	snapshot.send_rate_bps = raw.send_rate_valid ? static_cast<double>(raw.send_rate_bps) : 0;
+	snapshot.recv_rate_valid = raw.recv_rate_valid;
+	snapshot.recv_rate_bps = raw.recv_rate_valid ? static_cast<double>(raw.recv_rate_bps) : 0;
+	snapshot.bytes_sent_valid = raw.bytes_sent_valid;
+	snapshot.bytes_sent = raw.bytes_sent_valid ? raw.bytes_sent : 0;
+	if (raw.packets_sent_valid && raw.packets_lost_valid && raw.packets_sent > 0) {
+		snapshot.loss_valid = true;
+		snapshot.loss_pct =
+			100.0 * static_cast<double>(raw.packets_lost) / static_cast<double>(raw.packets_sent);
+	}
+	snapshot.dial = DialSchemeLabel(dialUrl);
+
+	snapshot.protocol.assign(connection.protocol.data, connection.protocol.len);
+
+	{
+		std::lock_guard<std::mutex> lock(state->mutex);
+		if (state->attempt != attempt || static_cast<uint32_t>(state->session) != handle)
+			return false;
+		*out = std::move(snapshot);
+	}
+
+	return true;
+}
+
+bool MoQOutput::IsLiveSession()
+{
+	std::lock_guard<std::mutex> lock(state->mutex);
+	return state->connected && state->session != 0;
+}
+
+void MoQOutput::CopyLastFailure(int *code, std::string *reason)
+{
+	std::lock_guard<std::mutex> lock(state->mutex);
+	if (code)
+		*code = state->last_failure_code;
+	if (reason)
+		*reason = state->last_failure_reason;
+}
+
+// libmoq status codes (>= 0.3.0): > 0 = (re)connected, carrying the connection
+// epoch; 0 = closed cleanly (terminal); < 0 = fatal, reconnection gave up (terminal).
+void MoQOutput::SessionStatus(void *user_data, int code)
+{
+	auto ref = static_cast<SessionRef *>(user_data);
+
+	if (code > 0) {
+		ref->state->Connected(*ref, code);
+		return;
+	}
+
+	// Terminal: libmoq never touches user_data again, so we own the reference.
+	// Destroying it drops the last hold on the shared state when the output is
+	// already gone, so this is where a detached state is finally freed.
+	std::unique_ptr<SessionRef> owned(ref);
+	owned->state->Closed(*owned, code);
+}
+
+void MoQOutput::SessionState::Connected(const SessionRef &ref, int connect_epoch)
+{
+	auto elapsed = std::chrono::steady_clock::now() - ref.started;
+	auto ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (attempt != ref.attempt)
+			return;
+		connected = true;
+		// OBS and older dock paths treat connect_time_ms == 0 as "never connected".
+		// Clamp sub-millisecond connects to 1 so that sentinel stays honest.
+		connect_time_ms = ms > 0 ? ms : 1;
+		epoch = connect_epoch;
+		last_failure_code = 0;
+		last_failure_reason.clear();
+	}
+
+	LOG_INFO("MoQ session connected (%d ms, epoch %d): %s", ms, connect_epoch, MoQRedactUrl(ref.url).c_str());
+}
+
+void MoQOutput::SessionState::Closed(const SessionRef &ref, int code)
+{
+	// moq_error() only describes the most recent call on this thread, so copy the
+	// reason out before anything below can overwrite it.
+	std::string reason;
+	if (code < 0) {
+		const char *message = moq_error();
+		reason = message ? message : "unknown error";
+	}
+
+	// Held across both the decision below and the signal itself. Taking it before
+	// mutex is the required lock order, and holding it through the signal is what
+	// stops a teardown from landing in between: without that, Stop() can retire
+	// the attempt after we decide to report, and OBS turns the late
+	// OBS_OUTPUT_DISCONNECTED into a reconnect of a stopped stream. It is also
+	// what Detach() waits on, so `output` cannot go away mid-report.
+	std::lock_guard<std::recursive_mutex> signal_lock(signal_mutex);
+
+	bool current;
+	bool was_connected = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		current = attempt == ref.attempt;
+		if (current) {
+			was_connected = connected;
+			// The session task has ended and dropped the handle, so retire it here
+			// rather than closing a handle libmoq no longer knows about.
+			session = 0;
+			attempt++;
+			connected = false;
+			connect_time_ms = 0;
+			epoch = 0;
+			if (code < 0) {
+				last_failure_code = code;
+				last_failure_reason = reason;
+			}
+		}
+	}
+
+	if (code == 0) {
+		LOG_INFO("MoQ session closed: %s", MoQRedactUrl(ref.url).c_str());
+	} else {
+		LOG_ERROR("MoQ session failed (%d): %s: %s", code, MoQRedactUrl(ref.url).c_str(), reason.c_str());
+	}
+
+	// Reconnection gave up, so nothing is reaching the server any more. Without
+	// this OBS keeps encoding and reporting the stream as live forever. Only the
+	// current attempt signals, which is what keeps it to one signal per Start().
+	// A detached output has already been destroyed, so there is nobody to tell.
+	if (code < 0 && current && output) {
+		obs_output_set_last_error(output, reason.c_str());
+		// CONNECT_FAILED is terminal for OBS. DISCONNECTED lets its own reconnect
+		// logic retry, which is only worth offering once we know the server works.
+		obs_output_signal_stop(output, was_connected ? OBS_OUTPUT_DISCONNECTED : OBS_OUTPUT_CONNECT_FAILED);
+	}
 }
 
 void MoQOutput::Data(struct encoder_packet *packet)
 {
 	if (!packet) {
+		// One report for the pair, so a session failure can't slip between the
+		// teardown and the encode error and report a second time.
+		std::lock_guard<std::recursive_mutex> signal_lock(state->signal_mutex);
 		Stop(false);
-		obs_output_signal_stop(output, OBS_OUTPUT_ENCODE_ERROR);
+		state->SignalStop(OBS_OUTPUT_ENCODE_ERROR);
 		return;
 	}
 
@@ -275,18 +574,10 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 		return;
 	}
 
-	// TODO Pass these along to the video catalog somehow.
-	/*
 	OBSDataAutoRelease settings = obs_encoder_get_settings(encoder);
-	if (!settings) {
-		LOG_ERROR("Failed to get video encoder settings");
-		return;
-	}
-
-	auto video_bitrate = (int)obs_data_get_int(settings, "bitrate");
-	auto video_width = obs_encoder_get_width(encoder);
-	auto video_height = obs_encoder_get_height(encoder);
-	*/
+	const auto video_width = obs_encoder_get_width(encoder);
+	const auto video_height = obs_encoder_get_height(encoder);
+	const int video_bitrate_kbps = settings ? (int)obs_data_get_int(settings, "bitrate") : 0;
 
 	uint8_t *extra_data = nullptr;
 	size_t extra_size = 0;
@@ -309,15 +600,31 @@ void MoQOutput::VideoInit(obs_encoder_t *encoder)
 		moq_codec = "hev1";
 	}
 
-	// Intialize the media import module with the codec and initialization data.
-	int handle = moq_publish_media(broadcast, moq_codec, strlen(moq_codec), extra_data, extra_size);
+	// Seed catalog fields a downstream moq-transcode needs before measured rates
+	// arrive: coded size (also from SPS once parsed) and configured CBR bitrate so
+	// same-height ladder rungs can undercut the mezzanine.
+	moq_video_hint hint{};
+	if (video_width > 0 && video_height > 0) {
+		hint.coded_width = video_width;
+		hint.coded_height = video_height;
+		hint.has_coded = true;
+	}
+	const std::string rate_control = settings ? obs_data_get_string(settings, "rate_control") : "";
+	if (video_bitrate_kbps > 0 && (rate_control == "CBR" || rate_control == "cbr")) {
+		hint.bitrate = (uint64_t)video_bitrate_kbps * 1000ULL;
+		hint.has_bitrate = true;
+	}
+	hint.optimize_for_latency = true;
+	hint.has_optimize_for_latency = true;
+
+	int handle = moq_publish_media_hint(broadcast, moq_codec, strlen(moq_codec), extra_data, extra_size, &hint);
 	video_tracks[encoder] = handle;
 	if (handle < 0) {
 		LOG_ERROR("Failed to initialize video track: %d", handle);
 		return;
 	}
 
-	LOG_INFO("Video track initialized successfully");
+	LOG_INFO("Video track initialized (%ux%u, %d kbps)", video_width, video_height, video_bitrate_kbps);
 }
 
 void MoQOutput::AudioInit(obs_encoder_t *encoder)

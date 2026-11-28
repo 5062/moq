@@ -53,14 +53,16 @@ class Moq internal constructor(
     fun announcedBroadcast(path: String): MoqAnnouncedBroadcast = session.consumer().announcedBroadcast(path)
 
     /**
-     * Resolve the broadcast at [path] as soon as it can be served: the announced
-     * broadcast if present, otherwise a dynamic fallback on the origin.
+     * Resolve the broadcast at [path] as soon as it can be served: an existing
+     * exact-path broadcast whether announced or not, otherwise a dynamic fallback
+     * on the origin.
      *
      * Unlike [announcedBroadcast] this does not wait for a future announcement;
      * it throws when neither can serve the path.
      */
     suspend fun requestBroadcast(path: String): MoqBroadcastConsumer = session.consumer().requestBroadcast(path)
 
+    /** Gracefully shut down the session and cancel the client, releasing the native handles. */
     override fun close() {
         session.shutdown()
         client.cancel()

@@ -11,15 +11,43 @@ import { toHang } from "./msf";
 // announcement check logs at most once per connection.
 const warnedNoDiscovery = new WeakSet<Moq.Connection.Established>();
 
-// Whether to skip the announcement gate for this connection: without discovery, waiting on an
-// announcement would hang forever, so subscribe immediately and warn once per connection.
+// Whether to skip the announcement gate for a cross-broadcast reference: without discovery,
+// waiting on an announcement would hang forever, so subscribe immediately and warn once per
+// connection. The main broadcast doesn't need this; @moq/net's `announcedBroadcast` falls back
+// on its own.
 function skipDiscovery(conn: Moq.Connection.Established): boolean {
 	if (conn.discovery) return false;
 	if (!warnedNoDiscovery.has(conn)) {
 		warnedNoDiscovery.add(conn);
-		console.warn("relay does not support broadcast discovery; ignoring reload signal.");
+		console.warn("relay does not support broadcast discovery; subscribing to siblings blind.");
 	}
 	return true;
+}
+
+type ReferencedRendition = {
+	broadcast?: string;
+};
+
+// Either the catalog's own broadcast, or a sibling to consume by path.
+type RelativeTarget = { local: true } | { local: false; path: Moq.Path.Valid };
+
+function filterRenditions<T extends ReferencedRendition>(
+	renditions: Record<string, T>,
+	usable: (rel: string | undefined) => boolean,
+): Record<string, T> {
+	return Object.fromEntries(Object.entries(renditions).filter(([, config]) => usable(config.broadcast)));
+}
+
+function filterCatalog(catalog: Catalog.Root, usable: (rel: string | undefined) => boolean): Catalog.Root {
+	return {
+		...catalog,
+		video: catalog.video
+			? { ...catalog.video, renditions: filterRenditions(catalog.video.renditions, usable) }
+			: undefined,
+		audio: catalog.audio
+			? { ...catalog.audio, renditions: filterRenditions(catalog.audio.renditions, usable) }
+			: undefined,
+	};
 }
 
 // Watch supports the on-the-wire catalog formats from @moq/hang, plus "hangz" (the
@@ -68,7 +96,9 @@ type BroadcastOutput = {
 	status: Signal<Status>;
 	active: Signal<Moq.Broadcast.Consumer | undefined>;
 
-	// The effective catalog: the fetched one, or a copy of input.catalog in manual mode.
+	// The effective catalog: the fetched one, or a copy of input.catalog in manual mode, minus
+	// any rendition this consumer can't use (see `#runFiltered`). A rendition referencing another
+	// broadcast appears once that broadcast is announced, so this can change without a new catalog.
 	catalog: Signal<Catalog.Root | undefined>;
 };
 
@@ -93,6 +123,14 @@ export class Broadcast {
 	// no cross-broadcast renditions never opens the (broad) connection-scoped announcement stream.
 	readonly #wantAnnounced = new Signal(false);
 
+	// The catalog as published, before renditions this consumer cannot use are dropped. Kept
+	// separate so the effective catalog can be re-derived when a reference becomes reachable.
+	//
+	// Writes notify unconditionally. A manual catalog can be mutated in place, and the rerun that
+	// delivers it lands inside the same flush, where a value-compare coalesces the write away and
+	// strands the filtered copy on the previous contents.
+	readonly #raw = new Signal<Catalog.Root | undefined>(undefined);
+
 	#signals = new Effect();
 
 	constructor(props?: Inputs<BroadcastInput>) {
@@ -108,6 +146,7 @@ export class Broadcast {
 		this.#signals.run(this.#runAnnounced.bind(this));
 		this.#signals.run(this.#runBroadcast.bind(this));
 		this.#signals.run(this.#runCatalog.bind(this));
+		this.#signals.run(this.#runFiltered.bind(this));
 	}
 
 	// Maintain the set of announced paths used by `relativeBroadcast`, by draining a connection-scoped
@@ -139,6 +178,16 @@ export class Broadcast {
 		});
 	}
 
+	// Publish the catalog minus every rendition this consumer cannot use: one whose reference
+	// escapes above the root, or names a broadcast that isn't announced to us. Selecting one of
+	// those would render nothing, since `relativeBroadcast` resolves it to no broadcast at all.
+	// Reruns as announcements arrive, so a rendition appears once its broadcast does.
+	#runFiltered(effect: Effect): void {
+		const raw = effect.get(this.#raw);
+		const usable = (rel: string | undefined) => this.#relativeTarget(effect, rel) !== undefined;
+		effect.set(this.#out.catalog, raw ? filterCatalog(raw, usable) : undefined);
+	}
+
 	// Whether `path` is currently announced, for `relativeBroadcast`'s cross-broadcast refs. Returns
 	// true (subscribe immediately) when the gate can't apply: reload is off, or the relay doesn't
 	// support discovery. Opens the announcement stream on first use.
@@ -146,7 +195,10 @@ export class Broadcast {
 		if (!effect.get(this.in.reload)) return true;
 
 		const conn = effect.get(this.in.connection);
-		if (conn && skipDiscovery(conn)) return true;
+		// Nothing to ask yet. `relativeBroadcast` still bails on the missing connection, and this
+		// keeps a reconnect from briefly hiding every cross-broadcast rendition from selection.
+		if (!conn) return true;
+		if (skipDiscovery(conn)) return true;
 
 		this.#wantAnnounced.set(true);
 
@@ -155,10 +207,9 @@ export class Broadcast {
 		return active.has(path);
 	}
 
-	// Subscribe to the broadcast, re-consuming on every (re-)announce so a same-name republish (a new
-	// publisher, or a relay-failover RESTART) re-attaches to the new instance instead of clinging to
-	// the dead one. Driven off the announcement stream's updates rather than a membership flag, since
-	// a coalesced republish leaves the active set unchanged yet still emits a fresh update.
+	// Subscribe to the broadcast, waiting for its announcement so we never race a publisher that
+	// comes online after us. @moq/net drives the re-consume on a same-name republish and the blind
+	// fallback on a relay without discovery; mirror its handle into `active`.
 	#runBroadcast(effect: Effect): void {
 		const enabled = effect.get(this.in.enabled);
 		if (!enabled) return;
@@ -168,44 +219,19 @@ export class Broadcast {
 
 		const name = effect.get(this.in.name);
 
-		// No announcement gate: subscribe immediately (reload off, or the relay lacks discovery).
-		if (!effect.get(this.in.reload) || skipDiscovery(conn)) {
+		// No announcement gate: subscribe immediately.
+		if (!effect.get(this.in.reload)) {
 			const broadcast = conn.consume(name);
 			effect.cleanup(() => broadcast.close());
 			effect.set(this.#out.active, broadcast, undefined);
 			return;
 		}
 
-		const announced = conn.announced(name);
+		const announced = conn.announcedBroadcast(name);
 		effect.cleanup(() => announced.close());
 
-		let current: Moq.Broadcast.Consumer | undefined;
-		effect.cleanup(() => {
-			current?.close();
-			current = undefined;
-			this.#out.active.set(undefined);
-		});
-
-		effect.spawn(async () => {
-			for (;;) {
-				const event = await Promise.race([effect.cancel, announced.next()]);
-				if (!event) break;
-
-				// Scoped to `name`, so the exact broadcast arrives with an empty suffix; ignore children.
-				if (event.path !== Path.empty()) continue;
-
-				if (event.active) {
-					// A live subscription survives a redundant (re-)announce; only replace a dead one.
-					if (current && current.closed.peek() === undefined) continue;
-					current?.close();
-					current = conn.consume(name);
-					this.#out.active.set(current);
-				} else {
-					current?.close();
-					current = undefined;
-					this.#out.active.set(undefined);
-				}
-			}
+		effect.run((nested) => {
+			nested.set(this.#out.active, nested.get(announced.active), undefined);
 		});
 	}
 
@@ -223,7 +249,8 @@ export class Broadcast {
 		if (format === "manual") {
 			// Mirror the caller-supplied catalog into the effective output.
 			const catalog = effect.get(this.in.catalog);
-			effect.set(this.#out.catalog, catalog, undefined);
+			this.#raw.set(catalog, true);
+			effect.cleanup(() => this.#raw.set(undefined, true));
 			this.#out.status.set(catalog ? "live" : "loading");
 			return;
 		}
@@ -261,13 +288,13 @@ export class Broadcast {
 
 					console.debug("received catalog", format, this.in.name.peek(), update);
 
-					this.#out.catalog.set(update);
+					this.#raw.set(update, true);
 					this.#out.status.set("live");
 				}
 			} catch (err) {
 				console.warn("error fetching catalog", this.in.name.peek(), err);
 			} finally {
-				this.#out.catalog.set(undefined);
+				this.#raw.set(undefined);
 				this.#out.status.set("offline");
 			}
 		});
@@ -284,25 +311,37 @@ export class Broadcast {
 	 * reference resolves lazily and reacts to `enabled` / connection / announcement
 	 * changes exactly like the catalog broadcast.
 	 */
-	relativeBroadcast(effect: Effect, rel: string | undefined): Moq.Broadcast.Consumer | undefined {
-		if (!rel) return effect.get(this.out.active);
+	// Where a rendition's `broadcast` reference points once resolved and gated on the announcement
+	// stream, or `undefined` when it names nothing consumable right now. Playback and rendition
+	// selection both go through this so they cannot disagree about what is reachable.
+	#relativeTarget(effect: Effect, rel: string | undefined): RelativeTarget | undefined {
+		if (!rel) return { local: true };
 
 		const base = effect.get(this.in.name);
-		const resolved = Path.resolve(base, rel);
+		const resolved = Path.tryResolve(base, rel);
 
-		// A reference that walks back to the catalog's own broadcast (or resolves to
-		// the empty root, via excess `..`) is served by the catalog broadcast itself,
-		// avoiding a duplicate subscription on the same path.
-		if (resolved === base || resolved === Path.empty()) return effect.get(this.out.active);
+		// Ignore a rendition whose reference escapes above the root. A valid empty result
+		// names the root broadcast, while a reference back to the catalog uses its active handle.
+		if (resolved === undefined) return undefined;
+		if (resolved === base) return { local: true };
+
+		if (!this.#isPathAnnounced(effect, resolved)) return undefined;
+
+		return { local: false, path: resolved };
+	}
+
+	/** Resolve a rendition's `broadcast` reference to a consumer, or `undefined` if unreachable. */
+	relativeBroadcast(effect: Effect, rel: string | undefined): Moq.Broadcast.Consumer | undefined {
+		const target = this.#relativeTarget(effect, rel);
+		if (!target) return undefined;
+		if (target.local) return effect.get(this.out.active);
 
 		if (!effect.get(this.in.enabled)) return undefined;
 
 		const conn = effect.get(this.in.connection);
 		if (!conn) return undefined;
 
-		if (!this.#isPathAnnounced(effect, resolved)) return undefined;
-
-		const broadcast = conn.consume(resolved);
+		const broadcast = conn.consume(target.path);
 		effect.cleanup(() => broadcast.close());
 		return broadcast;
 	}

@@ -91,8 +91,31 @@ impl<S: web_transport_trait::SendStream, V> Writer<S, V> {
 	}
 
 	/// Abort the stream with the given error.
-	pub fn abort(&mut self, err: &Error) {
-		self.stream.as_mut().unwrap().reset(err.to_code());
+	///
+	/// Consumes the writer: a later write won't compile, and the [`Drop`] fallback can't
+	/// reset a second time and overwrite the reason with a plain [`Error::Cancel`].
+	pub fn abort(mut self, err: &Error) {
+		if let Some(mut stream) = self.stream.take() {
+			stream.reset(err.to_code());
+		}
+	}
+
+	/// Finish the stream and wait for the peer to acknowledge everything written.
+	///
+	/// [`Self::finish`] alone is not enough to deliver a final message. A stream that has sent
+	/// its FIN is still retransmitting unacknowledged data, and a RESET_STREAM from that state
+	/// discards it, so the [`Drop`] fallback below can throw away bytes the peer never read.
+	/// Consuming the writer is what removes that fallback, and waiting for the acknowledgement
+	/// is what makes the bytes safe.
+	pub async fn close(mut self) -> Result<(), Error> {
+		let Some(mut stream) = self.stream.take() else {
+			return Ok(());
+		};
+
+		stream.finish().map_err(Error::from_transport)?;
+		stream.closed().await.map_err(Error::from_transport)?;
+
+		Ok(())
 	}
 
 	/// Wait for the stream to be closed, or the [Self::finish] to be acknowledged by the peer.
@@ -106,9 +129,14 @@ impl<S: web_transport_trait::SendStream, V> Writer<S, V> {
 		Ok(())
 	}
 
-	/// Set the priority of the stream.
-	pub fn set_priority(&mut self, priority: u8) {
-		self.stream.as_mut().unwrap().set_priority(priority);
+	/// Set the stream's send order: streams with HIGHER values are transmitted first.
+	///
+	/// This is the transport trait's convention (matching W3C `sendOrder` and quinn's
+	/// scheduler) and the model's [`Subscription::priority`](crate::track::Subscription),
+	/// where higher values preempt lower ones. The lite priority queue's rank is the
+	/// opposite (0 = most urgent); rank holders convert via `PriorityHandle::send_order`.
+	pub fn set_priority(&mut self, send_order: u8) {
+		self.stream.as_mut().unwrap().set_priority(send_order);
 	}
 
 	/// Cast the writer to a different version, used during version negotiation.
@@ -141,7 +169,7 @@ impl<S: web_transport_trait::SendStream, V> Drop for Writer<S, V> {
 }
 
 #[cfg(all(test, feature = "trace"))]
-mod tests {
+mod trace_tests {
 	use super::*;
 	use crate::coding::test;
 
@@ -153,5 +181,23 @@ mod tests {
 		assert_eq!(writer.offset(), 3);
 		writer.write_chunk(bytes::Bytes::from_static(b"hello")).await.unwrap();
 		assert_eq!(writer.offset(), 8);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::lite::test_transport::{Log, SinkSend};
+
+	#[test]
+	fn set_priority_forwards_send_order() {
+		let log = Log::default();
+		let mut writer = Writer::new(SinkSend::new(log.clone()), crate::lite::Version::Lite05);
+
+		for send_order in 0u8..=255 {
+			writer.set_priority(send_order);
+		}
+
+		assert_eq!(log.priorities(), (0u8..=255).collect::<Vec<_>>());
 	}
 }

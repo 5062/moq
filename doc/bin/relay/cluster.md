@@ -1,115 +1,95 @@
 ---
 title: Clustering
-description: Run multiple moq-relay instances across multiple hosts/regions
+description: Connect relays across hosts and regions
 ---
 
 # Clustering
 
-Relays can be joined together to proxy announcements and subscriptions between each other. A viewer talks to whichever relay is closest; if their broadcast lives somewhere else in the cluster, the local relay fetches it from a neighbor and caches it.
+Relays connect to each other and forward announcements and subscriptions. A
+viewer talks to the nearest relay; if the broadcast lives elsewhere, that relay
+pulls it from a peer and caches it, so the second viewer in a region costs no
+upstream bandwidth.
 
-A broadcast carries a small hop list as it travels. Each relay it passes through adds itself to the list, which is how loops are caught and how the network picks the shortest path when there's more than one. When two paths are the same length, every relay breaks the tie the same way (a hash of the broadcast name and hop list), so the whole cluster converges on one route instead of flapping between equals.
+Each broadcast carries the list of relays it passed through. That hop list
+catches loops and picks the shortest route, and every relay breaks ties the
+same way so the cluster converges instead of flapping. Both wire protocols
+carry it: natively on moq-lite, and via the [cluster extension](/draft/moq-cluster)
+on moq-transport 17+.
+
+Failover routes must carry copies of the same broadcast. For each track, the
+relay requires matching timescale, retention window, publisher priority, and
+group ordering. A source with different properties is refused before its groups
+are spliced in. If no compatible source remains, the track fails with
+`Unsupported`. New immutable properties require a new track name or broadcast
+identity.
 
 ## Topology
 
-Each relay lists the peers it wants to dial in `cluster.connect`. That's it; the topology is whatever you draw with those links. Each peer is a full URL (e.g. `https://us-east.example.com/`); a bare host or `host:port` is deprecated but still accepted, and is wrapped in `https://.../` with a warning.
-
-A simple chain works well when one region is the source and others are caches:
-
-```text
-eu-west  <---  us-east  <---  us-west
-```
+List the peers each relay dials. That's the whole topology.
 
 ```toml
-# us-east.toml
-[cluster]
-connect = ["https://eu-west.example.com/"]
-
 # us-west.toml
 [cluster]
 connect = ["https://us-east.example.com/"]
 ```
 
-A publisher on `eu-west` reaches a viewer on `us-west` through `us-east`. If a second `us-west` viewer subscribes to the same broadcast, `us-east` already has it cached, so only one fetch crosses the Atlantic. A full mesh (every relay dialing every other) would skip the cache entirely and waste an outbound link per pair.
+A chain (`eu-west <- us-east <- us-west`) dedupes fetches through the middle;
+a full mesh trades that for one fewer hop. Mix shapes as your traffic demands.
 
-Pick the shape that matches your traffic. Linear chains are great for fanout; small N-way meshes are fine when latency matters more than dedup; mixed shapes work too.
+## Link costs
 
-## Auto-discovery
+Add `?cost=N` to a peer URL to route by price instead of hop count. An unpriced
+link costs 1. A relay already carrying a broadcast re-announces it at cost 0,
+so siblings pull the warm copy over the free intra-datacenter link instead of
+paying for a second metered fetch. Standby publishers (a transcoder pool) can
+advertise a high cost and drop it once they're working.
 
-Listing every peer by hand can get tedious in larger clusters. Tell the relay its own URL with `cluster.node`, then enable gossip with `cluster.mesh`; connected peers will discover and dial it back automatically:
+```toml
+[cluster]
+connect = ["https://sibling.same-dc/?cost=0", "https://us-east.example.com/?cost=10"]
+```
+
+## Discovery
+
+Instead of listing every peer, tell each relay its own URL and turn on gossip.
+Connected relays learn about each other and dial back; between any two
+gossiping nodes, only the one with the smaller URL dials.
 
 ```toml
 [cluster]
 connect = ["https://us-east.example.com/"]
-node    = "us-west.example.com:4443"
-mesh    = true
+node = "https://us-west.example.com/"
+mesh = true
 ```
 
-`node` is this relay's identity (its externally-reachable URL); `mesh` is a boolean that turns gossip on. Each gossiping node creates a broadcast carrying its `node` address, which other nodes pick up. `connect` is optional once gossip is running, but you still need at least one connection somewhere (either you dial a peer or a peer dials you) for the advertisement to flow. Enabling `mesh` without `node` is an error, since there'd be no address to advertise.
-
-When two gossiping nodes discover each other, only one of them dials: the node with the lexicographically-smaller URL is the client, the larger is the server. The session is bidirectional, so a single connection carries announcements both ways and the pair avoids opening two redundant links. This tiebreaker applies only to gossip-discovered peers; an explicit `connect` entry always dials.
-
-A relay with `node` + `mesh` and no `connect` is a passive rendezvous: it sits and waits for inbound connections, then helps everyone else find each other.
-
-## Origin id
-
-Each relay has an origin id: the value it adds to a broadcast's hop list for loop detection and shortest-path routing. By default a fresh random id is picked on every start, which is fine for loop detection but means a relay looks like a brand-new node each time it restarts.
-
-Set `cluster.id` to pin a stable id across restarts:
-
-```toml
-[cluster]
-id = 12345
-```
-
-The id must be non-zero and below 2^62 (the wire varint limit); an out-of-range value is an error at startup. Keep it below 2^53 if older `@moq/lite` browser clients connect to the cluster, since they decode hop ids as a `u53` and reject anything larger. Give each relay a distinct id, otherwise two nodes sharing one id can break loop detection.
+A relay with `node` and `mesh` but no `connect` is a passive rendezvous.
 
 ## Dynamic peer lists
 
-`cluster.connect` is fixed at startup, so adding or removing a node means editing every affected config and restarting. When you'd rather keep the topology somewhere external and change it without a redeploy, point `cluster.connect_api` at an HTTP(S) endpoint or a local file:
+Point `connect_api` at an HTTP(S) endpoint or local file returning a JSON
+array of peer URLs. The relay re-checks it (honoring `Cache-Control`, or
+watching the file) and reconciles: new peers are dialed, missing ones dropped,
+changed URLs redialed. A bad fetch keeps the last good list.
 
 ```toml
 [cluster]
-connect_api = "https://api.example.com/cluster/connect"
-node        = "us-west.example.com:4443"
+connect_api = "https://api.example.com/cluster/peers"
+node = "https://us-west.example.com/"
 ```
 
-The source returns a bare JSON array of peer hostnames:
+## Identity
 
-```json
-["eu-west.example.com:4443", "us-east.example.com:4443"]
-```
-
-The relay reconciles that list against its live dials: new entries are dialed, entries that disappear are dropped. It composes with `connect` (static seeds that are never reconciled away) and `mesh` (gossip). The relay's own `node` value, when set, is sent as a `?node=` query parameter so the endpoint can return the peers for that specific node; for mTLS-gated endpoints the cluster client certificate identifies the caller as well.
-
-- **HTTP(S) URL**: re-checked every 30s, but freshness is delegated to a standard HTTP cache (`http-cache`), so the response's `Cache-Control` controls how often a check turns into a real fetch. While the cached list is still fresh (`max-age`), the re-check is served from cache with no network round-trip; once it's stale the cache issues a conditional GET (`ETag` / `Last-Modified`) and falls back to the last cached body if revalidation fails (stale-if-error). Set a longer `max-age` to reduce load on your endpoint, or `no-cache` to force a conditional GET on every tick. Transient endpoint blips don't churn the dial set.
-- **Local file** (a path or `file://` URL): watched via OS filesystem notifications (inotify / FSEvents / kqueue), with a periodic re-check as a safety net.
-
-If a fetch fails or returns garbage, the relay logs and keeps the last good list rather than tearing the cluster down. This keeps the moq-relay binary generic: all routing decisions (which node connects where) live in whatever service answers the endpoint.
+Set `cluster.id` to a stable non-zero integer so a restarted relay keeps its
+place in hop lists instead of looking like a new node. Keep it below 2^53 if
+browser clients decode it.
 
 ## Authentication
 
-Cluster peers must authenticate to each other:
+Peers authenticate with **mTLS** (recommended: `server.tls.root` on the
+listener, `client.tls.cert`/`key` on the dialer) or a **JWT** (inline
+`?jwt=` on a peer URL, or a shared `cluster.token` file for gossip). Dials
+retry forever with capped backoff, so a rejected token is loud in the logs
+rather than fatal. See [Authentication](/bin/relay/auth#mtls).
 
-- **mTLS** (recommended). Set `tls.root` to the CA that signed the cluster certificates. Inbound connections presenting a valid client cert are granted full access; outbound dials use `client.tls.cert` / `client.tls.key`.
-- **JWT**. For static `connect` peers, supply the token inline as a `?jwt=` query parameter on the URL. For gossip- and `connect_api`-discovered peers (whose addresses can't carry an inline token), set `cluster.token` to a file holding the JWT; it's presented on any dial whose URL has no inline `?jwt=` (so an inline token wins per-peer). Either way the token needs broad enough scope to cover whatever paths the cluster carries.
-
-See [Authentication](/bin/relay/auth) for the full setup.
-
-## Migration from older configs
-
-`cluster.root` was removed. To dial cluster peers use `cluster.connect`; to advertise this relay's own address set `cluster.node` and enable `cluster.mesh`. `cluster.mesh` is now a boolean gossip toggle (it used to take this relay's URL); the URL moved to `cluster.node`. The old `mesh = "<url>"` form still works for backwards compatibility: it enables gossip and is treated as `cluster.node`, with a deprecation warning (or an error if it conflicts with an explicit `cluster.node`).
-
-`cluster.connect` entries are now full URLs; a bare host or `host:port` still works but logs a deprecation warning. A JWT for a static peer belongs inline as a `?jwt=` query parameter (the `cluster.token` file remains for gossip / `connect_api` peers, which can't carry an inline token).
-
-| Old | New |
-|---|---|
-| `root = "rendezvous:4443"` + `node = "us-east:4443"` | `connect = ["rendezvous:4443"]` + `node = "us-east:4443"` + `mesh = true` |
-| `root = "rendezvous:4443"` only | `node = "rendezvous:4443"` + `mesh = true` (passive rendezvous) |
-| `mesh = "us-east:4443"` | `node = "us-east:4443"` + `mesh = true` |
-| `connect = ["host:4443"]` + `token = "c.jwt"` | `connect = ["https://host/?jwt=<token>"]` |
-
-## Next steps
-
-- Deploy to [Production](/bin/relay/prod)
-- Set up [Authentication](/bin/relay/auth)
-- Learn about [Protocol concepts](/concept/layer/)
+The `/nodes` [internal endpoint](/bin/relay/http#get-nodes) shows the cluster
+as this relay sees it.

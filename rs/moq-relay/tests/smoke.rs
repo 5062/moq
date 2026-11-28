@@ -10,7 +10,7 @@
 use std::{net::TcpListener, time::Duration};
 
 use moq_native::moq_net::{self, Origin};
-use moq_relay::{AuthConfig, Cluster, ClusterConfig, Connection, PublicConfig, Web, WebConfig};
+use moq_relay::{AuthConfig, Cluster, ClusterConfig, Config, Connection, PublicConfig, Relay, Web, WebConfig};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -30,6 +30,14 @@ fn newest_lite_version() -> moq_net::Version {
 }
 
 async fn build_web(port: u16, ws: bool) -> Web {
+	let mut config = WebConfig::default();
+	config.ws = ws;
+	config.http.listen = Some(format!("127.0.0.1:{port}").parse().expect("parse listen"));
+	build_web_with(config).await
+}
+
+/// [`build_web`] for a test that configures the listeners itself (e.g. HTTPS).
+async fn build_web_with(web_config: WebConfig) -> Web {
 	// Crypto provider is process-global; reinstalls after the first one are
 	// no-ops, but the test binary may run before any other moq code does.
 	let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -55,10 +63,6 @@ async fn build_web(port: u16, ws: bool) -> Web {
 	server_config.bind = Some("[::]:0".to_string());
 	server_config.tls.generate = vec!["localhost".into()];
 	let server = server_config.init().expect("server init");
-
-	let mut web_config = WebConfig::default();
-	web_config.ws = ws;
-	web_config.http.listen = Some(format!("127.0.0.1:{port}").parse().expect("parse listen"));
 
 	Web::new(auth, cluster, server.certificates(), web_config)
 }
@@ -115,6 +119,31 @@ async fn spawn_relay() -> (u16, tokio::task::JoinHandle<()>) {
 	(port, handle)
 }
 
+/// Stand up the assembled relay path with `--server-version` restricted.
+async fn spawn_versioned_relay(versions: Vec<moq_net::Version>) -> (u16, tokio::task::JoinHandle<()>) {
+	let port = free_tcp_port();
+	let mut config = Config::default();
+	config.server.bind = Some("127.0.0.1:0".to_string());
+	config.server.tls.generate = vec!["localhost".into()];
+	config.server.version = versions;
+	config.web.ws = true;
+	config.web.http.listen = Some(format!("127.0.0.1:{port}").parse().expect("parse listen"));
+
+	#[allow(deprecated)]
+	let public = PublicConfig::Simple(vec![String::new()]);
+	config.auth.public = Some(public);
+
+	let relay = Relay::load(config).await.expect("load relay");
+	let web = relay.web;
+	let (server_result_tx, mut server_result_rx) = tokio::sync::oneshot::channel();
+	let handle = tokio::spawn(async move {
+		let _ = server_result_tx.send(web.run().await);
+	});
+
+	wait_for_http(port, &mut server_result_rx).await;
+	(port, handle)
+}
+
 fn client() -> moq_native::Client {
 	client_version(None)
 }
@@ -125,6 +154,9 @@ fn client_version(version: Option<moq_net::Version>) -> moq_native::Client {
 	config.tls.disable_verify = Some(true);
 	// Zero head start so the WebSocket path runs immediately.
 	config.websocket.delay = None;
+	// Every relay in this file listens on IPv4 loopback, so bind the same family
+	// rather than egressing a QUIC dial from a dual-stack IPv6 socket.
+	config.bind = "127.0.0.1:0".parse().expect("parse bind");
 	if let Some(version) = version {
 		config.version = vec![version];
 	}
@@ -208,6 +240,32 @@ async fn relay_websocket_round_trip_uses_newest_version() {
 	web_handle.abort();
 }
 
+/// `--server-version` applies to the WebSocket fallback as well as QUIC.
+#[tokio::test]
+async fn relay_websocket_honors_server_version() {
+	let allowed: moq_net::Version = "moq-transport-16".parse().expect("parse allowed version");
+	let excluded = newest_lite_version();
+	let (port, web_handle) = spawn_versioned_relay(vec![allowed]).await;
+	let url: url::Url = format!("ws://127.0.0.1:{port}/smoke").parse().expect("parse url");
+
+	let excluded_result = tokio::time::timeout(TIMEOUT, client_version(Some(excluded)).connect(url.clone()))
+		.await
+		.expect("excluded client connect timeout");
+	assert!(
+		excluded_result.is_err(),
+		"WebSocket accepted excluded version {excluded} despite --server-version {allowed}"
+	);
+
+	let session = tokio::time::timeout(TIMEOUT, client_version(Some(allowed)).connect(url))
+		.await
+		.expect("allowed client connect timeout")
+		.expect("allowed client connect failed");
+	assert_eq!(session.version(), allowed);
+
+	drop(session);
+	web_handle.abort();
+}
+
 #[tokio::test]
 async fn relay_web_serves_merged_routes() {
 	tokio::time::pause();
@@ -231,6 +289,62 @@ async fn relay_web_serves_merged_routes() {
 		.await
 		.expect("read embedded response");
 	assert_eq!(body, "embedded\n");
+
+	handle.abort();
+}
+
+/// The HTTPS listener has to terminate TLS and answer a real request.
+///
+/// The plain-HTTP tests above go through `axum_server`'s default acceptor, so they
+/// say nothing about the TLS stack: `MtlsAcceptor` wraps `RustlsAcceptor`, hot
+/// reload swaps the config underneath it, and the listener the relay hands
+/// `axum_server` is its own. A compile is not evidence any of that still handshakes.
+#[tokio::test]
+async fn relay_https_terminates_tls() {
+	let port = free_tcp_port();
+	let dir = tempfile::TempDir::new().expect("tempdir");
+
+	let key = rcgen::KeyPair::generate().expect("keypair");
+	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
+	let cert = params.self_signed(&key).expect("self-signed cert");
+	let cert_path = dir.path().join("cert.pem");
+	let key_path = dir.path().join("key.pem");
+	std::fs::write(&cert_path, cert.pem()).expect("write cert");
+	std::fs::write(&key_path, key.serialize_pem()).expect("write key");
+
+	let mut config = WebConfig::default();
+	config.ws = false;
+	config.https.listen = Some(format!("127.0.0.1:{port}").parse().expect("parse listen"));
+	config.https.cert = vec![cert_path];
+	config.https.key = vec![key_path];
+	let web = build_web_with(config).await;
+
+	// Held past `serve`, which consumes the server: this is the whole point of
+	// taking the handle up front. `Some` because a listener is configured; a relay
+	// with neither HTTP nor HTTPS reports nothing rather than a permanent zero.
+	let health = web.accept_health().expect("an HTTPS listener is configured");
+
+	let (server_result_tx, mut server_result_rx) = tokio::sync::oneshot::channel();
+	let handle = tokio::spawn(async move {
+		let _ = server_result_tx.send(web.run().await);
+	});
+
+	wait_for_http(port, &mut server_result_rx).await;
+
+	let client = reqwest::Client::builder()
+		.add_root_certificate(reqwest::Certificate::from_pem(cert.pem().as_bytes()).expect("parse root"))
+		.build()
+		.expect("build https client");
+	let resp = tokio::time::timeout(TIMEOUT, client.get(format!("https://localhost:{port}/health")).send())
+		.await
+		.expect("https request timed out")
+		.expect("https request failed");
+	assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+	// A listener that just served a request is not stalled, and the connections it
+	// fielded were not junk.
+	assert_eq!(health.stalled(), None);
+	assert_eq!(health.failures(moq_native::accept::Failure::Exhausted), 0);
 
 	handle.abort();
 }
@@ -379,13 +493,20 @@ async fn two_publish_only_clients_coexist() {
 	web_handle.abort();
 }
 
-/// Run the relay's accept loop over a stream-only server (no QUIC), the same path
+/// Run the relay's accept loop over the given server config, the same path
 /// `main.rs` uses. Authenticates through the shared [`Auth`], here with fully
-/// public access (`--auth-public ""`) so no-JWT stream clients get the root.
-async fn spawn_stream_relay(config: moq_native::ServerConfig, auth_config: AuthConfig) -> tokio::task::JoinHandle<()> {
+/// public access (`--auth-public ""`) so no-JWT clients get the root.
+///
+/// Returns the QUIC socket the server bound, when it has one, so a caller that
+/// asked for an ephemeral port can dial it.
+async fn spawn_accept_relay(
+	config: moq_native::ServerConfig,
+	auth_config: AuthConfig,
+) -> (Option<std::net::SocketAddr>, tokio::task::JoinHandle<()>) {
 	let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
 	let mut server = config.init().expect("server init");
+	let addr = server.local_addr().ok();
 
 	let auth = auth_config
 		.init(&moq_native::tls::Client::default())
@@ -394,7 +515,7 @@ async fn spawn_stream_relay(config: moq_native::ServerConfig, auth_config: AuthC
 
 	let cluster = Cluster::new(ClusterConfig::default()).expect("cluster init");
 
-	tokio::spawn(async move {
+	let handle = tokio::spawn(async move {
 		let mut id = 0;
 		while let Some(request) = server.accept().await {
 			let conn = Connection {
@@ -408,7 +529,9 @@ async fn spawn_stream_relay(config: moq_native::ServerConfig, auth_config: AuthC
 				let _ = conn.run().await;
 			});
 		}
-	})
+	});
+
+	(addr, handle)
 }
 
 /// Stand up the relay listening only on a plain-TCP qmux `--server-bind` on a
@@ -430,7 +553,7 @@ async fn spawn_internal_relay() -> (u16, tokio::task::JoinHandle<()>) {
 	let mut auth_config = AuthConfig::default();
 	auth_config.public = Some(public);
 
-	let handle = spawn_stream_relay(config, auth_config).await;
+	let (_, handle) = spawn_accept_relay(config, auth_config).await;
 
 	let deadline = std::time::Instant::now() + Duration::from_secs(5);
 	loop {
@@ -540,7 +663,7 @@ async fn spawn_internal_unix_relay() -> (std::path::PathBuf, tokio::task::JoinHa
 	let mut auth_config = AuthConfig::default();
 	auth_config.public = Some(public);
 
-	let handle = spawn_stream_relay(config, auth_config).await;
+	let (_, handle) = spawn_accept_relay(config, auth_config).await;
 
 	// Wait for the socket file to appear.
 	let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -740,6 +863,46 @@ async fn internal_unix_path_reaches_server() {
 	handle.abort();
 }
 
+/// Stand up the relay listening only on a QUIC `--server-bind` on an ephemeral
+/// loopback port, with fully public auth (no-JWT => whole root). Returns the bound
+/// address and an abort handle.
+async fn spawn_quic_relay() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+	let mut config = moq_native::ServerConfig::default();
+	config.bind = Some("127.0.0.1:0".to_string());
+	config.tls.generate = vec!["localhost".into()];
+
+	#[allow(deprecated)]
+	let public = PublicConfig::Simple(vec![String::new()]);
+	let mut auth_config = AuthConfig::default();
+	auth_config.public = Some(public);
+
+	let (addr, handle) = spawn_accept_relay(config, auth_config).await;
+	(addr.expect("relay bound no QUIC socket"), handle)
+}
+
+/// Raw QUIC has no request URI either, so `moqt://host:port/<path>` only reaches the
+/// relay if the client puts it in the SETUP. Same assertion as TCP: the relay scopes
+/// the publisher's grant to that root, across every version whose SETUP carries a path.
+#[tokio::test]
+async fn raw_quic_path_reaches_server() {
+	let (addr, handle) = spawn_quic_relay().await;
+
+	// Dialing an IP literal sends no SNI, so the SETUP is the only thing the server
+	// has to go on.
+	let pub_url: url::Url = format!("moqt://{addr}/room").parse().expect("parse url");
+	let sub_url: url::Url = format!("moqt://{addr}").parse().expect("parse url");
+
+	for version in path_versions() {
+		let announced = path_round_trip(version, pub_url.clone(), sub_url.clone(), "test").await;
+		assert_eq!(
+			announced, "room/test",
+			"the SETUP path should scope the publisher's grant ({version})"
+		);
+	}
+
+	handle.abort();
+}
+
 /// `/health` is a liveness probe that always returns `200 ok`.
 #[tokio::test]
 async fn health_endpoint_reports_ok() {
@@ -774,7 +937,7 @@ async fn spawn_subscribe_only_relay() -> (u16, tokio::task::JoinHandle<()>) {
 	let mut auth_config = AuthConfig::default();
 	auth_config.public_subscribe = Some(public_subscribe);
 
-	let handle = spawn_stream_relay(config, auth_config).await;
+	let (_, handle) = spawn_accept_relay(config, auth_config).await;
 
 	let deadline = std::time::Instant::now() + Duration::from_secs(5);
 	loop {
@@ -860,7 +1023,7 @@ async fn spawn_publish_only_relay() -> (u16, tokio::task::JoinHandle<()>) {
 	let mut auth_config = AuthConfig::default();
 	auth_config.public_publish = Some(public_publish);
 
-	let handle = spawn_stream_relay(config, auth_config).await;
+	let (_, handle) = spawn_accept_relay(config, auth_config).await;
 
 	let deadline = std::time::Instant::now() + Duration::from_secs(5);
 	loop {

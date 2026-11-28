@@ -1,8 +1,8 @@
 use crate::origin;
 use crate::{
-	ALPN_14, ALPN_15, ALPN_16, ALPN_17, ALPN_18, ALPN_19, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05,
-	ALPN_LITE_06_WIP, Consume, Driver, Error, NEGOTIATED, Role, Session, Version, Versions,
-	coding::{Decode, Encode, Reader, Stream},
+	ALPN_14, ALPN_15, ALPN_16, ALPN_17, ALPN_18, ALPN_19, ALPN_20, ALPN_21, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04,
+	ALPN_LITE_05, ALPN_LITE_06_WIP, Consume, Driver, Error, NEGOTIATED, Role, Session, Version, Versions,
+	coding::{Decode, Encode, Stream},
 	ietf, lite, setup, stats,
 };
 
@@ -11,7 +11,7 @@ use crate::{
 pub struct Server {
 	publish: Option<origin::Consumer>,
 	subscribe: Option<origin::Producer>,
-	stats: stats::Handle,
+	stats: stats::Session,
 	versions: Versions,
 }
 
@@ -37,10 +37,11 @@ impl Server {
 		self
 	}
 
-	/// Attach a tier-scoped [`stats::Handle`]. Per-broadcast and per-subscription
-	/// counters will be bumped through this handle for the lifetime of the session.
-	/// Pass [`stats::Handle::default`] (a no-op handle) to opt out.
-	pub fn with_stats(mut self, stats: stats::Handle) -> Self {
+	/// Attach a per-connection [`stats::Session`] context. The session's publish
+	/// (egress) and subscribe (ingress) origin handles are tagged with it, so all
+	/// traffic counters are attributed through the model for this session's lifetime.
+	/// Pass [`stats::Session::default`] (a no-op context) to opt out.
+	pub fn with_stats(mut self, stats: stats::Session) -> Self {
 		self.stats = stats;
 		self
 	}
@@ -79,10 +80,12 @@ impl Server {
 	/// it's empty on versions with no in-band request path (e.g. lite 01-04).
 	pub async fn accept_request<S: web_transport_trait::Session>(&self, session: S) -> Result<Request<S>, Error> {
 		// Regimes without a path to read defer to `ok()` without surfacing one, and
-		// carry no role hint, so authorization is unchanged for them.
+		// carry no role or origin hint, so authorization is unchanged for them.
 		let deferred = |handshake| Request {
 			path: None,
 			role: None,
+			origin: None,
+			assigned_origin: crate::Origin::random(),
 			inner: Some(RequestInner {
 				server: self.clone(),
 				handshake,
@@ -90,23 +93,17 @@ impl Server {
 		};
 
 		let (encoding, supported) = match session.protocol() {
-			Some(ALPN_19) => {
-				self.versions
-					.select(Version::Ietf(ietf::Version::Draft19))
-					.ok_or(Error::Version)?;
-				return self.accept_ietf_modern(session, ietf::Version::Draft19).await;
-			}
-			Some(ALPN_18) => {
-				self.versions
-					.select(Version::Ietf(ietf::Version::Draft18))
-					.ok_or(Error::Version)?;
-				return self.accept_ietf_modern(session, ietf::Version::Draft18).await;
-			}
-			Some(ALPN_17) => {
-				self.versions
-					.select(Version::Ietf(ietf::Version::Draft17))
-					.ok_or(Error::Version)?;
-				return self.accept_ietf_modern(session, ietf::Version::Draft17).await;
+			Some(alpn @ (ALPN_21 | ALPN_20 | ALPN_19 | ALPN_18 | ALPN_17)) => {
+				let draft = match alpn {
+					ALPN_21 => ietf::Version::Draft21,
+					ALPN_20 => ietf::Version::Draft20,
+					ALPN_19 => ietf::Version::Draft19,
+					ALPN_18 => ietf::Version::Draft18,
+					_ => ietf::Version::Draft17,
+				};
+
+				self.versions.select(Version::Ietf(draft)).ok_or(Error::Version)?;
+				return self.accept_ietf_modern(session, draft).await;
 			}
 			Some(ALPN_16) => {
 				let v = self
@@ -143,6 +140,8 @@ impl Server {
 				return Ok(Request {
 					path: client_setup.path.clone(),
 					role: client_setup.role,
+					origin: client_setup.origin,
+					assigned_origin: crate::Origin::random(),
 					inner: Some(RequestInner {
 						server: self.clone(),
 						handshake: Handshake::LiteSetup {
@@ -193,7 +192,7 @@ impl Server {
 		// Pull the request path and max request ID out now (IETF only) so `ok()`
 		// doesn't re-decode the consumed parameters. moq-transport carries the path
 		// in its SETUP just like lite-05.
-		let (path, request_id_max) = match version {
+		let (path, request_id_max, peer_declared) = match version {
 			Version::Ietf(v) => {
 				let params = ietf::Parameters::decode(&mut client.parameters, v)?;
 				let path = match params.get_bytes(ietf::ParameterBytes::Path) {
@@ -207,14 +206,20 @@ impl Server {
 				let request_id_max = params
 					.get_varint(ietf::ParameterVarInt::MaxRequestId)
 					.map(ietf::RequestId);
-				(path, request_id_max)
+				let peer_declared = ietf::peer::Peer {
+					solicit: ietf::solicit::from_setup(&params, v)?,
+					..Default::default()
+				};
+				(path, request_id_max, peer_declared)
 			}
-			Version::Lite(_) => (None, None),
+			Version::Lite(_) => (None, None, ietf::peer::Peer::default()),
 		};
 
 		Ok(Request {
 			path,
 			role: None,
+			origin: None,
+			assigned_origin: crate::Origin::random(),
 			inner: Some(RequestInner {
 				server: self.clone(),
 				handshake: Handshake::Legacy {
@@ -222,6 +227,7 @@ impl Server {
 					stream,
 					version,
 					request_id_max,
+					peer_declared,
 				},
 			}),
 		})
@@ -234,10 +240,18 @@ impl Server {
 		session: S,
 		version: ietf::Version,
 	) -> Result<Request<S>, Error> {
-		let (peer_setup, path) = ietf::accept_setup(&session, version).await?;
+		let peer_setup = ietf::accept_setup(&session, version).await?;
 		Ok(Request {
-			path,
+			path: peer_setup.path.clone(),
 			role: None,
+			// A moq-transport peer only has an identity if it negotiated the MoQ
+			// Cluster extension and declared a non-zero Hop ID.
+			origin: peer_setup
+				.declared
+				.cluster
+				.origin
+				.filter(|o| *o != crate::Origin::UNKNOWN),
+			assigned_origin: crate::Origin::random(),
 			inner: Some(RequestInner {
 				server: self.clone(),
 				handshake: Handshake::IetfModern {
@@ -260,6 +274,11 @@ impl Server {
 pub struct Request<S: web_transport_trait::Session> {
 	path: Option<String>,
 	role: Option<Role>,
+	origin: Option<crate::Origin>,
+	/// The identity this session's routes are stamped with when the peer declares none
+	/// on the wire. Fresh per request unless the caller overrides it
+	/// ([`Request::with_peer_origin`]).
+	assigned_origin: crate::Origin,
 	// Taken by `ok`/`close`; `Drop` rejects the handshake if neither ran.
 	inner: Option<RequestInner<S>>,
 }
@@ -279,7 +298,7 @@ enum Handshake<S: web_transport_trait::Session> {
 	IetfModern {
 		session: S,
 		version: ietf::Version,
-		peer_setup: Reader<S::RecvStream, Version>,
+		peer_setup: ietf::PeerSetup<S>,
 	},
 	/// moq-lite 03/04: no Setup Stream.
 	LiteBare { session: S, version: lite::Version },
@@ -291,6 +310,8 @@ enum Handshake<S: web_transport_trait::Session> {
 		stream: Stream<S, Version>,
 		version: Version,
 		request_id_max: Option<ietf::RequestId>,
+		/// What the client's SETUP declared, for the options `ok()` acts on.
+		peer_declared: ietf::peer::Peer,
 	},
 	/// moq-lite 05+: the client's Setup Stream has been read. `ok()` starts the
 	/// session, seeding the SETUP back so PROBE gating resolves.
@@ -324,6 +345,18 @@ impl<S: web_transport_trait::Session> Request<S> {
 		self.role
 	}
 
+	/// The origin identity declared by the peer, when the negotiated protocol carries one.
+	///
+	/// A moq-lite-05+ endpoint declares this when it attaches a publish or subscribe
+	/// origin; a `moqt-17`+ endpoint declares it via the MoQ Cluster extension. Older
+	/// versions and endpoints without one return `None`.
+	///
+	/// Self-declared, so treat it as a correlation hint rather than an
+	/// authenticated identity: authorize on the token or client certificate.
+	pub fn peer_origin(&self) -> Option<crate::Origin> {
+		self.origin
+	}
+
 	/// Publish to the connected client. Overrides any value from the [`Server`]
 	/// builder; typically set after inspecting [`path`](Self::path).
 	pub fn with_publisher(mut self, publish: impl Consume<origin::Consumer>) -> Self {
@@ -337,8 +370,26 @@ impl<S: web_transport_trait::Session> Request<S> {
 		self
 	}
 
-	/// Set the tier-scoped stats handle. Overrides any value from the [`Server`] builder.
-	pub fn with_stats(mut self, stats: stats::Handle) -> Self {
+	/// Assign the identity this peer's routes are attributed to, overriding the fresh
+	/// per-session default.
+	///
+	/// Only for a peer whose identity the server has actually established, such as one
+	/// authenticated by mTLS or a token ([`crate::Client::with_peer_origin`] is the
+	/// dialing-side equivalent). An identity the peer declares on the wire still wins.
+	///
+	/// Two sessions given the same origin are treated as one endpoint: routes learned
+	/// from either are kept off both, and content arriving on either is interchangeable
+	/// with the other's. That is the point when they really are one peer reconnecting or
+	/// running redundant links, and a bug otherwise. Derive it from the authenticated
+	/// identity, never from something coarser like the remote address.
+	pub fn with_peer_origin(mut self, origin: crate::Origin) -> Self {
+		self.assigned_origin = origin;
+		self
+	}
+
+	/// Set the per-connection [`stats::Session`] context. Overrides any value from the
+	/// [`Server`] builder.
+	pub fn with_stats(mut self, stats: stats::Session) -> Self {
 		self.inner_mut().server.stats = stats;
 		self
 	}
@@ -350,9 +401,16 @@ impl<S: web_transport_trait::Session> Request<S> {
 	/// Accept the session, returning the [`Session`] and the [`Driver`] that runs
 	/// its protocol work.
 	pub async fn ok(mut self) -> Result<(Session, Driver), Error> {
+		let peer_origin = Some(self.assigned_origin);
 		let RequestInner { server, handshake } = self.inner.take().expect("request already responded");
 
-		let (session, mut stream, version, request_id_max) = match handshake {
+		// Tag the origin pair with the stats context so the model attributes reads
+		// (egress) and writes (ingress) for this session. One shared context across
+		// both halves keeps presence and viewer counts from double-attributing.
+		let publish = server.publish.map(|origin| origin.with_stats(server.stats.clone()));
+		let subscribe = server.subscribe.map(|origin| origin.with_stats(server.stats.clone()));
+
+		let (session, mut stream, version, request_id_max, peer_declared) = match handshake {
 			Handshake::IetfModern {
 				session,
 				version,
@@ -360,32 +418,35 @@ impl<S: web_transport_trait::Session> Request<S> {
 			} => {
 				// The client's SETUP was read in `accept_request`; hand the stream back
 				// for GOAWAY. A server never advertises a path, hence `None`.
-				let protocol = ietf::start(
-					session.clone(),
-					None,
-					None,
-					false,
-					server.publish,
-					server.subscribe,
-					server.stats,
+				let protocol = ietf::start(ietf::Config {
+					session: session.clone(),
+					setup: None,
+					request_id_max: None,
+					client: false,
+					publish,
+					subscribe,
+					peer_origin,
+					// Only the dialing side prices a link.
+					cost: None,
 					version,
-					None,
-					Some(peer_setup),
-				)?;
+					path: None,
+					peer_setup_stream: Some(peer_setup.stream),
+					peer_declared: Some(peer_setup.declared),
+				})?;
 				tracing::debug!(?version, "connected");
 				return Ok(Session::new(session, version.into(), None, protocol));
 			}
 			Handshake::LiteBare { session, version } => {
-				let start = lite::start(
-					session.clone(),
-					None,
-					server.publish,
-					server.subscribe,
-					server.stats,
+				let start = lite::start(lite::Config {
+					session: session.clone(),
+					setup_stream: None,
+					publish,
+					subscribe,
+					peer_origin,
 					version,
-					lite::Setup::default(),
-					None,
-				)?;
+					our_setup: lite::Setup::default(),
+					peer_setup: None,
+				})?;
 				return Ok(Session::new(
 					session,
 					version.into(),
@@ -398,22 +459,27 @@ impl<S: web_transport_trait::Session> Request<S> {
 				version,
 				client_setup,
 			} => {
-				// We report send bitrate; a server never advertises a request Path or Role.
+				// We report what the transport actually measures; a server never
+				// advertises a request Path or Role.
 				let our_setup = lite::Setup {
-					probe: lite::ProbeLevel::Report,
+					probe: lite::ProbeLevel::detect(&session),
 					path: None,
 					role: None,
+					// The dialing side prices the link; we charge what its SETUP declared.
+					cost: None,
+					// Filled by `lite::start` from the attached origin handles.
+					origin: None,
 				};
-				let start = lite::start(
-					session.clone(),
-					None,
-					server.publish,
-					server.subscribe,
-					server.stats,
+				let start = lite::start(lite::Config {
+					session: session.clone(),
+					setup_stream: None,
+					publish,
+					subscribe,
+					peer_origin,
 					version,
 					our_setup,
-					Some(client_setup),
-				)?;
+					peer_setup: Some(client_setup),
+				})?;
 				return Ok(Session::new(
 					session,
 					version.into(),
@@ -426,7 +492,8 @@ impl<S: web_transport_trait::Session> Request<S> {
 				stream,
 				version,
 				request_id_max,
-			} => (session, stream, version, request_id_max),
+				peer_declared,
+			} => (session, stream, version, request_id_max, peer_declared),
 		};
 
 		// Encode parameters using the version-appropriate type.
@@ -435,6 +502,7 @@ impl<S: web_transport_trait::Session> Request<S> {
 				let mut parameters = ietf::Parameters::default();
 				parameters.set_varint(ietf::ParameterVarInt::MaxRequestId, u32::MAX as u64);
 				parameters.set_bytes(ietf::ParameterBytes::Implementation, b"moq-lite-rs".to_vec());
+				ietf::solicit::into_setup(&mut parameters, v);
 				parameters.encode_bytes(v)?
 			}
 			Version::Lite(v) => lite::Parameters::default().encode_bytes(v)?,
@@ -450,33 +518,35 @@ impl<S: web_transport_trait::Session> Request<S> {
 			Version::Lite(v) => {
 				let stream = stream.with_version(v);
 				// Pre-lite-05: no Setup Stream, so nothing to advertise or seed.
-				let start = lite::start(
-					session.clone(),
-					Some(stream),
-					server.publish,
-					server.subscribe,
-					server.stats,
-					v,
-					lite::Setup::default(),
-					None,
-				)?;
+				let start = lite::start(lite::Config {
+					session: session.clone(),
+					setup_stream: Some(stream),
+					publish,
+					subscribe,
+					peer_origin,
+					version: v,
+					our_setup: lite::Setup::default(),
+					peer_setup: None,
+				})?;
 				(start.recv_bandwidth, start.driver)
 			}
 			Version::Ietf(v) => {
 				let stream = stream.with_version(v);
 				// Draft 14-16: path came in the bidi SETUP, no uni SETUP to hand back.
-				let protocol = ietf::start(
-					session.clone(),
-					Some(stream),
+				let protocol = ietf::start(ietf::Config {
+					session: session.clone(),
+					setup: Some(stream),
 					request_id_max,
-					false,
-					server.publish,
-					server.subscribe,
-					server.stats,
-					v,
-					None,
-					None,
-				)?;
+					client: false,
+					publish,
+					subscribe,
+					peer_origin,
+					cost: None,
+					version: v,
+					path: None,
+					peer_setup_stream: None,
+					peer_declared: Some(peer_declared),
+				})?;
 				(None, protocol)
 			}
 		};
@@ -517,6 +587,7 @@ impl<S: web_transport_trait::Session> Drop for Request<S> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::Origin;
 	use std::{
 		collections::VecDeque,
 		sync::{Arc, Mutex},
@@ -524,6 +595,11 @@ mod tests {
 
 	use crate::ALPN_LITE_05;
 	use bytes::Bytes;
+
+	fn occurrences(log: &crate::lite::test_transport::Log, needle: &[u8]) -> usize {
+		let writes = log.writes.lock().unwrap();
+		writes.windows(needle.len()).filter(|window| *window == needle).count()
+	}
 
 	#[derive(Debug, Clone, Default)]
 	struct FakeError;
@@ -635,7 +711,7 @@ mod tests {
 	}
 
 	/// Encode a lite-05 Setup Stream: the `DataType::Setup` tag then the SETUP message.
-	fn lite05_setup(path: Option<&str>, role: Option<Role>) -> Vec<u8> {
+	fn lite05_setup(path: Option<&str>, role: Option<Role>, origin: Option<Origin>) -> Vec<u8> {
 		let v = lite::Version::Lite05;
 		let mut buf = Vec::new();
 		lite::DataType::Setup.encode(&mut buf, v).unwrap();
@@ -643,6 +719,8 @@ mod tests {
 			probe: lite::ProbeLevel::None,
 			path: path.map(str::to_string),
 			role,
+			cost: None,
+			origin,
 		}
 		.encode(&mut buf, v)
 		.unwrap();
@@ -703,7 +781,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn accept_request_reads_lite05_path() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some("/team/room"), None)]);
+		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some("/team/room"), None, None)]);
 		let request = Server::new().accept_request(session).await.unwrap();
 		assert_eq!(request.path(), "/team/room");
 		assert_eq!(request.role(), None, "a client that omits the role is bidirectional");
@@ -711,7 +789,7 @@ mod tests {
 
 	#[tokio::test(start_paused = true)]
 	async fn accept_request_lite05_without_path_is_empty() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None)]);
+		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, None)]);
 		let request = Server::new().accept_request(session).await.unwrap();
 		assert_eq!(request.path(), "");
 	}
@@ -720,14 +798,17 @@ mod tests {
 	async fn accept_request_lite05_empty_path_is_accepted() {
 		// An empty path is valid on the wire and means the same as omitting it, so a
 		// client that wants the root doesn't have to special-case the parameter.
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some(""), None)]);
+		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some(""), None, None)]);
 		let request = Server::new().accept_request(session).await.unwrap();
 		assert_eq!(request.path(), "");
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn accept_request_reads_lite05_role() {
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(Some("/team/room"), Some(Role::Publisher))]);
+		let session = FakeSession::new(
+			ALPN_LITE_05,
+			[lite05_setup(Some("/team/room"), Some(Role::Publisher), None)],
+		);
 		let request = Server::new().accept_request(session).await.unwrap();
 		assert_eq!(request.role(), Some(Role::Publisher));
 	}
@@ -736,8 +817,86 @@ mod tests {
 	async fn accept_request_skips_uni_stream_before_setup() {
 		// A GROUP racing ahead of the SETUP is STOP_SENDING-ed and skipped; the gate
 		// keeps reading until it finds the SETUP.
-		let session = FakeSession::new(ALPN_LITE_05, [lite05_group(), lite05_setup(Some("/team/room"), None)]);
+		let session = FakeSession::new(
+			ALPN_LITE_05,
+			[lite05_group(), lite05_setup(Some("/team/room"), None, None)],
+		);
 		let request = Server::new().accept_request(session).await.unwrap();
 		assert_eq!(request.path(), "/team/room");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn accept_request_reads_lite05_peer_origin() {
+		let origin = Origin::new(42).unwrap();
+		let session = FakeSession::new(ALPN_LITE_05, [lite05_setup(None, None, Some(origin))]);
+		let request = Server::new().accept_request(session).await.unwrap();
+		assert_eq!(request.peer_origin(), Some(origin));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn anonymous_peer_origin_filters_routes_from_server_session() {
+		let other = Origin::new(778).unwrap();
+		let origin = crate::origin::Info::new(Origin::new(1).unwrap()).produce();
+
+		let gate = kio::Producer::new(true);
+		let transport = crate::lite::test_transport::SinkSession::gated_bi(gate.consume());
+		let log = transport.log.clone();
+		let version = ietf::Version::Draft18;
+		let request = Request {
+			path: None,
+			role: None,
+			origin: None,
+			assigned_origin: Origin::random(),
+			inner: Some(RequestInner {
+				server: Server::new().with_publisher(&origin),
+				handshake: Handshake::IetfModern {
+					session: transport,
+					version,
+					peer_setup: ietf::PeerSetup {
+						stream: crate::coding::Reader::new(
+							crate::lite::test_transport::PendingRecv,
+							Version::Ietf(version),
+						),
+						path: None,
+						declared: ietf::peer::Peer::default(),
+					},
+				},
+			}),
+		};
+		let assigned = request.assigned_origin;
+
+		let mut echoed_hops = crate::OriginList::new();
+		echoed_hops.push(assigned).unwrap();
+		let _echoed = origin
+			.create_broadcast(
+				"echoed-route",
+				crate::broadcast::Route::new()
+					.with_hops(echoed_hops)
+					.with_announce(true),
+			)
+			.unwrap();
+
+		let mut local_hops = crate::OriginList::new();
+		local_hops.push(other).unwrap();
+		let _local = origin
+			.create_broadcast(
+				"local-route",
+				crate::broadcast::Route::new().with_hops(local_hops).with_announce(true),
+			)
+			.unwrap();
+
+		let (session, driver) = request.ok().await.unwrap();
+		let _driver = tokio::spawn(driver);
+
+		for _ in 0..100 {
+			if occurrences(&log, b"local-route") > 0 {
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+		}
+
+		assert_eq!(occurrences(&log, b"echoed-route"), 0);
+		assert_eq!(occurrences(&log, b"local-route"), 1);
+		drop(session);
 	}
 }

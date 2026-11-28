@@ -136,6 +136,8 @@ pub(crate) struct WebState {
 pub struct Web {
 	state: Arc<WebState>,
 	config: WebConfig,
+	versions: moq_net::Versions,
+	health: moq_native::accept::Health,
 }
 
 impl Web {
@@ -149,7 +151,39 @@ impl Web {
 			certificates,
 			conn_id: AtomicU64::new(0),
 		});
-		Self { state, config }
+		Self {
+			state,
+			config,
+			versions: moq_net::Versions::all(),
+			health: moq_native::accept::Health::new("web"),
+		}
+	}
+
+	/// Restrict which MoQ versions WebSocket sessions accept, in preference order.
+	pub fn with_versions(mut self, versions: moq_net::Versions) -> Self {
+		self.versions = versions;
+		self
+	}
+
+	/// A live handle to the accept-loop health of the HTTP/HTTPS listeners, for an
+	/// embedder that publishes it (see [`moq_native::accept`]).
+	///
+	/// This is the one signal that leaves the process when the public listener goes
+	/// dark: [`serve`](Self::serve) never gives up, so a node can be unable to accept
+	/// a WebSocket session, a WHIP offer, or an HLS request while every other metric
+	/// looks healthy. Take it before `serve` consumes the server.
+	///
+	/// `None` when neither listener is configured, so a QUIC-only relay publishes no
+	/// counters for a socket it never opens. A permanently-zero series for an absent
+	/// listener reads as a watch that is passing when there is nothing there to watch.
+	///
+	/// When both are configured they share one handle. The failures worth escalating
+	/// on are process- or host-wide (out of descriptors, out of kernel memory), so an
+	/// HTTP accept that succeeds is real evidence that the HTTPS one is not stalled
+	/// either.
+	pub fn accept_health(&self) -> Option<moq_native::accept::Health> {
+		let configured = self.config.http.listen.is_some() || self.config.https.listen.is_some();
+		configured.then(|| self.health.clone())
 	}
 
 	/// Build the default web router with `state` applied, returning a
@@ -182,14 +216,15 @@ impl Web {
 		// through to the landing page, and the client's WS fallback is silently
 		// dead.
 		#[cfg(feature = "websocket")]
-		let app = match self.config.ws {
-			true => app
-				.route("/", axum::routing::any(crate::websocket::serve_ws))
-				.route("/{*path}", axum::routing::any(crate::websocket::serve_ws)),
-			false => app,
+		let app = if self.config.ws {
+			app.route("/", axum::routing::any(crate::websocket::serve_ws))
+				.route("/{*path}", axum::routing::any(crate::websocket::serve_ws))
+		} else {
+			app
 		};
 
-		app.layer(CorsLayer::new().allow_origin(Any).allow_methods([Method::GET]))
+		app.layer(Extension(self.versions.clone()))
+			.layer(CorsLayer::new().allow_origin(Any).allow_methods([Method::GET]))
 			.with_state(self.state.clone())
 	}
 
@@ -208,7 +243,11 @@ impl Web {
 			// Dual-stack so the cert endpoint + WebSocket fallback answer over IPv4
 			// too, even on Windows where `[::]` is IPv6-only by default.
 			let listener = moq_native::bind::tcp(listen).context("failed to bind HTTP listener")?;
-			let server = axum_server::from_tcp(listener)?;
+			log_bound("http", &listener);
+			// Same socket capture the HTTPS path gets from `MtlsAcceptor`: without it
+			// a `ws://` session reaches qmux with no descriptor and reports no RTT.
+			let server =
+				crate::listener::server(listener, self.health.clone())?.acceptor(SocketAcceptor { ws: config.ws });
 			Some(server.serve(app.clone()))
 		} else {
 			None
@@ -230,9 +269,11 @@ impl Web {
 			// a near-no-op, but keeping a single path simplifies reload + serve.
 			let acceptor = MtlsAcceptor {
 				inner: RustlsAcceptor::new(rustls_config),
+				ws: config.ws,
 			};
 			let listener = moq_native::bind::tcp(listen).context("failed to bind HTTPS listener")?;
-			let server = axum_server::from_tcp(listener)?.acceptor(acceptor);
+			log_bound("https", &listener);
+			let server = crate::listener::server(listener, self.health.clone())?.acceptor(acceptor);
 			Some(server.serve(app))
 		} else {
 			None
@@ -253,6 +294,20 @@ impl Web {
 	pub async fn run(self) -> anyhow::Result<()> {
 		let app = self.routes();
 		self.serve(app).await
+	}
+}
+
+/// Log the address a web listener actually bound, matching the QUIC `listening`
+/// line in [`Relay::load`](crate::Relay::load).
+///
+/// The configured address is not the bound one when the port is 0, and the TCP
+/// port is chosen independently of the QUIC port, so without this the only way to
+/// learn where the relay is serving HTTP is to already know. Best-effort: a
+/// `local_addr` that fails is a diagnostic, never a reason to refuse to serve.
+fn log_bound(kind: &str, listener: &std::net::TcpListener) {
+	match listener.local_addr() {
+		Ok(addr) => tracing::info!(%addr, kind, "listening"),
+		Err(err) => tracing::warn!(%err, kind, "could not resolve the bound address"),
 	}
 }
 
@@ -283,18 +338,22 @@ fn build_https_config(
 		.context("failed to build https TLS config")
 }
 
-/// Reload the HTTPS cert/key/root whenever they change on disk.
-///
-/// `RustlsConfig::reload_from_pem_file` would rebuild with `with_no_client_auth`
-/// (silently stripping mTLS when configured), so we always rebuild via the full
-/// [`build_https_config`] path.
-async fn reload_https_config(config: RustlsConfig, cert: Vec<PathBuf>, key: Vec<PathBuf>, root: Vec<PathBuf>) {
-	let paths: Vec<PathBuf> = cert
-		.iter()
+fn https_watch_paths(cert: &[PathBuf], key: &[PathBuf], root: &[PathBuf]) -> Vec<PathBuf> {
+	cert.iter()
 		.cloned()
 		.chain(key.iter().cloned())
 		.chain(root.iter().cloned())
-		.collect();
+		.collect()
+}
+
+/// Reload the HTTPS certificate and key whenever they change on disk.
+///
+/// `RustlsConfig::reload_from_pem_file` would rebuild with `with_no_client_auth`
+/// (silently stripping mTLS when configured), so we always rebuild via the full
+/// [`build_https_config`] path. The client verifier watches root files itself,
+/// while this watcher also uses them to retry a failed certificate/key rotation.
+async fn reload_https_config(config: RustlsConfig, cert: Vec<PathBuf>, key: Vec<PathBuf>, root: Vec<PathBuf>) {
+	let paths = https_watch_paths(&cert, &key, &root);
 
 	let mut watcher = match moq_native::watch::FileWatcher::new(&paths) {
 		Ok(watcher) => watcher,
@@ -315,6 +374,26 @@ async fn reload_https_config(config: RustlsConfig, cert: Vec<PathBuf>, key: Vec<
 	}
 }
 
+/// The kernel's view of the TCP connection a request arrived on.
+///
+/// An HTTP upgrade hands the WebSocket a type-erased stream, so qmux can't find the
+/// socket underneath it and would otherwise report no RTT until its own `QX_PING`
+/// completes a round trip. Capturing the descriptor at accept time, before TLS and
+/// hyper take ownership, lets the MoQ session report latency from the first moment.
+///
+/// Absent on platforms with no readable TCP info, and on any socket the read fails
+/// for; handlers extract `Option<Extension<SocketStats>>` accordingly.
+#[cfg(feature = "websocket")]
+#[derive(Clone)]
+pub(crate) struct SocketStats(pub(crate) qmux::SharedSocketStats);
+
+/// Without the `websocket` feature there is no qmux to hand a socket to, so this
+/// carries nothing and is never constructed. Keeping the type present either way
+/// lets the acceptor and its service stay free of feature gates.
+#[cfg(not(feature = "websocket"))]
+#[derive(Clone)]
+pub(crate) struct SocketStats(std::convert::Infallible);
+
 /// Marker inserted as a request extension after HTTPS mTLS verifies a client certificate.
 ///
 /// Embedded routes can extract `Option<Extension<MtlsPeer>>` to mirror the
@@ -329,18 +408,80 @@ pub struct MtlsPeer;
 #[derive(Clone)]
 struct MtlsAcceptor {
 	inner: RustlsAcceptor<DefaultAcceptor>,
+	/// As [`SocketAcceptor::ws`].
+	ws: bool,
+}
+
+/// The connection [`MtlsAcceptor`] accepts: a byte stream, plus a descriptor to
+/// read socket statistics from on platforms that expose them.
+///
+/// The concrete stream is always the `TcpStream` from [`crate::listener::Peer`], so
+/// the extra bound narrows nothing; it exists because a `cfg` can't be written on a
+/// `where` clause directly.
+#[cfg(unix)]
+pub(crate) trait AcceptStream: AsyncRead + AsyncWrite + Unpin + Send + std::os::fd::AsFd + 'static {}
+#[cfg(unix)]
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::os::fd::AsFd + 'static> AcceptStream for T {}
+
+/// As above, where no descriptor is available.
+#[cfg(not(unix))]
+pub(crate) trait AcceptStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+#[cfg(not(unix))]
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> AcceptStream for T {}
+
+/// Captures the socket for a plain-HTTP connection.
+///
+/// [`MtlsAcceptor`] does this for HTTPS on its way through the TLS handshake, but
+/// the HTTP listener has no acceptor of its own, so a `ws://` session would reach
+/// qmux with no descriptor and report no RTT. This is the same capture without the
+/// TLS half.
+#[derive(Clone, Copy)]
+struct SocketAcceptor {
+	/// Whether a WebSocket route exists to use the handle. The capture holds a
+	/// duplicated descriptor for the life of the connection, so doing it when
+	/// nothing can read it would cost every API, HLS, and health-check connection a
+	/// second descriptor for nothing.
+	ws: bool,
+}
+
+impl<I, S> Accept<I, S> for SocketAcceptor
+where
+	I: AcceptStream,
+	S: Send + 'static,
+{
+	type Stream = I;
+	type Service = SetConnectionExtensions<S>;
+	type Future = BoxFuture<'static, std::io::Result<(Self::Stream, Self::Service)>>;
+
+	fn accept(&self, stream: I, service: S) -> Self::Future {
+		let socket = self.ws.then(|| socket_stats(&stream)).flatten();
+		async move {
+			Ok((
+				stream,
+				SetConnectionExtensions {
+					inner: service,
+					peer: None,
+					socket,
+				},
+			))
+		}
+		.boxed()
+	}
 }
 
 impl<I, S> Accept<I, S> for MtlsAcceptor
 where
-	I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	I: AcceptStream,
 	S: Send + 'static,
 {
 	type Stream = TlsStream<I>;
-	type Service = SetMtlsExtension<S>;
+	type Service = SetConnectionExtensions<S>;
 	type Future = BoxFuture<'static, std::io::Result<(Self::Stream, Self::Service)>>;
 
 	fn accept(&self, stream: I, service: S) -> Self::Future {
+		// Read the socket here, while it is still a plain `TcpStream`. Once TLS and
+		// then hyper's upgrade have wrapped it there is no descriptor left to find.
+		let socket = self.ws.then(|| socket_stats(&stream)).flatten();
 		let inner = self.inner.accept(stream, service);
 		async move {
 			let (tls, service) = inner.await?;
@@ -350,21 +491,45 @@ where
 				.peer_certificates()
 				.filter(|certs| !certs.is_empty())
 				.map(|_| MtlsPeer);
-			Ok((tls, SetMtlsExtension { inner: service, peer }))
+			Ok((
+				tls,
+				SetConnectionExtensions {
+					inner: service,
+					peer,
+					socket,
+				},
+			))
 		}
 		.boxed()
 	}
 }
 
-/// Per-connection tower service that injects `Extension<Option<MtlsPeer>>` on
-/// every request before forwarding to the inner service.
-#[derive(Clone)]
-struct SetMtlsExtension<S> {
-	inner: S,
-	peer: Option<MtlsPeer>,
+/// The kernel's view of `stream`, when this platform exposes one and there is a
+/// qmux session that could use it.
+#[cfg(all(unix, feature = "websocket"))]
+fn socket_stats<I: AcceptStream>(stream: &I) -> Option<SocketStats> {
+	qmux::TcpStats::new(stream)
+		.ok()
+		.map(|s| SocketStats(std::sync::Arc::new(s)))
 }
 
-impl<S, B> Service<http::Request<B>> for SetMtlsExtension<S>
+#[cfg(not(all(unix, feature = "websocket")))]
+fn socket_stats<I: AcceptStream>(_stream: &I) -> Option<SocketStats> {
+	None
+}
+
+/// Per-connection tower service that injects the connection's extensions -- the
+/// mTLS marker and the captured socket -- on every request before forwarding to the
+/// inner service. Both are per-connection facts, so they are attached once at accept
+/// and replayed onto each request that arrives on it.
+#[derive(Clone)]
+struct SetConnectionExtensions<S> {
+	inner: S,
+	peer: Option<MtlsPeer>,
+	socket: Option<SocketStats>,
+}
+
+impl<S, B> Service<http::Request<B>> for SetConnectionExtensions<S>
 where
 	S: Service<http::Request<B>>,
 {
@@ -381,6 +546,9 @@ where
 		// `Option<Extension<MtlsPeer>>` so absence is the no-cert case.
 		if let Some(peer) = self.peer.clone() {
 			req.extensions_mut().insert(peer);
+		}
+		if let Some(socket) = self.socket.clone() {
+			req.extensions_mut().insert(socket);
 		}
 		self.inner.call(req)
 	}
@@ -420,8 +588,12 @@ async fn serve_health() -> Response {
 }
 
 async fn serve_fingerprint(State(state): State<Arc<WebState>>) -> Response {
-	// Get the first certificate's fingerprint.
-	// TODO serve all of them so we can support multiple signature algorithms.
+	// The first certificate in configuration order, deliberately. The endpoint
+	// exists so an `http://` client can pin a self-signed development
+	// certificate, where there is exactly one. With several configured there is
+	// no single answer: quinn and noq select by SNI at handshake, so those
+	// clients use `https://`, while quiche serves the first pair to everyone and
+	// the rest need an explicit `--client-tls-fingerprint` pin.
 	match state.certificates.fingerprints().into_iter().next() {
 		Some(fingerprint) => fingerprint.into_response(),
 		// A stream-only relay has no certificate to pin.
@@ -506,7 +678,11 @@ async fn serve_announced(
 		}
 	}
 
-	Ok(broadcasts.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("\n"))
+	Ok(broadcasts
+		.iter()
+		.map(ToString::to_string)
+		.collect::<Vec<_>>()
+		.join("\n"))
 }
 
 /// Serve the given group for a given track
@@ -517,7 +693,7 @@ async fn serve_fetch(
 	State(state): State<Arc<WebState>>,
 ) -> axum::response::Result<ServeGroup> {
 	// The path containts a broadcast/track
-	let mut path: Vec<&str> = path.split("/").collect();
+	let mut path: Vec<&str> = path.split('/').collect();
 	let track = path.pop().unwrap().to_string();
 
 	// We need at least a broadcast and a track.
@@ -713,6 +889,21 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn https_watch_paths_include_roots() {
+		let cert = PathBuf::from("cert.pem");
+		let key = PathBuf::from("key.pem");
+		let root = PathBuf::from("root.pem");
+		assert_eq!(
+			https_watch_paths(
+				std::slice::from_ref(&cert),
+				std::slice::from_ref(&key),
+				std::slice::from_ref(&root)
+			),
+			vec![cert, key, root]
+		);
+	}
+
 	#[tokio::test]
 	async fn build_https_config_no_client_auth_when_ca_empty() {
 		let dir = TempDir::new().unwrap();
@@ -779,7 +970,100 @@ mod tests {
 		);
 	}
 
-	/// Confirm `SetMtlsExtension` injects the marker into request extensions
+	/// A real accepted socket must reach the request as an extension.
+	///
+	/// This is the whole point of the plain-HTTP path: `MtlsAcceptor` captures the
+	/// descriptor on its way through the TLS handshake, and `SocketAcceptor` has to
+	/// do the same for `ws://`. Without a capture the handle is `None`, qmux gets no
+	/// socket, and the session advertises no Probe capability -- silently, which is
+	/// why this drives an actual `TcpStream` rather than constructing the service by
+	/// hand.
+	#[cfg(all(unix, feature = "websocket"))]
+	#[tokio::test]
+	async fn socket_acceptor_surfaces_the_accepted_socket() {
+		use axum::http::Request;
+		use std::convert::Infallible;
+
+		/// Reports whether the socket extension arrived on the request.
+		#[derive(Clone)]
+		struct EchoSocket;
+		impl Service<Request<()>> for EchoSocket {
+			type Response = bool;
+			type Error = Infallible;
+			type Future = std::pin::Pin<Box<dyn Future<Output = Result<bool, Infallible>> + Send>>;
+			fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+				Poll::Ready(Ok(()))
+			}
+			fn call(&mut self, req: Request<()>) -> Self::Future {
+				let has = req.extensions().get::<SocketStats>().is_some();
+				Box::pin(async move { Ok(has) })
+			}
+		}
+
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let connecting = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+		let (accepted, _) = listener.accept().await.unwrap();
+		let _client = connecting.await.unwrap();
+
+		let (stream, mut service) = Accept::<_, EchoSocket>::accept(&SocketAcceptor { ws: true }, accepted, EchoSocket)
+			.await
+			.unwrap();
+
+		assert!(
+			service.socket.is_some(),
+			"the acceptor must capture the descriptor of the socket it accepted"
+		);
+
+		let req = Request::builder().body(()).unwrap();
+		assert!(
+			service.call(req).await.unwrap(),
+			"the captured socket must reach the request, or qmux never sees it"
+		);
+
+		// The kernel measured this during the handshake, so it is readable already --
+		// which is what lets the Probe capability be decided at SETUP. Only where
+		// qmux actually reads a TCP info struct: elsewhere on unix it supplies an
+		// empty implementation and every metric is `None`, which is not a failure.
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
+		{
+			let stats = service.socket.as_ref().unwrap();
+			assert!(
+				qmux::SocketStats::rtt(&*stats.0).is_some(),
+				"a connected TCP socket must report an RTT immediately"
+			);
+		}
+
+		drop(stream);
+	}
+
+	/// With no WebSocket route to read them, the capture is skipped.
+	///
+	/// The handle holds a duplicated descriptor for the life of the connection, so
+	/// capturing it for every API, HLS, and health-check connection would halve the
+	/// descriptors a relay can spend on connections, for nothing.
+	#[cfg(all(unix, feature = "websocket"))]
+	#[tokio::test]
+	async fn socket_acceptor_skips_capture_without_websockets() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let connecting = tokio::spawn(async move { tokio::net::TcpStream::connect(addr).await.unwrap() });
+		let (accepted, _) = listener.accept().await.unwrap();
+		let _client = connecting.await.unwrap();
+
+		let (stream, service) = Accept::<_, ()>::accept(&SocketAcceptor { ws: false }, accepted, ())
+			.await
+			.unwrap();
+
+		assert!(
+			service.socket.is_none(),
+			"no WebSocket route can use the handle, so it must not hold a descriptor"
+		);
+
+		drop(stream);
+	}
+
+	/// Confirm `SetConnectionExtensions` injects the marker into request extensions
 	/// when a peer cert was presented, and leaves them untouched otherwise.
 	#[tokio::test]
 	async fn set_mtls_extension_injects_marker() {
@@ -802,25 +1086,29 @@ mod tests {
 			}
 		}
 
-		let mut with_peer = SetMtlsExtension {
+		// This test is about the mTLS marker; the socket handle rides the same
+		// per-connection service but is independent of it.
+		let mut with_peer = SetConnectionExtensions {
 			inner: EchoExt,
 			peer: Some(MtlsPeer),
+			socket: None,
 		};
-		let mut no_peer = SetMtlsExtension {
+		let mut no_peer = SetConnectionExtensions {
 			inner: EchoExt,
 			peer: None,
+			socket: None,
 		};
 
 		let req = Request::builder().body(()).unwrap();
 		assert!(
 			with_peer.call(req).await.unwrap(),
-			"SetMtlsExtension(Some) must surface MtlsPeer"
+			"SetConnectionExtensions(Some) must surface MtlsPeer"
 		);
 
 		let req = Request::builder().body(()).unwrap();
 		assert!(
 			!no_peer.call(req).await.unwrap(),
-			"SetMtlsExtension(None) must NOT surface MtlsPeer"
+			"SetConnectionExtensions(None) must NOT surface MtlsPeer"
 		);
 	}
 }

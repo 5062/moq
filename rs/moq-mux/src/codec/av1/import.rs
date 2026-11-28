@@ -43,13 +43,14 @@ impl<E: CatalogExt> Import<E> {
 		track: moq_net::track::Producer,
 		reserved: crate::catalog::Reserved<E>,
 		hint: crate::catalog::VideoHint,
-	) -> Self {
+	) -> crate::Result<Self> {
 		let rendition = reserved.video(track.name());
-		let catalog = crate::codec::video::Catalog::new(&reserved, track.name(), hint);
+		// The hint names the container; the writer is built from that same value so the wire
+		// cannot disagree with what the rendition advertises.
+		let wire = crate::catalog::hang::Container::try_from(&hint.container)?;
+		let catalog = crate::codec::video::Catalog::new(&reserved, track.name(), hint)?;
 		let mut import = Self {
-			track: reserved
-				.producer()
-				.media_producer(track, crate::catalog::hang::Container::Legacy),
+			track: reserved.producer().media_producer(track, wire)?,
 			rendition,
 			catalog,
 			last_seq: None,
@@ -57,7 +58,7 @@ impl<E: CatalogExt> Import<E> {
 		if let Some(config) = import.catalog.initial_config() {
 			import.apply_config(config);
 		}
-		import
+		Ok(import)
 	}
 
 	/// Resolve the codec config from a sequence header / av1C and other metadata.
@@ -95,7 +96,7 @@ impl<E: CatalogExt> Import<E> {
 		let twelve_bit = ((data[2] >> 5) & 0x01) == 1;
 
 		// Resolution is unknown from av1C; it's filled when the first sequence header arrives.
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
+		let config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
 			profile: seq_profile,
 			level: seq_level_idx,
 			tier: if tier { 'H' } else { 'M' },
@@ -109,7 +110,6 @@ impl<E: CatalogExt> Import<E> {
 			matrix_coefficients: 1,
 			full_range: false,
 		});
-		config.container = hang::catalog::Container::Legacy;
 		self.apply_config(config);
 	}
 
@@ -143,14 +143,13 @@ impl<E: CatalogExt> Import<E> {
 		});
 		config.coded_width = Some(seq_header.max_frame_width as u32);
 		config.coded_height = Some(seq_header.max_frame_height as u32);
-		config.container = hang::catalog::Container::Legacy;
 		self.apply_config(config);
 	}
 
 	/// Minimal config when sequence-header parsing fails, so the stream can still
 	/// flow (the catalog just won't carry full codec info).
 	fn init_minimal(&mut self) {
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
+		let config = hang::catalog::VideoConfig::new(hang::catalog::AV1 {
 			profile: 0,
 			level: 0,
 			tier: 'M',
@@ -164,7 +163,6 @@ impl<E: CatalogExt> Import<E> {
 			matrix_coefficients: 2,      // Unspecified
 			full_range: false,
 		});
-		config.container = hang::catalog::Container::Legacy;
 		self.apply_config(config);
 	}
 
@@ -184,17 +182,13 @@ impl<E: CatalogExt> Import<E> {
 		}
 		self.last_seq = Some(seq_obu.clone());
 
-		let mut reader = &seq_obu[..];
-		let header = ObuHeader::parse(&mut reader)?;
-		let payload_offset = seq_obu.len() - reader.len();
-
-		match SequenceHeaderObu::parse(header, &mut &seq_obu[payload_offset..]) {
-			Ok(seq_header) => self.init(&seq_header),
-			Err(_) if !self.catalog.configured() => {
+		match parse_sequence_header(seq_obu)? {
+			Some(seq_header) => self.init(&seq_header),
+			None if !self.catalog.configured() => {
 				tracing::debug!("sequence header parse failed, using minimal config");
 				self.init_minimal();
 			}
-			Err(_) => {}
+			None => {}
 		}
 		Ok(())
 	}
@@ -206,28 +200,34 @@ impl<E: CatalogExt> Import<E> {
 
 	/// Finish the track, flushing the current group.
 	pub fn finish(&mut self) -> Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.finish()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(&mut self, err: moq_net::Error) {
+	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
+	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
+	}
+
+	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
+	/// the fields its config didn't supply.
+	fn estimate(&mut self) {
+		self.rendition.estimate(self.track.estimate());
 	}
 
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
-		self.rendition.record_group_end(end);
 		self.track.cut(end)?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Close the current group and open the next one at `sequence`.
 	pub fn seek(&mut self, sequence: u64) -> Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.seek(sequence)?;
+		self.estimate();
 		Ok(())
 	}
 
@@ -246,19 +246,12 @@ impl<E: CatalogExt> Import<E> {
 				return Err(Error::MissingSequenceHeader.into());
 			}
 
-			// A keyframe starts a new group: close the previous one for the bitrate detector.
-			if frame.keyframe {
-				self.rendition.record_group_end(Some(frame.timestamp));
-			}
-
-			let pts = frame.timestamp;
-			let bytes = frame.payload.len();
 			// A pre-keyframe delta has no group to anchor it: the producer returns
 			// MissingKeyframe, which a caller joining mid-stream skips.
 			self.track.write(frame)?;
-
-			self.rendition.record_frame(pts, bytes);
 		}
+
+		self.estimate();
 		Ok(())
 	}
 
@@ -274,6 +267,26 @@ fn is_sequence_header(obu: &[u8]) -> bool {
 	ObuHeader::parse(&mut reader)
 		.map(|h| h.obu_type == ObuType::SequenceHeader)
 		.unwrap_or(false)
+}
+
+fn parse_sequence_header(obu: &[u8]) -> Result<Option<SequenceHeaderObu>> {
+	let mut reader = obu;
+	let header = ObuHeader::parse(&mut reader)?;
+	Ok(SequenceHeaderObu::parse(header, &mut reader).ok())
+}
+
+/// Read encoded dimensions from the first parseable sequence header in a frame.
+pub(crate) fn dimensions(payload: &[u8]) -> Result<Option<(u32, u32)>> {
+	let Some(sequence) = find_sequence_header(payload) else {
+		return Ok(None);
+	};
+	let Some(sequence) = parse_sequence_header(&sequence)? else {
+		return Ok(None);
+	};
+	Ok(Some((
+		sequence.max_frame_width as u32,
+		sequence.max_frame_height as u32,
+	)))
 }
 
 /// Find the first sequence-header OBU in a payload, if any.

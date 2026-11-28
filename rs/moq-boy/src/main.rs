@@ -31,7 +31,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use url::Url;
 
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
@@ -46,10 +45,6 @@ mod video;
 
 #[derive(Parser, Clone)]
 pub struct Config {
-	/// Connect to the given relay URL.
-	#[arg(long)]
-	pub url: Url,
-
 	/// Path to the Game Boy ROM file.
 	#[arg(long)]
 	pub rom: PathBuf,
@@ -206,6 +201,7 @@ async fn run(config: &Config) -> Result<()> {
 	tracing::info!(rom = %rom_path.display(), %name, "starting Game Boy emulator");
 
 	let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<input::Command>(64);
+	let url = config.client.connect.clone().context("--client-connect is required")?;
 	let client = config.client.clone().init()?;
 
 	// Publish origin: the game session broadcast.
@@ -231,16 +227,16 @@ async fn run(config: &Config) -> Result<()> {
 		.consume()
 		.announced();
 
-	tracing::info!(url = %config.url, %name, broadcast = %broadcast_path, "connecting to relay");
+	tracing::info!(url = %moq_native::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, "connecting to relay");
 
 	let reconnect = client
 		.with_publisher(&publish_origin)
 		.with_subscriber(consume_origin)
-		.reconnect(config.url.clone());
+		.reconnect(url);
 
 	// Set up catalog and encoders.
 	let catalog = moq_mux::catalog::Producer::new(&mut broadcast)?;
-	let video_encoder = video::VideoEncoder::spawn(broadcast.clone(), catalog.clone());
+	let video_encoder = video::VideoEncoder::spawn(broadcast.clone(), catalog.clone()).await;
 
 	let audio_encoder = audio::AudioEncoder::new(broadcast.clone(), catalog.clone(), 44100)?;
 
@@ -307,18 +303,6 @@ fn run_emulator(
 	let mut emu = emulator::Emulator::new(rom_path)?;
 	let start = Instant::now();
 
-	// Run a single tick so the encoders get initial data and publish
-	// codec config, even before any viewer subscribes.
-	emu.tick();
-	let elapsed = start.elapsed();
-	let rgba = Bytes::from(emu.framebuffer());
-	let ts = hang::container::Timestamp::from_micros(elapsed.as_micros() as u64).context("timestamp overflow")?;
-	session.video_encoder.try_frame(rgba, ts);
-	let samples = emu.audio_samples();
-	if !samples.is_empty() {
-		audio_encoder.push_samples(&samples, elapsed)?;
-	}
-
 	// Game Boy runs at exactly 59.727 Hz (4194304 Hz CPU / 70224 cycles per frame).
 	// 1/59.727 ≈ 16742 microseconds per frame.
 	let frame_duration = Duration::from_micros(16_742);
@@ -330,6 +314,16 @@ fn run_emulator(
 	loop {
 		// Block when no viewers are watching. See state diagram in module docs.
 		if session.paused.load(Ordering::Acquire) {
+			// Mark the break BEFORE parking, not after resuming. Our PTS is the emulator
+			// clock, which keeps running while we sleep, so the next frame lands however
+			// long the pause was into the future. Published as an empty group that gap
+			// reads as a discontinuity rather than one enormous frame duration, and the
+			// marker becomes the live edge -- so a viewer arriving mid-pause waits for real
+			// media instead of being served the pre-pause group as if it were live
+			// (moq-dev/moq.pro#814).
+			session.video_encoder.discontinuity();
+			audio_encoder.discontinuity()?;
+
 			session.wait_for_resume();
 
 			// Don't try to catch up after a pause.
@@ -433,10 +427,10 @@ fn run_emulator(
 				audio_encoder.reset_epoch();
 			}
 			let samples = emu.audio_samples();
-			if !samples.is_empty() {
-				if let Err(e) = audio_encoder.push_samples(&samples, elapsed) {
-					tracing::warn!(error = %e, "audio encode error");
-				}
+			if !samples.is_empty()
+				&& let Err(e) = audio_encoder.push_samples(&samples, elapsed)
+			{
+				tracing::warn!(error = %e, "audio encode error");
 			}
 		} else {
 			// Drain audio buffer even when not encoding to prevent buildup.
@@ -472,5 +466,38 @@ async fn main() -> Result<()> {
 			tracing::error!(err = %format!("{err:#}"), "exiting");
 			std::process::exit(1);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// `--client-connect` is the only way to reach the relay: it must parse without
+	/// a connect flag of our own alongside it, and the URL must land where `run`
+	/// reads it. A second required flag would leave `--client-connect` inert.
+	///
+	/// The argv is a copy of `demo/boy/justfile`, not a read of it, so this pins the
+	/// binary's flag surface rather than the two staying in sync.
+	#[test]
+	fn matches_demo_invocation() {
+		let config = Config::try_parse_from([
+			"moq-boy",
+			"--client-connect",
+			"http://localhost:4443",
+			"--rom",
+			"rom/big2small.gb",
+			"--location",
+			"localhost",
+		])
+		.expect("demo/boy/justfile invocation should parse");
+
+		let connect = config
+			.client
+			.connect
+			.expect("--client-connect should reach the client config");
+		assert_eq!(connect.scheme(), "http");
+		assert_eq!(connect.host_str(), Some("localhost"));
+		assert_eq!(connect.port(), Some(4443));
 	}
 }

@@ -7,6 +7,199 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.18](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.17...moq-relay-v0.14.18) - 2026-09-17
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.14.17](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.16...moq-relay-v0.14.17) - 2026-09-13
+
+### Added
+
+- *(moq-net)* add moq-transport draft-21 (moqt-21) ([#3574](https://github.com/moq-dev/moq/pull/3574))
+
+## [0.14.16](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.15...moq-relay-v0.14.16) - 2026-09-09
+
+### Fixed
+
+- *(relay)* stop the cache headroom governor with its pool ([#3487](https://github.com/moq-dev/moq/pull/3487))
+- *(moq-native)* stop logging credentials in relay URLs and RTMP stream keys ([#3379](https://github.com/moq-dev/moq/pull/3379))
+
+### Other
+
+- *(relay)* drill cancellation, relay death, and republish over real QUIC ([#3525](https://github.com/moq-dev/moq/pull/3525))
+- give each harness run its own directory, ports, and process groups ([#3509](https://github.com/moq-dev/moq/pull/3509))
+- make the agent guides minimal and situational ([#3469](https://github.com/moq-dev/moq/pull/3469))
+- *(quest)* plan the abort guard, an advisory quest gate, and what the echo-delay test already establishes ([#3466](https://github.com/moq-dev/moq/pull/3466))
+- reorganize the site around what a reader can do ([#3426](https://github.com/moq-dev/moq/pull/3426))
+
+## [0.14.15](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.14...moq-relay-v0.14.15) - 2026-09-02
+
+### Other
+
+- updated the following local packages: moq-net, moq-native, moq-stats
+
+## [0.14.14](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.13...moq-relay-v0.14.14) - 2026-09-01
+
+### Added
+
+- *(moq-net)* add moq-transport draft-20 (moqt-20) ([#3255](https://github.com/moq-dev/moq/pull/3255))
+
+### Other
+
+- *(relay)* avoid WebSocket message copies ([#3277](https://github.com/moq-dev/moq/pull/3277))
+- *(rs)* point shared dependencies at [workspace.dependencies] ([#3098](https://github.com/moq-dev/moq/pull/3098))
+
+## [0.14.13](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.12...moq-relay-v0.14.13) - 2026-08-24
+
+### Added
+
+- *(moq-relay)* hand qmux the socket under a WebSocket upgrade ([#2963](https://github.com/moq-dev/moq/pull/2963))
+
+### Fixed
+
+- *(relay)* bound WebSocket sessions by their credential lifetime ([#2973](https://github.com/moq-dev/moq/pull/2973))
+
+## [0.14.12](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.11...moq-relay-v0.14.12) - 2026-08-20
+
+### Fixed
+
+- *(relay)* redial reconfigured cluster peers ([#2874](https://github.com/moq-dev/moq/pull/2874))
+
+### Other
+
+- *(deps)* bump the cargo group with 7 updates ([#2888](https://github.com/moq-dev/moq/pull/2888))
+
+## [0.14.11](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.10...moq-relay-v0.14.11) - 2026-08-14
+
+### Fixed
+
+- *(relay)* honor server version over WebSocket ([#2841](https://github.com/moq-dev/moq/pull/2841))
+- *(net)* stop blocking connect on the initial announce set ([#2856](https://github.com/moq-dev/moq/pull/2856))
+
+### Other
+
+- reload custom root CAs without restart ([#2863](https://github.com/moq-dev/moq/pull/2863))
+
+## [0.14.10](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.9...moq-relay-v0.14.10) - 2026-08-13
+
+### Added
+
+- *(bindings)* expose incoming request path and query ([#2738](https://github.com/moq-dev/moq/pull/2738))
+
+## [0.14.9](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.8...moq-relay-v0.14.9) - 2026-08-07
+
+### Fixed
+
+- *(net)* keep UNKNOWN publishers announced across relay loops ([#2718](https://github.com/moq-dev/moq/pull/2718))
+
+## [0.14.8](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.7...moq-relay-v0.14.8) - 2026-08-06
+
+### Added
+
+- *(moq-native)* classify, pace, and publish accept(2) failures ([#2687](https://github.com/moq-dev/moq/pull/2687))
+- fail-fast retries: jittered backoff bounded by time, not error type ([#2647](https://github.com/moq-dev/moq/pull/2647))
+- *(relay)* add Internal::serve(router) for embedders ([#2678](https://github.com/moq-dev/moq/pull/2678))
+
+### Fixed
+
+- *(net)* let the accepting side pick the retention window when the wire carries none ([#2657](https://github.com/moq-dev/moq/pull/2657))
+
+## [0.14.7](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.6...moq-relay-v0.14.7) - 2026-08-05
+
+### Added
+
+- *(relay)* assemble the relay in `Relay::load` instead of `main` ([#2639](https://github.com/moq-dev/moq/pull/2639))
+
+### Fixed
+
+- *(relay)* fail the WebSocket handshake when no subprotocol matches ([#2625](https://github.com/moq-dev/moq/pull/2625))
+- *(native)* bound Client::connect so a silent peer can't wedge reconnect ([#2622](https://github.com/moq-dev/moq/pull/2622))
+
+### Other
+
+- *(rs)* clean up pedantic clippy warnings ([#2621](https://github.com/moq-dev/moq/pull/2621))
+
+## [0.14.6](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.5...moq-relay-v0.14.6) - 2026-08-03
+
+### Fixed
+
+- unbreak the libmoq release, and moq-relay's fresh-resolve build ([#2597](https://github.com/moq-dev/moq/pull/2597))
+- *(native)* send the request path and query in the SETUP on every URI-less transport ([#2572](https://github.com/moq-dev/moq/pull/2572))
+
+### Other
+
+- *(deps)* bump the cargo group with 2 updates ([#2591](https://github.com/moq-dev/moq/pull/2591))
+
+## [0.14.5](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.4...moq-relay-v0.14.5) - 2026-07-31
+
+### Added
+
+- *(relay)* expose internal nodes endpoint ([#2555](https://github.com/moq-dev/moq/pull/2555))
+
+### Fixed
+
+- *(relay)* restore the scheme on a gossip-advertised node URL ([#2563](https://github.com/moq-dev/moq/pull/2563))
+
+## [0.14.4](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.3...moq-relay-v0.14.4) - 2026-07-27
+
+### Other
+
+- *(net)* replace the global LRU cache pool with per-track write-time eviction ([#2526](https://github.com/moq-dev/moq/pull/2526))
+
+## [0.14.3](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.2...moq-relay-v0.14.3) - 2026-07-25
+
+### Added
+
+- *(relay)* add --cache-duration ceiling on cached group age ([#2494](https://github.com/moq-dev/moq/pull/2494))
+
+### Other
+
+- *(relay)* restore env vars and serialize them on one lock ([#2499](https://github.com/moq-dev/moq/pull/2499))
+
+## [0.14.2](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.1...moq-relay-v0.14.2) - 2026-07-24
+
+### Added
+
+- *(native)* expose a qlog feature on moq-relay and moq-cli ([#2470](https://github.com/moq-dev/moq/pull/2470))
+- *(moq-net)* linger a broadcast across an ungraceful source loss ([#2469](https://github.com/moq-dev/moq/pull/2469))
+
+### Fixed
+
+- *(relay)* keep-alive the server side of a WebSocket session ([#2471](https://github.com/moq-dev/moq/pull/2471))
+
+## [0.14.1](https://github.com/moq-dev/moq/compare/moq-relay-v0.14.0...moq-relay-v0.14.1) - 2026-07-23
+
+### Added
+
+- *(native)* capture qlog traces on the quinn, quiche, and noq backends ([#2451](https://github.com/moq-dev/moq/pull/2451))
+
+### Other
+
+- *(rust)* pin the toolchain and correct the MSRV claims ([#2462](https://github.com/moq-dev/moq/pull/2462))
+
+## [0.14.0](https://github.com/moq-dev/moq/compare/moq-relay-v0.13.7...moq-relay-v0.14.0) - 2026-07-22
+
+### Added
+
+- *(moq-native)* expose a congestion control knob on every QUIC backend ([#2432](https://github.com/moq-dev/moq/pull/2432))
+- *(stats)* count datagrams in the model layer ([#2430](https://github.com/moq-dev/moq/pull/2430))
+- *(net)* route by cumulative cost on lite-06 announcements ([#2424](https://github.com/moq-dev/moq/pull/2424))
+- *(net)* [**breaking**] accept an empty PATH and default it to "" across protocols ([#2414](https://github.com/moq-dev/moq/pull/2414))
+
+### Fixed
+
+- [**breaking**] correct catalog, timeline, token, and teardown contracts found in API review ([#2439](https://github.com/moq-dev/moq/pull/2439))
+
+### Other
+
+- *(stats)* [**breaking**] collect traffic counters in the model layer ([#2427](https://github.com/moq-dev/moq/pull/2427))
+- Merge branch 'main' into dev
+- *(stats)* [**breaking**] remove internal tier defaults ([#2411](https://github.com/moq-dev/moq/pull/2411))
+- *(net)* [**breaking**] route everything through create_broadcast, gate announce on Route.live ([#2396](https://github.com/moq-dev/moq/pull/2396))
+- Merge branch 'main' into dev
+
 ## [0.13.7](https://github.com/moq-dev/moq/compare/moq-relay-v0.13.6...moq-relay-v0.13.7) - 2026-07-18
 
 ### Fixed

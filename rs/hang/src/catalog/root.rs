@@ -215,6 +215,7 @@ mod test {
 				display_aspect_width: None,
 				display_aspect_height: None,
 				bitrate: None,
+				stalled: None,
 				framerate: None,
 				optimize_for_latency: None,
 				container: Container::Legacy,
@@ -258,7 +259,7 @@ mod test {
 			"video": {
 				"renditions": {
 					"video": {
-						"broadcast": "../source",
+						"broadcast": "./source",
 						"codec": "avc1.64001f",
 						"codedWidth": 1280,
 						"codedHeight": 720,
@@ -272,7 +273,7 @@ mod test {
 		let rendition = parsed.video.renditions.get("video").expect("missing rendition");
 		assert_eq!(
 			rendition.broadcast.as_ref().map(|p| p.as_str()),
-			Some("../source"),
+			Some("source"),
 			"broadcast field did not deserialize"
 		);
 
@@ -336,6 +337,68 @@ mod test {
 			Some(true),
 			"empty broadcast should deserialize as Some(empty)"
 		);
+	}
+
+	#[test]
+	fn rendition_with_parent_broadcast_stays_distinct_from_empty() {
+		let encoded = r#"{
+			"video": {
+				"renditions": {
+					"video": {
+						"broadcast": ".",
+						"codec": "avc1.64001f",
+						"container": {"kind": "legacy"}
+					}
+				}
+			}
+		}"#;
+
+		let parsed = Catalog::from_str(encoded).expect("failed to decode");
+		let rendition = parsed.video.renditions.get("video").expect("missing rendition");
+		assert_eq!(
+			rendition.broadcast.as_ref().map(|p| p.as_str()),
+			Some("."),
+			"parent reference should not normalize to empty"
+		);
+	}
+
+	#[test]
+	fn unknown_container_keeps_siblings() {
+		// A rendition using a future container must not take down the rest of the catalog.
+		let encoded = r#"{
+			"video": {
+				"renditions": {
+					"future": {
+						"codec": "avc1.64001f",
+						"container": {"kind": "future", "magic": 7}
+					},
+					"legacy": {
+						"codec": "avc1.64001f",
+						"codedWidth": 1280,
+						"codedHeight": 720,
+						"container": {"kind": "legacy"}
+					}
+				}
+			}
+		}"#;
+
+		let parsed = Catalog::from_str(encoded).expect("failed to decode");
+
+		let known = parsed.video.renditions.get("legacy").expect("missing rendition");
+		assert_eq!(known.container, Container::Legacy);
+		assert_eq!(known.coded_width, Some(1280));
+
+		let future = parsed.video.renditions.get("future").expect("missing rendition");
+		let Container::Unknown(unknown) = &future.container else {
+			panic!("expected unknown container: {:?}", future.container);
+		};
+		assert_eq!(unknown.kind(), Some("future"));
+
+		// The unknown rendition survives a republish intact.
+		let output = parsed.to_json().expect("failed to encode");
+		let reparsed = Catalog::from_str(&output).expect("failed to re-decode");
+		assert_eq!(parsed, reparsed, "re-encoded catalog did not round-trip");
+		assert!(output.contains(r#""magic":7"#), "unknown fields dropped: {output}");
 	}
 
 	#[test]

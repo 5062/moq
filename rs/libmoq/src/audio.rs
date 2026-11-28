@@ -18,7 +18,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 
 use crate::ffi::OnStatus;
-use crate::{Error, Id, NonZeroSlab, State, ffi};
+use crate::{Error, Id, NonZeroSlab, Shared, State, ffi};
 
 // ---- C-visible types ----
 
@@ -124,9 +124,13 @@ pub struct moq_audio_frame {
 
 // ---- State extensions (used internally by lib.rs) ----
 
+/// An audio producer, shared so the Opus encode in `write` runs with the global
+/// lock released. See [`Shared`].
+type AudioProducer = Shared<moq_audio::encode::Producer<moq_mux::catalog::hang::Extra>>;
+
 #[derive(Default)]
 pub struct Audio {
-	producers: NonZeroSlab<moq_audio::encode::Producer<moq_mux::catalog::hang::Extra>>,
+	producers: NonZeroSlab<AudioProducer>,
 	consumer_tasks: NonZeroSlab<Option<AudioTaskEntry>>,
 	frames: NonZeroSlab<moq_audio::Frame>,
 }
@@ -150,19 +154,22 @@ impl Audio {
 		options: moq_audio::encode::Options,
 	) -> Result<Id, Error> {
 		let producer = moq_audio::encode::Producer::new(broadcast, catalog, input, &options)?;
-		self.producers.insert(producer)
+		self.producers.insert(Shared::new(producer))
 	}
 
-	pub fn publish_frame(&mut self, id: Id, frame: moq_audio::Frame) -> Result<(), Error> {
-		let producer = self.producers.get_mut(id).ok_or(Error::MediaNotFound)?;
-		producer.write(&frame)?;
-		Ok(())
+	/// Resolve a producer handle, so the caller can encode with the global lock
+	/// released.
+	///
+	/// Bind the result before locking it: a temporary [`State`] guard lives to the
+	/// end of the statement that created it, so resolving and locking in one
+	/// expression would put the encode back under the global lock.
+	pub(crate) fn producer(&self, id: Id) -> Result<AudioProducer, Error> {
+		self.producers.get(id).cloned().ok_or(Error::MediaNotFound)
 	}
 
-	pub fn publish_finish(&mut self, id: Id) -> Result<(), Error> {
-		let producer = self.producers.remove(id).ok_or(Error::MediaNotFound)?;
-		producer.finish()?;
-		Ok(())
+	/// Resolve a producer and drop its id, so nothing can be published to it after.
+	pub(crate) fn remove(&mut self, id: Id) -> Result<AudioProducer, Error> {
+		self.producers.remove(id).ok_or(Error::MediaNotFound)
 	}
 
 	pub fn consume(
@@ -214,9 +221,17 @@ impl Audio {
 			let frame = tokio::select! {
 				biased;
 				_ = &mut close => return Ok(()),
-				frame = consumer.read() => match frame? {
-					Some(frame) => frame,
-					None => return Ok(()),
+				frame = consumer.read() => match frame {
+					Ok(Some(frame)) => frame,
+					Ok(None) => return Ok(()),
+					// One packet the codec rejected is that packet's problem: the
+					// decoder stays usable, so drop it and keep the subscription rather
+					// than ending the caller's stream over a single bad frame.
+					Err(moq_audio::Error::Decode(err)) => {
+						tracing::warn!(%err, "dropping an audio frame");
+						continue;
+					}
+					Err(err) => return Err(err.into()),
 				},
 			};
 
@@ -334,13 +349,13 @@ pub unsafe extern "C" fn moq_publish_audio_raw_frame(producer: u32, frame: *cons
 		let frame = unsafe { frame.as_ref() }.ok_or(Error::InvalidPointer)?;
 		let data = unsafe { ffi::parse_slice(frame.data, frame.data_size)? };
 
-		let owned = moq_audio::Frame {
-			// The C ABI carries plain microseconds; scale them at the boundary.
-			timestamp: moq_net::Timestamp::from_micros(frame.timestamp_us).map_err(moq_audio::Error::from)?,
-			data: Bytes::copy_from_slice(data),
-		};
+		// The C ABI carries plain microseconds; scale them at the boundary.
+		let timestamp = moq_net::Timestamp::from_micros(frame.timestamp_us).map_err(moq_audio::Error::from)?;
+		let owned = moq_audio::Frame::new(Bytes::copy_from_slice(data), timestamp);
 
-		State::lock().audio.publish_frame(producer, owned)
+		let producer = State::lock().audio.producer(producer)?;
+		producer.lock().as_mut().ok_or(Error::MediaNotFound)?.write(&owned)?;
+		Ok(())
 	})
 }
 
@@ -349,7 +364,11 @@ pub unsafe extern "C" fn moq_publish_audio_raw_frame(producer: u32, frame: *cons
 pub extern "C" fn moq_publish_audio_raw_finish(producer: u32) -> i32 {
 	ffi::enter(move || {
 		let producer = ffi::parse_id(producer)?;
-		State::lock().audio.publish_finish(producer)
+		// The id is dropped first, so nothing new queues behind the flush; whatever
+		// is mid-encode still finishes before this takes the producer.
+		let producer = State::lock().audio.remove(producer)?;
+		producer.take().ok_or(Error::MediaNotFound)?.finish()?;
+		Ok(())
 	})
 }
 
@@ -368,6 +387,11 @@ pub extern "C" fn moq_publish_audio_raw_finish(producer: u32) -> i32 {
 /// `user_data` is never touched again, so release `user_data` there. The
 /// terminal callback fires even after [`moq_consume_audio_raw_close`].
 ///
+/// Starts at the newest cached group so reopening live playback skips the backlog.
+///
+/// A packet the codec cannot decode is logged and skipped rather than ending
+/// the subscription, so a single bad frame costs that frame and not the stream.
+///
 /// # Safety
 /// - `output` must point to a valid [`moq_audio_decoder_output`].
 /// - `user_data` must stay valid until the terminal (`<= 0`) `on_frame` callback.
@@ -384,6 +408,7 @@ pub unsafe extern "C" fn moq_consume_audio_raw(
 		let raw = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
 
 		let mut config = moq_audio::decode::Config::default();
+		config.start = moq_audio::decode::Start::Latest;
 		config.format = audio_format_from_u32(raw.format)?;
 		config.sample_rate = zeroable(raw.sample_rate);
 		config.channels = zeroable(raw.channels);

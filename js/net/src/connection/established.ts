@@ -1,9 +1,8 @@
-import type { Signal } from "@moq/signals";
+import type { Getter } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import type { Bandwidth } from "../bandwidth.ts";
 import type * as broadcast from "../broadcast.ts";
 import type * as Path from "../path.ts";
-import type * as Time from "../time.ts";
+import type { Probe, Stats } from "./stats.ts";
 import type { Transport } from "./transport.ts";
 
 /** An established MoQ session, implemented by both the moq-lite and moq-ietf protocols. */
@@ -17,14 +16,11 @@ export interface Established {
 	/** The wire transport this session runs over. */
 	readonly transport: Transport;
 
-	/** Estimated send bitrate from the congestion controller (if supported). */
-	readonly sendBandwidth?: Bandwidth;
-
-	/** Estimated receive bitrate from PROBE (moq-lite-03+ only). */
-	readonly recvBandwidth?: Bandwidth;
-
-	/** RTT in milliseconds from PROBE (moq-lite-04+ only). */
-	readonly rtt?: Signal<Time.Milli | undefined>;
+	/**
+	 * Estimates measured by the peer, updated as PROBE messages arrive. Stays empty on
+	 * versions without PROBE. See {@link Stats} for what the local transport counts.
+	 */
+	readonly probe: Getter<Probe>;
 
 	/**
 	 * Whether the relay supports broadcast discovery: announcing which broadcasts exist under a
@@ -39,8 +35,30 @@ export interface Established {
 	/** Publish a broadcast at the given path. */
 	publish(path: Path.Valid, broadcast: broadcast.Producer): void;
 
-	/** Consume the broadcast at the given path. */
+	/**
+	 * Consume the broadcast at the given path, immediately.
+	 *
+	 * The subscription is reset if nobody publishes the path, so use
+	 * {@link announcedBroadcast} instead when the broadcast may not be online yet.
+	 */
 	consume(path: Path.Valid): broadcast.Consumer;
+
+	/**
+	 * A reactive handle to the broadcast at the given path, live only while it is announced.
+	 *
+	 * The announcement-gated counterpart to {@link consume}: it waits for the broadcast to come
+	 * online instead of resetting, and drops back to `undefined` when it goes away. See
+	 * {@link announce.Broadcast}. Close the handle when done.
+	 */
+	announcedBroadcast(path: Path.Valid): announce.Broadcast;
+
+	/**
+	 * Snapshot the transport's counters, querying it fresh on each call.
+	 *
+	 * Resolves to an empty snapshot on a transport without `getStats()`. Sample it on
+	 * whatever schedule you need rather than expecting the library to poll for you.
+	 */
+	stats(): Promise<Stats>;
 
 	/** Close the session. */
 	close(): void;

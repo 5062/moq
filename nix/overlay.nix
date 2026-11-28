@@ -2,43 +2,55 @@
 { crane }:
 final: prev:
 let
-  # Pin crane to rust-overlay's latest stable so `nix build` uses the same
-  # toolchain as `nix develop`. Without this, crane falls back to
-  # `final.rustc`/`final.cargo`, which nixpkgs resolves to its default Rust
-  # (currently 1.94) while the devShell pulls 1.95 from rust-overlay.
+  # Pin crane to the workspace MSRV (Cargo.toml rust-version /
+  # rust-toolchain.toml) so `nix build` uses the same toolchain as
+  # `nix develop` and release artifacts build with the version CI verifies.
+  # Without an explicit toolchain, crane falls back to `final.rustc`/
+  # `final.cargo`, which nixpkgs resolves to its own default Rust.
   #
-  # Add both Apple targets so an aarch64-darwin host can cross-compile the
-  # x86_64-darwin release artifacts (Apple's clang is multi-arch, so no
-  # emulated x86_64 toolchain is needed). The default profile only ships
-  # std for the host triple, which is why the target list is explicit.
-  rustToolchain = final.rust-bin.stable.latest.default.override {
-    targets = final.lib.optionals final.stdenv.isDarwin [
-      "x86_64-apple-darwin"
-      "aarch64-apple-darwin"
-    ];
-  };
+  rustToolchain = final.rust-bin.stable."1.95.0".default;
   craneLib = (crane.mkLib final).overrideToolchain rustToolchain;
 
   # Helper function to get crate info from Cargo.toml
   crateInfo = cargoTomlPath: craneLib.crateNameFromCargoToml { cargoToml = cargoTomlPath; };
 
-  # Cross-compile a crate's release artifact to x86_64-darwin from an
-  # aarch64-darwin host. The Determinate Nix installer dropped Intel macOS
-  # runners, but Apple's clang is multi-arch, so pointing cargo at the
-  # target produces a native (non-emulated) x86_64 build. doCheck is off
-  # because the x86_64 test binaries can't run in the aarch64 build sandbox.
-  # Only valid for pure-Rust artifacts with no cross buildInputs; moq-gst's
-  # GStreamer link would need pkgsCross instead.
-  crossX86Darwin =
+  # moq-video embeds a vendored PTX kernel at compile time, so every package
+  # source that may pull it in must preserve PTX alongside Cargo's sources.
+  filterCargoSources =
+    path: type: (final.lib.hasSuffix ".ptx" path) || (craneLib.filterCargoSources path type);
+  cleanCargoSource = final.lib.cleanSourceWith {
+    src = ../.;
+    name = "source";
+    filter = filterCargoSources;
+  };
+
+  # rs/kio on its own, so the dependency layer below only rebuilds when kio does.
+  kioSource = final.lib.cleanSourceWith {
+    src = ../rs/kio;
+    name = "kio-source";
+    filter = filterCargoSources;
+  };
+
+  # `[patch.crates-io] kio = { path = "rs/kio" }` in the root Cargo.toml points
+  # registry crates (web-transport-quinn, web-transport-iroh) at the workspace
+  # member. crane's dependency-only stage stubs every workspace crate down to an
+  # empty lib.rs, so those registry crates no longer find kio's API and fail to
+  # compile. Put kio's real source back into the dummy tree.
+  buildPackage =
     args:
-    args
-    // {
-      CARGO_BUILD_TARGET = "x86_64-apple-darwin";
-      doCheck = false;
-    };
+    craneLib.buildPackage (
+      args
+      // {
+        extraDummyScript = ''
+          rm -rf $out/rs/kio
+          cp -r ${kioSource} --no-target-directory $out/rs/kio
+          chmod -R +w $out/rs/kio
+        '';
+      }
+    );
 
   moqRelayArgs = crateInfo ../rs/moq-relay/Cargo.toml // {
-    src = craneLib.cleanCargoSource ../.;
+    src = cleanCargoSource;
     cargoExtraArgs = "-p moq-relay --features jemalloc";
     # Enable frame pointers for profiling support (negligible overhead on x86_64).
     # This also ensures the CDN build matches what Cachix caches.
@@ -55,23 +67,37 @@ let
   };
 
   moqCliArgs = crateInfo ../rs/moq-cli/Cargo.toml // {
-    src = craneLib.cleanCargoSource ../.;
-    cargoExtraArgs = "-p moq-cli";
+    # moq-cli's tests `include_bytes!` a fixture that lives in ANOTHER crate
+    # (rs/moq-mux/src/container/ts/test_data/bbb.ts, since #1879 moved the TS
+    # verbatim coverage there). craneLib.cleanCargoSource's default filter keeps
+    # only Cargo/Rust sources, so the fixture never reaches the sandbox and the
+    # checkPhase fails to compile the test binary. Keep the test data so the
+    # tests still run here rather than switching this package to doCheck = false.
+    src = final.lib.cleanSourceWith {
+      src = ../.;
+      name = "source";
+      filter = path: type: (final.lib.hasInfix "/test_data/" path) || (filterCargoSources path type);
+    };
+    cargoExtraArgs = "-p moq-cli --features jemalloc";
+    # Enable frame pointers so jemalloc profiles resolve complete call stacks.
+    RUSTFLAGS = "-C force-frame-pointers=yes";
+    # jemalloc's configure uses -O0 test builds, which conflict with
+    # Nix's _FORTIFY_SOURCE hardening (requires -O).
+    hardeningDisable = [ "fortify" ];
     # The crate is `moq-cli`, but its `[[bin]]` ships as `moq`.
     meta.mainProgram = "moq";
   };
 
   moqTokenCliArgs = crateInfo ../rs/moq-token-cli/Cargo.toml // {
-    src = craneLib.cleanCargoSource ../.;
+    src = cleanCargoSource;
     cargoExtraArgs = "-p moq-token-cli";
     # The crate is `moq-token-cli`, but its `[[bin]]` ships as `moq-token`.
     meta.mainProgram = "moq-token";
   };
-  moqTokenPackage = craneLib.buildPackage moqTokenCliArgs;
-  moqTokenX86DarwinPackage = craneLib.buildPackage (crossX86Darwin moqTokenCliArgs);
+  moqTokenPackage = buildPackage moqTokenCliArgs;
 
   moqBenchArgs = crateInfo ../rs/moq-bench/Cargo.toml // {
-    src = craneLib.cleanCargoSource ../.;
+    src = cleanCargoSource;
     cargoExtraArgs = "-p moq-bench";
   };
 
@@ -115,11 +141,18 @@ let
         path: type:
         (final.lib.hasSuffix ".pc.in" path)
         || (final.lib.hasInfix "/rs/libmoq/native-libs/" path)
-        || (craneLib.filterCargoSources path type);
+        || (filterCargoSources path type);
     };
     cargoExtraArgs = "-p libmoq";
     doCheck = false;
-    nativeBuildInputs = with final; [ pkg-config ];
+    nativeBuildInputs = with final; [
+      pkg-config
+      # libmoq is the only nix-built package that pulls moq-video, and on Linux
+      # that brings v4l -> v4l2-sys-mit, whose build.rs runs bindgen over
+      # <linux/videodev2.h>. Sets LIBCLANG_PATH + BINDGEN_EXTRA_CLANG_ARGS so it
+      # finds libclang and the libc headers, same as the devShell in flake.nix.
+      rustPlatform.bindgenHook
+    ];
 
     # libmoq.a carries moq-ffi's whole dep tree, so an unstripped build is
     # ~75 MB+. Thin LTO with a single codegen unit dead-strips the unused
@@ -154,6 +187,13 @@ let
       # template. Stays relocatable; no build-time path leaks into the store.
       sed -i 's#^libdir=.*#libdir=''${pcfiledir}/..#' $out/lib/pkgconfig/moq.pc
 
+      # Same relocation for includedir: the template points at the cargo tree's
+      # shared target/include (../../../ from the .pc). Here the header lives in
+      # $out/include, one level up from $out/lib, so it's ../../ from the .pc.
+      # Without this, pkg-config --cflags emits a bogus -I above $out and
+      # consumers fail with "moq.h: No such file or directory".
+      sed -i 's#^includedir=.*#includedir=''${pcfiledir}/../../include#' $out/lib/pkgconfig/moq.pc
+
       major_version="$(echo "${libmoqInfo.version}" | cut -d. -f1)"
       substitute ${../rs/libmoq/cmake/moq-config.cmake.in} \
         $out/lib/cmake/moq/moq-config.cmake \
@@ -169,15 +209,8 @@ let
     '';
   };
 
-  # Native x86_64-darwin package set (matches cache.nixos.org's prebuilt
-  # binaries), used to link the cross moq-gst plugin against an x86_64
-  # GStreamer. pkgsCross would rebuild GStreamer from source under a cross
-  # stdenv; this fetches it. Lazy, so it's only instantiated when the cross
-  # plugin is actually built (aarch64-darwin only, see flake.nix).
-  pkgsX86Darwin = import final.path { system = "x86_64-darwin"; };
-
   moqGstPluginArgs = crateInfo ../rs/moq-gst/Cargo.toml // {
-    src = craneLib.cleanCargoSource ../.;
+    src = cleanCargoSource;
     cargoExtraArgs = "-p moq-gst";
     doCheck = false;
 
@@ -216,7 +249,7 @@ let
     # inside nix. rs/moq-gst/scrub.sh handles tarball / homebrew
     # portability separately. The `[ -f ]` guard skips crane's
     # deps-only stage, whose $out has no plugin.
-    postFixup = final.lib.optionalString final.stdenv.isDarwin ''
+    postFixup = final.lib.optionalString final.stdenv.hostPlatform.isDarwin ''
       dylib="$out/lib/gstreamer-1.0/libgstmoq.dylib"
       if [ -f "$dylib" ]; then
         install_name_tool -id "@rpath/libgstmoq.dylib" "$dylib"
@@ -249,33 +282,29 @@ let
     '';
   };
 
-  # CI checks (clippy / doc / test) run as plain cargo via `just rs ci`, not
-  # through crane/`nix flake check`. The self-hosted runner caches compilation
-  # per-crate with sccache (wired into the runner environment, not here), so a
-  # Cargo.lock change recompiles only the changed crate + its reverse-deps.
-  # ./target stays ephemeral (wiped per job) -- the persistent CARGO_TARGET_DIR
-  # growth that the old crane checks were introduced to fix doesn't recur.
+  # CI checks run via `just check` (clippy / doc) and `just test` (nextest), not
+  # through crane/`nix flake check`. Both reach mbx through the Cargo shim the
+  # dev shell puts on PATH, so nothing spells a wrapper out. Which compiler
+  # cache backs those runs is a workflow concern
+  # (`.github/actions/rust-cache`), not configured here.
+  # ./target stays per-job -- the persistent CARGO_TARGET_DIR growth that the old
+  # crane checks were introduced to fix doesn't recur.
   # Release artifacts still build via crane `buildPackage` below.
 in
 {
-  moq-relay = craneLib.buildPackage moqRelayArgs;
-  moq-relay-x86_64-apple-darwin = craneLib.buildPackage (crossX86Darwin moqRelayArgs);
+  moq-relay = buildPackage moqRelayArgs;
 
-  moq-cli = craneLib.buildPackage moqCliArgs;
-  moq-cli-x86_64-apple-darwin = craneLib.buildPackage (crossX86Darwin moqCliArgs);
+  moq-cli = buildPackage moqCliArgs;
 
-  moq-bench = craneLib.buildPackage moqBenchArgs;
-  moq-bench-x86_64-apple-darwin = craneLib.buildPackage (crossX86Darwin moqBenchArgs);
+  moq-bench = buildPackage moqBenchArgs;
 
   moq-token = moqTokenPackage;
   moq-token-cli = moqTokenPackage;
-  moq-token-x86_64-apple-darwin = moqTokenX86DarwinPackage;
-  moq-token-cli-x86_64-apple-darwin = moqTokenX86DarwinPackage;
 
-  moq-boy = craneLib.buildPackage (
+  moq-boy = buildPackage (
     crateInfo ../rs/moq-boy/Cargo.toml
     // {
-      src = craneLib.cleanCargoSource ../.;
+      src = cleanCargoSource;
       cargoExtraArgs = "-p moq-boy --features jemalloc";
       nativeBuildInputs = with final; [
         pkg-config
@@ -291,27 +320,9 @@ in
     }
   );
 
-  libmoq = craneLib.buildPackage libmoqArgs;
-  libmoq-x86_64-apple-darwin = craneLib.buildPackage (crossX86Darwin libmoqArgs);
+  libmoq = buildPackage libmoqArgs;
 
-  moq-gst-plugin = craneLib.buildPackage moqGstPluginArgs;
-
-  # Cross plugin links the x86_64 GStreamer so the cdylib's LC_LOAD_DYLIB
-  # entries point at x86_64 libs. The release build (rs/moq-gst/build.sh)
-  # scrubs those nix paths to the user's system GStreamer and skips the
-  # gst-inspect smoke test, which can't load an x86_64 plugin under the
-  # arm runner's arm gst-inspect.
-  moq-gst-plugin-x86_64-apple-darwin = craneLib.buildPackage (
-    crossX86Darwin (
-      moqGstPluginArgs
-      // {
-        buildInputs = [
-          pkgsX86Darwin.gst_all_1.gstreamer
-          pkgsX86Darwin.gst_all_1.gst-plugins-base
-        ];
-      }
-    )
-  );
+  moq-gst-plugin = buildPackage moqGstPluginArgs;
 
   # User-facing flake output. Bundles the plugin with wrapped gstreamer
   # tools so a single `nix shell .#moq-gst` gives you gst-inspect-1.0 /

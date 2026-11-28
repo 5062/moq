@@ -1,7 +1,7 @@
 {
 	"name": "@moq/hang",
 	"type": "module",
-	"version": "0.2.16",
+	"version": "0.4.3",
 	"description": "WebCodecs-based media format for MoQ",
 	"license": "(MIT OR Apache-2.0)",
 	"repository": "github:moq-dev/moq",
@@ -13,23 +13,26 @@
 		"./util": "./src/util/index.ts"
 	},
 	"scripts": {
-		"build": "rimraf dist && tsc -b && bun ../common/package.ts",
+		"build": "rimraf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
 		"check": "tsc --noEmit",
+		"test": "bun test --only-failures",
 		"release": "bun ../common/release.ts"
 	},
 	"dependencies": {
 		"@kixelated/libavjs-webcodecs-polyfill": "^0.5.5",
-		"@libav.js/variant-opus-af": "^6.9.8",
+		"@libav.js/variant-opus-af": "^6.10.9",
 		"@moq/json": "workspace:^",
 		"@moq/loc": "workspace:^",
 		"@moq/net": "workspace:^",
 		"@moq/signals": "workspace:^",
-		"@svta/cml-iso-bmff": "^1.0.2",
-		"zod": "^4.4.3"
+		"@svta/cml-iso-bmff": "^1.0.5",
+		"@svta/cml-utils": "1.6.0",
+		"@zod/mini": "^4.5.4",
+		"zod": "^4.5.4"
 	},
 	"devDependencies": {
 		"@types/audioworklet": "^0.0.100",
-		"@types/bun": "^1.3.14",
+		"@types/bun": "^1.4.1",
 		"@typescript/lib-dom": "npm:@types/web@^0.0.350",
 		"fast-glob": "^3.3.3",
 		"rimraf": "^6.1.3",

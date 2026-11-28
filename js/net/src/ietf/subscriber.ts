@@ -1,20 +1,27 @@
 import * as announce from "../announced.ts";
 import * as broadcast from "../broadcast.ts";
 import { BroadcastCache } from "../consume.ts";
+import { error, ProtocolViolation, reason } from "../error.ts";
 import * as netGroup from "../group.ts";
 import * as Path from "../path.ts";
 import type { Reader, Stream } from "../stream.ts";
-import { Timestamp } from "../time.ts";
+import { type Timescale, Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
-import { error, reason } from "../util/error.ts";
 import { withTimeout } from "../util/timeout.ts";
 import type { Session } from "./adapter.ts";
-import { TrackAliases } from "./aliases.ts";
+import { DuplicateTrackAlias, RetiredTrackAlias, TrackAliases } from "./aliases.ts";
+import * as Cluster from "./cluster.ts";
 import { Frame, type Group as GroupMessage } from "./object.ts";
+import { toWire } from "./priority.ts";
 import { type Publish, PublishError } from "./publish.ts";
-import { type PublishNamespace, PublishNamespaceError, PublishNamespaceOk } from "./publish_namespace.ts";
+import {
+	PublishNamespace,
+	PublishNamespaceDone,
+	PublishNamespaceError,
+	PublishNamespaceOk,
+} from "./publish_namespace.ts";
 import { RequestError, RequestOk } from "./request.ts";
-import { Subscribe, SubscribeError, SubscribeOk, Unsubscribe } from "./subscribe.ts";
+import { joinFilter, Subscribe, SubscribeError, SubscribeOk, Unsubscribe } from "./subscribe.ts";
 import {
 	PublishBlocked,
 	SubscribeNamespace,
@@ -37,6 +44,24 @@ const SUBSCRIBE_OK_TIMEOUT_MS = 10_000;
 type SubscribeSetupState = {
 	stream?: Stream;
 	registeredAlias?: bigint;
+	/**
+	 * Whether the caller has given up. Setup checks this once the stream exists so a request
+	 * opened after the timeout still unwinds: nothing else settles setup if the peer has
+	 * gone quiet, and the cleanup that fired first saw no stream to tear down.
+	 */
+	cancelled?: boolean;
+	/**
+	 * Whether the SUBSCRIBE reached the wire. From that moment the publisher may be serving,
+	 * even before it answers, so abandoning owes it a cancellation regardless of whether we
+	 * ever saw the SUBSCRIBE_OK.
+	 */
+	sent?: boolean;
+	/**
+	 * Whether the publisher answered with an error. It has torn the request down already, so
+	 * there is nothing left to cancel and naming the dead request id at it risks being read
+	 * as a protocol violation.
+	 */
+	rejected?: boolean;
 };
 
 /**
@@ -48,34 +73,79 @@ type SubscribeSetupState = {
 export class Subscriber {
 	#session: Session;
 
+	// The Hop IDs this session declared; see {@link Cluster}. What the peer declared is what
+	// says whether an advertisement carries a hop path, and ours is what a path looping back
+	// to us contains.
+	#cluster?: Cluster.Hops;
+
 	// Publisher-chosen aliases used by incoming group streams.
 	#aliases = new TrackAliases<track.Producer>();
+
+	// Units for each track's object Timestamps, from the TIMESCALE Track Property in
+	// SUBSCRIBE_OK. A track missing from this map declared no timeline, so the publisher
+	// opted out of timestamps and its frames are stamped on arrival instead.
+	#timescales = new Map<bigint, Timescale>();
 
 	// Dedup consumed broadcasts per path: repeat consume() calls share one subscription.
 	#consumes = new BroadcastCache();
 
-	// Any currently active announcements.
-	#announced = new Set<Path.Valid>();
+	// Paths with a legacy PUBLISH_NAMESPACE request in flight, reserved synchronously.
+	// The count below is only taken once the OK is written, and two requests that both
+	// got past the duplicate check before either attached would both take one.
+	#legacyRequests = new Set<Path.Valid>();
+
+	// Every announced path, counted by how many live advertisements reference it.
+	//
+	// A peer may advertise one namespace twice on a session: an unsolicited
+	// PUBLISH_NAMESPACE and an inline NAMESPACE answering our own SUBSCRIBE_NAMESPACE are
+	// two messages about one source, which the MoQ Solicit draft requires us to tolerate.
+	// Counting them is what keeps the second from duplicating the announce and the first
+	// to end from retracting what the other still holds.
+	#announced = new Map<Path.Valid, number>();
 
 	// Any consumers that want each new announcement.
 	#announcedConsumers = new Set<announce.Producer>();
 
 	/**
 	 * Creates a new Subscriber instance.
-	 * @param session - The session abstraction for bidi streams and request IDs
 	 *
 	 * @internal
 	 */
-	constructor(session: Session) {
+	constructor({
+		session,
+		cluster,
+	}: {
+		/** The session abstraction for bidi streams and request IDs. */
+		session: Session;
+		/** The Hop IDs the SETUP exchange settled (MoQ Cluster). */
+		cluster?: Cluster.Hops;
+	}) {
 		this.#session = session;
+		this.#cluster = cluster;
+	}
+
+	/**
+	 * Whether an advertisement is ours coming back: its hop path already ran through us, so
+	 * subscribing via it would route us back to ourselves.
+	 *
+	 * A conforming peer withholds these (it knows our Hop ID), so this is the backstop that
+	 * keeps a mesh working when one member does not. A session that negotiated nothing
+	 * carries no path, and there is nothing to check.
+	 */
+	#reflected(advert: Cluster.Advert | undefined): boolean {
+		return advert !== undefined && this.#cluster !== undefined && Cluster.loops(advert, this.#cluster.self);
 	}
 
 	/**
 	 * Gets an announced reader for the specified prefix.
+	 *
+	 * The peer is asked with SUBSCRIBE_NAMESPACE regardless of what it declared, and an
+	 * unsolicited PUBLISH_NAMESPACE lands here too, so a peer that only tells and one
+	 * that only answers are both discovered.
 	 */
 	announced(prefix = Path.empty()): announce.Consumer {
 		const announced = new announce.Producer(prefix);
-		for (const active of this.#announced) {
+		for (const active of this.#announced.keys()) {
 			const suffix = Path.stripPrefix(prefix, active);
 			if (suffix === null) continue;
 			announced.append({ path: suffix, active: true });
@@ -90,8 +160,65 @@ export class Subscriber {
 		return announced.consume();
 	}
 
+	/**
+	 * Record one more advertisement for a path, telling consumers only when it is the
+	 * first. A second one is the same namespace said twice, not news.
+	 */
+	#attachAnnounce(path: Path.Valid) {
+		const count = this.#announced.get(path) ?? 0;
+		this.#announced.set(path, count + 1);
+		if (count > 0) return;
+
+		console.debug(`announced: broadcast=${path} active=true`);
+		for (const consumer of this.#announcedConsumers) {
+			const suffix = Path.stripPrefix(consumer.prefix, path);
+			if (suffix === null) continue;
+			consumer.append({ path: suffix, active: true });
+		}
+	}
+
+	/**
+	 * Drop one advertisement for a path, retracting it only once the last one goes.
+	 */
+	#detachAnnounce(path: Path.Valid) {
+		const count = this.#announced.get(path);
+		if (count === undefined) return;
+		if (count > 1) {
+			this.#announced.set(path, count - 1);
+			return;
+		}
+
+		this.#announced.delete(path);
+
+		// The path is gone, so stop sharing its broadcast: a holder outliving the publisher
+		// would otherwise hand the dead generation to whoever consumes the path next.
+		this.#consumes.evict(path);
+		console.debug(`announced: broadcast=${path} active=false`);
+
+		for (const consumer of this.#announcedConsumers) {
+			const suffix = Path.stripPrefix(consumer.prefix, path);
+			if (suffix === null) continue;
+			try {
+				consumer.append({ path: suffix, active: false });
+			} catch {
+				// Consumer already closed, will be cleaned up
+			}
+		}
+	}
+
 	async #runAnnounced(announced: announce.Producer, prefix: Path.Valid) {
 		const version = this.#session.version;
+
+		// Suffixes live on this stream, so a repeat is recognized as an update to the
+		// advertisement rather than a second one, which would leak the count.
+		const live = new Set<Path.Valid>();
+
+		// Set once the teardown below has given back everything this stream held. The read
+		// loop is not awaited when the local consumer closes first, and closing the stream
+		// cancels the transport without discarding what the reader already buffered, so a
+		// fully buffered entry can still decode afterwards. Attaching one then would take a
+		// reference nobody is left to release, pinning the path for the session.
+		let released = false;
 
 		// v14/v15: SubscribeNamespace on control stream (via adapter virtual stream)
 		// v16+: SubscribeNamespace on its own real bidi stream
@@ -143,26 +270,35 @@ export class Subscriber {
 
 						const msgType = await stream.reader.u53();
 						if (msgType === SubscribeNamespaceEntry.id) {
-							const entry = await SubscribeNamespaceEntry.decode(stream.reader, version);
+							const entry = await SubscribeNamespaceEntry.decode(
+								stream.reader,
+								version,
+								Cluster.negotiated(this.#cluster),
+							);
+							if (released) break;
 							const path = Path.join(prefix, entry.suffix);
-							console.debug(`announced: broadcast=${path} active=true`);
 
-							this.#announced.add(path);
-							for (const consumer of this.#announcedConsumers) {
-								const suffix = Path.stripPrefix(consumer.prefix, path);
-								if (suffix === null) continue;
-								consumer.append({ path: suffix, active: true });
+							// A repeat updates the advertisement in place, so one that now
+							// loops back through us has taken a route we can't subscribe
+							// over: the path is gone even though the message says active.
+							if (this.#reflected(entry.cluster)) {
+								console.debug(`dropping reflected namespace: broadcast=${path}`);
+								if (live.delete(path)) this.#detachAnnounce(path);
+								continue;
+							}
+
+							// A repeat updates the advertisement; only the first is news.
+							if (!live.has(path)) {
+								live.add(path);
+								this.#attachAnnounce(path);
 							}
 						} else if (msgType === SubscribeNamespaceEntryDone.id) {
 							const entry = await SubscribeNamespaceEntryDone.decode(stream.reader, version);
+							if (released) break;
 							const path = Path.join(prefix, entry.suffix);
-							console.debug(`announced: broadcast=${path} active=false`);
 
-							this.#announced.delete(path);
-							for (const consumer of this.#announcedConsumers) {
-								const suffix = Path.stripPrefix(consumer.prefix, path);
-								if (suffix === null) continue;
-								consumer.append({ path: suffix, active: false });
+							if (live.delete(path)) {
+								this.#detachAnnounce(path);
 							}
 						} else if (msgType === PublishBlocked.id && version === Version.DRAFT_17) {
 							const blocked = await PublishBlocked.decode(stream.reader, version);
@@ -174,6 +310,15 @@ export class Subscriber {
 						}
 					}
 				})();
+
+				// The race below can end through the consumer's close while a message that
+				// already arrived is still decoding, which leaves the loop with nothing
+				// awaiting it: a violation decoded after that would land nowhere, and its
+				// rejection would go unhandled. Idempotent with the catch below, which is
+				// what runs when the loop is the one that ends the race.
+				readLoop.catch((err: unknown) => {
+					if (err instanceof ProtocolViolation) this.#session.close();
+				});
 
 				// Wait for either the read loop or the announced to close
 				await Promise.race([readLoop, announced.closed]);
@@ -197,6 +342,28 @@ export class Subscriber {
 		} catch (err: unknown) {
 			const e = error(err);
 			console.warn(`subscribe_namespace error: ${reason(e)}`);
+
+			// An advertisement is decoded here rather than in the session dispatch, so this
+			// is the only place a malformed one surfaces. The cluster draft requires closing
+			// the session over those, and the stream alone is not enough: the peer would
+			// just repeat it on the next SUBSCRIBE_NAMESPACE.
+			if (e instanceof ProtocolViolation) this.#session.close();
+
+			// Abort the stream rather than letting the caller's `finally` close it cleanly.
+			// A rejected namespace subscription is a failure, and a consumer that can't tell
+			// it from "nothing is published under this prefix" waits forever on a broadcast
+			// that will never be announced. Matches the lite subscriber.
+			announced.close(e);
+		} finally {
+			// The stream owns every advertisement it carried, so release them however it
+			// ends: a clean close, a decode error, or the peer resetting it. Without this
+			// each namespace keeps its count and the source never detaches, which would
+			// pin the path for the session even after the other source withdrew.
+			released = true;
+			for (const path of live) {
+				this.#detachAnnounce(path);
+			}
+			live.clear();
 		}
 	}
 
@@ -228,7 +395,6 @@ export class Subscriber {
 	}
 
 	async #runSubscribe(broadcast: Path.Valid, request: track.Request) {
-		const version = this.#session.version;
 		const requestId = await this.#session.nextRequestId();
 		if (requestId === undefined) {
 			request.reject(new Error("session closed"));
@@ -250,14 +416,30 @@ export class Subscriber {
 		const state: SubscribeSetupState = {};
 		const setup = this.#openSubscribe(state, broadcast, request, producer, requestId);
 
+		// The publisher can be serving before it answers, so waiting only on the response
+		// would miss the local side going away and leave it serving a track nobody reads.
+		// Demand returning before we commit is not abandonment, matching the serving loop.
+		const waitAbandoned = async (): Promise<null> => {
+			for (;;) {
+				await producer.unused();
+				if (producer.closed.peek() !== undefined || !producer.used.peek()) return null;
+			}
+		};
+
 		let stream: Stream;
 		let trackAlias: bigint;
 		try {
-			const result = await withTimeout(
-				setup,
-				SUBSCRIBE_OK_TIMEOUT_MS,
-				`subscribe timed out after ${SUBSCRIBE_OK_TIMEOUT_MS}ms waiting for SUBSCRIBE_OK (browser stream limit reached?)`,
-			);
+			const result = await Promise.race([
+				withTimeout(
+					setup,
+					SUBSCRIBE_OK_TIMEOUT_MS,
+					`subscribe timed out after ${SUBSCRIBE_OK_TIMEOUT_MS}ms waiting for SUBSCRIBE_OK (browser stream limit reached?)`,
+				),
+				waitAbandoned(),
+			]);
+
+			if (result === null) throw new Error("subscribe abandoned before it was accepted");
+
 			stream = result.stream;
 			trackAlias = result.alias;
 			console.debug(`subscribe ok: id=${requestId} broadcast=${broadcast} track=${request.name}`);
@@ -267,43 +449,75 @@ export class Subscriber {
 			console.warn(
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
-			// If setup eventually settles after the timeout, abort the stream
-			// and drop any registration so we don't leak. Cover both branches:
-			// setup may resolve late, or reject (e.g. SUBSCRIBE error) after the
-			// stream is already open.
-			const cleanup = () => {
-				if (state.registeredAlias !== undefined) this.#aliases.delete(state.registeredAlias, producer);
-				state.stream?.abort(e);
+			// Runs now for whatever is already open, and again if `setup` settles late.
+			// Retirement is repeated because a late SUBSCRIBE_OK can register an alias after
+			// the first pass; the stream is torn down once.
+			let torn = false;
+			const cleanup = async (afterSetup: boolean) => {
+				state.cancelled = true;
+
+				if (state.registeredAlias !== undefined && this.#aliases.retire(state.registeredAlias, producer)) {
+					this.#timescales.delete(state.registeredAlias);
+				}
+
+				if (!state.stream || torn) return;
+
+				// A SUBSCRIBE still being written must not be torn down from here. Aborting a
+				// Web Stream waits for the in-flight write, so the request can still reach the
+				// peer while the abort destroys the stream we would have cancelled on. Setup
+				// unwinds on the cancelled flag once that write lands, and its pass below has
+				// the finished picture.
+				if (!state.sent && !afterSetup) return;
+				torn = true;
+
+				// Once the SUBSCRIBE is out the publisher may be serving, whether or not it has
+				// answered yet: data streams are independent of the request stream. Aborting says
+				// nothing on v14-16, where the request rides a virtual stream whose reset is
+				// local, so the UNSUBSCRIBE has to go out explicitly.
+				if (state.sent && !state.rejected) await this.#cancelSubscribe(state.stream, requestId);
+				state.stream.abort(e);
 			};
-			setup.then(cleanup, cleanup);
+
+			// Tear down what is already open rather than waiting on `setup`. A peer that
+			// opened the stream and then went quiet never settles it, and deferring would
+			// leave the request outstanding for the life of the session -- which is the
+			// timeout case, not a rare one.
+			void cleanup(false);
+			setup.then(
+				() => cleanup(true),
+				() => cleanup(true),
+			);
 			return;
 		}
 
 		try {
+			// Which terminal fired decides whether we owe the publisher a cancellation, so
+			// tag them rather than racing bare promises.
+			const publisherEnded = Symbol("publisher");
+			const localEnded = Symbol("local");
+			const idle = Symbol("idle");
+
 			// Terminal conditions settle at most once (stream close = PublishDone, track close =
 			// local unsubscribe); race them once so the demand loop doesn't re-subscribe each pass.
-			const done = Promise.race([stream.reader.closed, producer.closed]);
+			const done = Promise.race([
+				stream.reader.closed.then(() => publisherEnded),
+				producer.closed.then(() => localEnded),
+			]);
 
 			// Serve until a terminal condition fires or the last local subscriber leaves. The unused
 			// wake is level-triggered: re-check demand so a subscriber that returns before we tear
 			// down resumes on the same stream.
-			const idle = Symbol("idle");
+			let terminal = localEnded;
 			for (;;) {
 				const reason = await Promise.race([done, producer.unused().then(() => idle)]);
 				if (reason === idle && producer.closed.peek() === undefined && producer.used.peek()) continue;
+				terminal = reason;
 				break;
 			}
 
-			// For v14-v16: send Unsubscribe before closing (removed in v17+)
-			if (version === Version.DRAFT_14 || version === Version.DRAFT_15 || version === Version.DRAFT_16) {
-				try {
-					await stream.writer.u53(Unsubscribe.id);
-					const unsub = new Unsubscribe({ requestId });
-					await unsub.encode(stream.writer, version);
-				} catch {
-					// Stream might already be closed
-				}
-			}
+			// The publisher already ended the request, so there is nothing to cancel. Sending
+			// UNSUBSCRIBE here would name a request it has already torn down.
+			if (terminal !== publisherEnded) await this.#cancelSubscribe(stream, requestId);
 
 			producer.close();
 			stream.close();
@@ -316,7 +530,30 @@ export class Subscriber {
 				`subscribe error: id=${requestId} broadcast=${broadcast} track=${request.name} error=${reason(e)}`,
 			);
 		} finally {
-			this.#aliases.delete(trackAlias, producer);
+			// Only the owner tears down the alias metadata: a later subscription may have
+			// reclaimed the alias and installed its own timescale.
+			if (this.#aliases.retire(trackAlias, producer)) this.#timescales.delete(trackAlias);
+		}
+	}
+
+	/**
+	 * Tell the publisher to stop serving a subscription we are walking away from.
+	 *
+	 * v14-16 cancel with UNSUBSCRIBE (draft-16 section 9.12), which is what lets the
+	 * publisher destroy the subscription (section 5.1.1); v17+ removed the message and
+	 * rely on the stream reset instead. Every path that abandons an Established
+	 * subscription goes through here, because those versions carry the request over a
+	 * virtual stream whose reset never reaches the peer.
+	 */
+	async #cancelSubscribe(stream: Stream, requestId: bigint) {
+		const version = this.#session.version;
+		if (version !== Version.DRAFT_14 && version !== Version.DRAFT_15 && version !== Version.DRAFT_16) return;
+
+		try {
+			await stream.writer.u53(Unsubscribe.id);
+			await new Unsubscribe({ requestId }).encode(stream.writer, version);
+		} catch {
+			// The stream may already be gone; there is nothing further to tell the peer.
 		}
 	}
 
@@ -335,14 +572,32 @@ export class Subscriber {
 
 		state.stream = await this.#session.openBi();
 
+		// The timeout can fire while the open is still in flight, in which case cleanup ran
+		// with nothing to release. Bail now that the stream is recorded, so settling this
+		// promise hands it back to be torn down.
+		if (state.cancelled) throw new Error("subscribe cancelled before it was sent");
+
 		await state.stream.writer.u53(Subscribe.id);
 		const msg = new Subscribe({
 			requestId,
 			trackNamespace: broadcast,
 			trackName: request.name,
-			subscriberPriority: request.priority,
+			subscriberPriority: toWire(request.priority),
+			// No fill is requested: the fill's fetch stream and the live subscription split
+			// the group across two streams, and this subscriber does not reassemble them into
+			// one group yet. A lenient publisher (like ours) replays the whole in-range group
+			// on the subscription instead; a strict one only delivers from the next published
+			// object, and that mid-group stream is dropped, degrading the join to the next
+			// group boundary.
+			filter: joinFilter(version),
 		});
 		await msg.encode(state.stream.writer, version);
+		state.sent = true;
+
+		// The caller may have given up while that write was in flight. It deliberately left
+		// the stream alone, so unwind here and let its cleanup send the cancellation now that
+		// the SUBSCRIBE has actually reached the peer.
+		if (state.cancelled) throw new Error("subscribe cancelled while it was being sent");
 		console.debug(`subscribe written: id=${requestId} broadcast=${broadcast} track=${request.name}`);
 
 		const respTypeId = await state.stream.reader.u53();
@@ -359,14 +614,23 @@ export class Subscriber {
 			} catch {
 				// Decoding error response failed, use default message
 			}
+			state.rejected = true;
 			throw new Error(`SUBSCRIBE error: ${reasonPhrase}`);
 		}
 
 		const ok = await SubscribeOk.decode(state.stream.reader, version);
+
 		try {
-			this.#aliases.set(ok.trackAlias, producer);
+			this.#aliases.set(ok.trackAlias, producer, { broadcast, name: request.name });
+			const timescale = ok.properties.timescale;
+			if (timescale !== undefined) {
+				this.#timescales.set(ok.trackAlias, timescale);
+			}
 		} catch (err) {
-			this.#session.close();
+			// Only one alias naming two different tracks is the session's problem. A publisher
+			// sharing an alias between subscriptions to one track is allowed to do that, and
+			// disconnecting over it would drop every other broadcast on the session.
+			if (err instanceof DuplicateTrackAlias) this.#session.close();
 			throw err;
 		}
 		state.registeredAlias = ok.trackAlias;
@@ -383,30 +647,55 @@ export class Subscriber {
 		const version = this.#session.version;
 		const path = msg.trackNamespace;
 
-		if (this.#announced.has(path)) {
+		// A path that already ran through us looped back. Refuse it rather than holding an
+		// advertisement we could never subscribe through. The peer knows our Hop ID, so a
+		// conforming one never offers it; 0 as the retry interval says not to come back.
+		if (this.#reflected(msg.cluster)) {
+			console.debug(`dropping reflected publish_namespace: broadcast=${path}`);
+			await stream.writer.u53(RequestError.id);
+			await new RequestError({
+				requestId: msg.requestId,
+				errorCode: 400,
+				reasonPhrase: "route loops back",
+			}).encode(stream.writer, version);
+			stream.close();
+			return;
+		}
+
+		// Draft-14/15 key their namespace-scoped messages by name, not request ID, so the
+		// adapter can hold only one request per namespace: a second would overwrite the
+		// first, and the withdrawals would then close the wrong stream and fail to find
+		// the other. Nothing is lost by refusing it, because the case that makes a second
+		// reference legitimate (an inline NAMESPACE for a path a PUBLISH_NAMESPACE already
+		// carried) needs a message those drafts do not have.
+		const legacy = version === Version.DRAFT_14 || version === Version.DRAFT_15;
+		if (legacy && (this.#announced.has(path) || this.#legacyRequests.has(path))) {
 			console.warn("duplicate PublishNamespace");
 			if (version === Version.DRAFT_14) {
 				await stream.writer.u53(PublishNamespaceError.id);
-				const err = new PublishNamespaceError({
+				await new PublishNamespaceError({
 					requestId: msg.requestId,
 					errorCode: 409,
 					reasonPhrase: "duplicate namespace",
-				});
-				await err.encode(stream.writer, version);
+				}).encode(stream.writer, version);
 			} else {
 				await stream.writer.u53(RequestError.id);
-				const err = new RequestError({
-					requestId: version === Version.DRAFT_15 || version === Version.DRAFT_16 ? msg.requestId : undefined,
+				await new RequestError({
+					requestId: msg.requestId,
 					errorCode: 409,
 					reasonPhrase: "duplicate namespace",
-				});
-				await err.encode(stream.writer, version);
+				}).encode(stream.writer, version);
 			}
 			stream.close();
 			return;
 		}
 
-		this.#announced.add(path);
+		// Everywhere else a path this session already knows is not refused: the same
+		// namespace can reach us twice, and the count is what tells the second apart from
+		// news. This request owns exactly one of those references and gives it back when
+		// the stream ends.
+		if (legacy) this.#legacyRequests.add(path);
+		let attached = false;
 
 		try {
 			// Send OK first. This must complete before notifying consumers,
@@ -424,31 +713,63 @@ export class Subscriber {
 				await ok.encode(stream.writer, version);
 			}
 
-			console.debug(`announced: broadcast=${path} active=true`);
+			// Only now is the advertisement ours to announce, for the reason above: a
+			// consumer reacting with a SUBSCRIBE must not interleave with that OK.
+			attached = true;
+			this.#attachAnnounce(path);
 
-			// Notify consumers after OK is written
-			for (const consumer of this.#announcedConsumers) {
-				const suffix = Path.stripPrefix(consumer.prefix, path);
-				if (suffix === null) continue;
-				consumer.append({ path: suffix, active: true });
-			}
+			// An advertisement is updated in place, by repeating PUBLISH_NAMESPACE on the
+			// stream that already carries it, so read until the stream ends rather than
+			// waiting on the close. Nothing else would deliver a re-parented route.
+			const done = version === Version.DRAFT_16 || legacy;
+			for (;;) {
+				if (await stream.reader.done()) break;
 
-			// Wait for stream close (= PublishNamespaceDone)
-			console.debug(`runPublishNamespace: awaiting stream.reader.closed for ${path}`);
-			await stream.reader.closed;
-			console.debug(`runPublishNamespace: stream.reader.closed resolved for ${path}`);
-		} finally {
-			this.#announced.delete(path);
-			console.debug(`announced: broadcast=${path} active=false`);
-
-			for (const consumer of this.#announcedConsumers) {
-				const suffix = Path.stripPrefix(consumer.prefix, path);
-				if (suffix === null) continue;
-				try {
-					consumer.append({ path: suffix, active: false });
-				} catch {
-					// Consumer already closed, will be cleaned up
+				const typeId = await stream.reader.u53();
+				if (done && typeId === PublishNamespaceDone.id) {
+					await PublishNamespaceDone.decode(stream.reader, version);
+					break;
 				}
+				if (typeId !== PublishNamespace.id) {
+					throw new ProtocolViolation(
+						`unexpected message on publish_namespace stream: 0x${typeId.toString(16)}`,
+					);
+				}
+
+				const update = await PublishNamespace.decode(stream.reader, version, Cluster.negotiated(this.#cluster));
+
+				// The stream is the advertisement, so an update on it must name the same
+				// one. Applying a mismatched update would retarget this path with metadata
+				// meant for a different request.
+				if (update.requestId !== msg.requestId || update.trackNamespace !== path) {
+					throw new ProtocolViolation("publish_namespace update does not match its stream");
+				}
+
+				// A path that now runs through us is unusable, so give it back. Keep
+				// reading: this stream is the advertisement's only channel, so a later
+				// clean path arrives here or nowhere.
+				if (this.#reflected(update.cluster)) {
+					if (attached) {
+						attached = false;
+						console.debug(`publish_namespace now loops back, detaching: broadcast=${path}`);
+						this.#detachAnnounce(path);
+					}
+					continue;
+				}
+
+				// Re-attach: a clean path replaced the reflected one we detached from.
+				if (!attached) {
+					attached = true;
+					this.#attachAnnounce(path);
+				}
+			}
+		} finally {
+			if (legacy) this.#legacyRequests.delete(path);
+
+			// Give back exactly what was taken: a request that never got its OK out never
+			// referenced the path, and retracting there would drop someone else's count.
+			if (attached) {
+				this.#detachAnnounce(path);
 			}
 		}
 	}
@@ -462,11 +783,18 @@ export class Subscriber {
 	async runPublish(msg: Publish, stream: Stream) {
 		const version = this.#session.version;
 
+		// NOT_SUPPORTED, from the PUBLISH error codes in draft-19 section 10.10. We decline
+		// the method itself rather than this particular track, which is UNINTERESTED (0x4).
+		//
+		// The alias the message carries is deliberately not recorded. Nothing will ever bind
+		// it, and a rejected request has no lifetime of ours to hang the cleanup on.
+		const NOT_SUPPORTED = 0x3;
+
 		if (version === Version.DRAFT_14) {
 			await stream.writer.u53(PublishError.id);
 			const err = new PublishError({
 				requestId: msg.requestId,
-				errorCode: 500,
+				errorCode: NOT_SUPPORTED,
 				reasonPhrase: "publish not supported",
 			});
 			await err.encode(stream.writer, version);
@@ -474,7 +802,7 @@ export class Subscriber {
 			await stream.writer.u53(RequestError.id);
 			const err = new RequestError({
 				requestId: version === Version.DRAFT_15 || version === Version.DRAFT_16 ? msg.requestId : undefined,
-				errorCode: 500,
+				errorCode: NOT_SUPPORTED,
 				reasonPhrase: "publish not supported",
 			});
 			await err.encode(stream.writer, version);
@@ -488,11 +816,27 @@ export class Subscriber {
 	 * @internal
 	 */
 	async handleGroup(group: GroupMessage, stream: Reader) {
-		const producer = new netGroup.Producer(group.groupId);
-
 		if (group.subGroupId !== 0) {
 			throw new Error("subgroups are not supported");
 		}
+
+		// FIRST_OBJECT clear says this stream starts partway through the group, which the
+		// draft lets a publisher do to answer a filter. Nothing above here can use it: the
+		// objects that would arrive are not decodable without the missing head, and a group
+		// is the unit an application resyncs on. Drop it and pick up at the next group, the
+		// same degradation as a publisher that no longer holds the head.
+		//
+		// This only saves reading a stream we would throw away. The bit is the publisher's
+		// claim, so what is enforced is the object ids themselves: `Frame.decode` holds every
+		// object to starting at 0 and incrementing by 1, whatever the header said and on the
+		// drafts that have no such bit to read.
+		if (!group.flags.firstObject) {
+			console.debug(`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId}`);
+			stream.stop(new Error("a group must start at object 0"));
+			return;
+		}
+
+		const producer = new netGroup.Producer(group.groupId);
 
 		try {
 			// The control message establishing this alias can arrive after the data stream.
@@ -504,7 +848,12 @@ export class Subscriber {
 				const done = await Promise.race([stream.done(), producer.closed, track.closed]);
 				if (done !== false) break;
 
-				const frame = await Frame.decode(stream, group.flags, this.#session.version);
+				const frame = await Frame.decode(
+					stream,
+					group.flags,
+					this.#timescales.get(group.trackAlias),
+					this.#session.version,
+				);
 				if (frame.payload === undefined) break;
 
 				producer.writeFrame({ payload: frame.payload, timestamp: frame.timestamp ?? Timestamp.now() });
@@ -513,6 +862,12 @@ export class Subscriber {
 			producer.close();
 		} catch (err: unknown) {
 			const e = error(err);
+			// Ours: we cancelled the subscription and the publisher has not stopped yet.
+			// Anything else on this alias is the publisher sending data for a track it never
+			// acknowledged, which is worth seeing.
+			if (e instanceof RetiredTrackAlias) {
+				console.debug(`dropping group for a cancelled subscription: alias=${group.trackAlias}`);
+			}
 			producer.close(e);
 			stream.stop(e);
 		}

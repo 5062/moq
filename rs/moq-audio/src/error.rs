@@ -1,5 +1,8 @@
 /// Errors returned by `moq-audio`.
-#[derive(Debug, thiserror::Error)]
+///
+/// `Clone` so a failure can be reported to more than one observer, matching
+/// `hang::Error`, `moq_mux::Error`, and `moq_net::Error`.
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
 	/// The requested configuration is outside what the codec supports, e.g. a
@@ -19,6 +22,19 @@ pub enum Error {
 	/// be fine; the device or its permissions are not.
 	#[error("audio capture: {0}")]
 	Capture(String),
+
+	/// The playback backend failed: the output device could not be opened, or the
+	/// stream stopped and could not be restarted. The device or host API is at
+	/// fault, not the configuration; `playback::devices` reports what is
+	/// available.
+	#[error("audio playback: {0}")]
+	Playback(String),
+
+	/// A packet could not be decoded: truncated, corrupt, or using a codec
+	/// feature this build doesn't implement. The stream itself may be fine, so a
+	/// consumer can log this one and read the next packet.
+	#[error("audio decode: {0}")]
+	Decode(String),
 
 	/// The input buffer was not aligned to the codec's frame size.
 	#[error("input buffer length {got} bytes does not match expected {expected}")]

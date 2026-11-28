@@ -1,100 +1,54 @@
 ---
 title: HTTP
-description: HTTP endpoints exposed by moq-relay
+description: The relay's HTTP endpoints for debugging, history, health, and metrics
 ---
 
 # HTTP Endpoints
 
-moq-relay exposes HTTP/HTTPS endpoints via TCP too.
-These were initially added for debugging but are useful for many things, such as fetching old content.
+`[web.http]` and `[web.https]` serve public endpoints; `[internal]` serves
+operational ones that must stay private.
 
-## Configuration
+## Public
 
-The relay supports both HTTP and HTTPS, configured independently:
+| Endpoint | Returns |
+| --- | --- |
+| `GET /announced/<prefix>` | Broadcasts announced under the prefix. |
+| `GET /fetch/<broadcast>/<track>?group=N` | One group from the cache, the latest by default. Useful for catch-up and debugging. |
+| `GET /certificate.sha256` | The fingerprint of the first configured TLS certificate, for pinning a self-signed dev certificate. |
+| `GET /health` | `200 ok`, unauthenticated, for load balancers. |
+
+```bash
+curl http://localhost:4443/announced/demo
+curl http://localhost:4443/fetch/demo/bbb.hang/catalog.json
+```
+
+A relay configured with more than one certificate has no single fingerprint to
+publish, and this endpoint answers for the first. On the quinn and noq backends
+the others are reachable over `https://`, which selects by SNI at handshake. The
+quiche backend serves the first pair to every handshake, so a name covered only
+by a later certificate needs an explicit `--client-tls-fingerprint`, which checks
+the fingerprint in place of the hostname.
+
+Tokens sent over plain HTTP are visible on the wire, so use HTTPS in
+production.
+
+## Internal
 
 ```toml
-[web.http]
-# Listen for unencrypted HTTP connections on TCP
-listen = "0.0.0.0:80"
-
-[web.https]
-# Listen for encrypted HTTPS connections on TCP
-listen = "0.0.0.0:443"
-cert = "cert.pem"
-key = "key.pem"
+[internal]
+listen = "127.0.0.1:9101"
 ```
 
-::: warning
-HTTP is unencrypted, which means any [authentication tokens](/bin/relay/auth) will be sent in plaintext.
-It's recommended to only use HTTPS in production.
-:::
+### GET /metrics
 
-## Notable Endpoints
+Prometheus text: bytes, frames, groups, subscriptions, viewers, and sessions
+split by `tier` and `role`, plus accept-loop counters per TCP listener. Alert
+on `moq_relay_accept_failures_total{class="exhausted"}`, which means the
+process ran out of a resource `accept` needs. Host CPU and memory belong to a
+node exporter.
 
-### GET /announced/\*prefix
+### GET /nodes
 
-Lists all announced broadcasts matching the given prefix.
-
-```bash
-# All broadcasts
-curl http://localhost:4443/announced/
-
-# Broadcasts under "demo/"
-curl http://localhost:4443/announced/demo
-
-# Specific broadcast
-curl http://localhost:4443/announced/demo/my-stream
-```
-
-### GET /fetch/\*path
-
-Fetches a specific group from a track, by default the latest group.
-Useful for quick debugging without setting up a full subscriber, or for fetching old content.
-
-The path is `/<broadcast>/<track>`, where the last segment is the track name and everything before it is the broadcast path.
-
-```bash
-# Get latest catalog from broadcast "demo/my-stream"
-curl http://localhost:4443/fetch/demo/my-stream/catalog.json
-
-# Get a specific video group from broadcast "demo/my-stream"
-curl http://localhost:4443/fetch/demo/my-stream/video?group=42
-```
-
-::: tip
-Use HTTP fetch for catch-up and historical data.
-Use MoQ subscriptions for the live edge.
-The two complement each other — HTTP is request/response, MoQ is pub/sub.
-:::
-
-### GET /certificate.sha256
-
-Returns the SHA-256 fingerprint of the TLS certificate.
-This is only useful for local development with self-signed certificates.
-
-```bash
-curl http://localhost:4443/certificate.sha256
-# f4:a3:b2:... (hex-encoded fingerprint)
-```
-
-### GET /health
-
-A liveness probe for upstream load balancers. Always returns `200` with the
-body `ok\n` (a trailing newline). It's unauthenticated so probes don't need a
-token.
-
-```bash
-curl -i http://localhost:4443/health
-# HTTP/1.1 200 OK
-# ok
-```
-
-Host overload monitoring (CPU, RAM, network, load average) belongs in a
-separate process that watches the host, not in the relay itself. Point your
-load balancer at that process for load shedding.
-
-## See Also
-
-- [Relay Configuration](/bin/relay/config) - Full config reference
-- [Clustering](/bin/relay/cluster) - Multi-relay deployments
-- [hang format](/concept/layer/hang) - Groups, keyframes, and container details
+This relay's view of the cluster: each visible node's URL, origin id, the
+route its advertisement took, and the connections to it (with the same `conn`
+id the logs use). It is best-effort correlation, not authenticated identity.

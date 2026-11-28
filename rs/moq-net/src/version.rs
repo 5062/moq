@@ -26,6 +26,8 @@ pub const ALPNS: &[&str] = &[
 	ALPN_LITE_04,
 	ALPN_LITE_03,
 	ALPN_LITE,
+	ALPN_21,
+	ALPN_20,
 	ALPN_19,
 	ALPN_18,
 	ALPN_17,
@@ -46,6 +48,25 @@ pub(crate) const ALPN_16: &str = "moqt-16";
 pub(crate) const ALPN_17: &str = "moqt-17";
 pub(crate) const ALPN_18: &str = "moqt-18";
 pub(crate) const ALPN_19: &str = "moqt-19";
+pub(crate) const ALPN_20: &str = "moqt-20";
+pub(crate) const ALPN_21: &str = "moqt-21";
+
+const ALL: [Version; 14] = [
+	Version::Lite(lite::Version::Lite06Wip),
+	Version::Lite(lite::Version::Lite05),
+	Version::Lite(lite::Version::Lite04),
+	Version::Lite(lite::Version::Lite03),
+	Version::Lite(lite::Version::Lite02),
+	Version::Lite(lite::Version::Lite01),
+	Version::Ietf(ietf::Version::Draft21),
+	Version::Ietf(ietf::Version::Draft20),
+	Version::Ietf(ietf::Version::Draft19),
+	Version::Ietf(ietf::Version::Draft18),
+	Version::Ietf(ietf::Version::Draft17),
+	Version::Ietf(ietf::Version::Draft16),
+	Version::Ietf(ietf::Version::Draft15),
+	Version::Ietf(ietf::Version::Draft14),
+];
 
 /// A MoQ protocol version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,6 +79,31 @@ pub enum Version {
 }
 
 impl Version {
+	/// Iterate the names accepted by [`FromStr`].
+	pub fn names() -> impl Iterator<Item = &'static str> {
+		ALL.iter().map(Self::as_str)
+	}
+
+	/// Handshake / config name, e.g. `moq-lite-05` or `moq-transport-20`.
+	pub fn as_str(&self) -> &'static str {
+		match self {
+			Self::Lite(lite::Version::Lite01) => "moq-lite-01",
+			Self::Lite(lite::Version::Lite02) => "moq-lite-02",
+			Self::Lite(lite::Version::Lite03) => "moq-lite-03",
+			Self::Lite(lite::Version::Lite04) => "moq-lite-04",
+			Self::Lite(lite::Version::Lite05) => "moq-lite-05",
+			Self::Lite(lite::Version::Lite06Wip) => "moq-lite-06-wip",
+			Self::Ietf(ietf::Version::Draft14) => "moq-transport-14",
+			Self::Ietf(ietf::Version::Draft15) => "moq-transport-15",
+			Self::Ietf(ietf::Version::Draft16) => "moq-transport-16",
+			Self::Ietf(ietf::Version::Draft17) => "moq-transport-17",
+			Self::Ietf(ietf::Version::Draft18) => "moq-transport-18",
+			Self::Ietf(ietf::Version::Draft19) => "moq-transport-19",
+			Self::Ietf(ietf::Version::Draft20) => "moq-transport-20",
+			Self::Ietf(ietf::Version::Draft21) => "moq-transport-21",
+		}
+	}
+
 	/// Parse from wire version code (used during SETUP negotiation).
 	pub fn from_code(code: u64) -> Option<Self> {
 		match code {
@@ -73,6 +119,8 @@ impl Version {
 			0xff000011 => Some(Self::Ietf(ietf::Version::Draft17)),
 			0xff000012 => Some(Self::Ietf(ietf::Version::Draft18)),
 			0xff000013 => Some(Self::Ietf(ietf::Version::Draft19)),
+			0xff000014 => Some(Self::Ietf(ietf::Version::Draft20)),
+			0xff000015 => Some(Self::Ietf(ietf::Version::Draft21)),
 			_ => None,
 		}
 	}
@@ -92,6 +140,8 @@ impl Version {
 			Self::Ietf(ietf::Version::Draft17) => 0xff000011,
 			Self::Ietf(ietf::Version::Draft18) => 0xff000012,
 			Self::Ietf(ietf::Version::Draft19) => 0xff000013,
+			Self::Ietf(ietf::Version::Draft20) => 0xff000014,
+			Self::Ietf(ietf::Version::Draft21) => 0xff000015,
 		}
 	}
 
@@ -112,6 +162,8 @@ impl Version {
 			ALPN_17 => Some(Self::Ietf(ietf::Version::Draft17)),
 			ALPN_18 => Some(Self::Ietf(ietf::Version::Draft18)),
 			ALPN_19 => Some(Self::Ietf(ietf::Version::Draft19)),
+			ALPN_20 => Some(Self::Ietf(ietf::Version::Draft20)),
+			ALPN_21 => Some(Self::Ietf(ietf::Version::Draft21)),
 			_ => None,
 		}
 	}
@@ -130,6 +182,8 @@ impl Version {
 			Self::Ietf(ietf::Version::Draft17) => ALPN_17,
 			Self::Ietf(ietf::Version::Draft18) => ALPN_18,
 			Self::Ietf(ietf::Version::Draft19) => ALPN_19,
+			Self::Ietf(ietf::Version::Draft20) => ALPN_20,
+			Self::Ietf(ietf::Version::Draft21) => ALPN_21,
 		}
 	}
 
@@ -161,10 +215,7 @@ impl Version {
 
 impl fmt::Display for Version {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Self::Lite(v) => v.fmt(f),
-			Self::Ietf(v) => v.fmt(f),
-		}
+		f.write_str(self.as_str())
 	}
 }
 
@@ -172,21 +223,10 @@ impl FromStr for Version {
 	type Err = String;
 
 	fn from_str(s: &str) -> Result<Self, Self::Err> {
-		match s {
-			"moq-lite-01" => Ok(Self::Lite(lite::Version::Lite01)),
-			"moq-lite-02" => Ok(Self::Lite(lite::Version::Lite02)),
-			"moq-lite-03" => Ok(Self::Lite(lite::Version::Lite03)),
-			"moq-lite-04" => Ok(Self::Lite(lite::Version::Lite04)),
-			"moq-lite-05" => Ok(Self::Lite(lite::Version::Lite05)),
-			"moq-lite-06-wip" => Ok(Self::Lite(lite::Version::Lite06Wip)),
-			"moq-transport-14" => Ok(Self::Ietf(ietf::Version::Draft14)),
-			"moq-transport-15" => Ok(Self::Ietf(ietf::Version::Draft15)),
-			"moq-transport-16" => Ok(Self::Ietf(ietf::Version::Draft16)),
-			"moq-transport-17" => Ok(Self::Ietf(ietf::Version::Draft17)),
-			"moq-transport-18" => Ok(Self::Ietf(ietf::Version::Draft18)),
-			"moq-transport-19" => Ok(Self::Ietf(ietf::Version::Draft19)),
-			_ => Err(format!("unknown version: {s}")),
-		}
+		ALL.iter()
+			.find(|version| version.as_str() == s)
+			.copied()
+			.ok_or_else(|| format!("unknown version: {s}"))
 	}
 }
 
@@ -248,19 +288,12 @@ impl Versions {
 	/// `version = ["moq-lite-06-wip"]`). It is otherwise a fully-defined version, so an
 	/// opt-in set that includes it negotiates normally.
 	pub fn all() -> Self {
-		Self(vec![
-			Version::Lite(lite::Version::Lite05),
-			Version::Lite(lite::Version::Lite04),
-			Version::Lite(lite::Version::Lite03),
-			Version::Lite(lite::Version::Lite02),
-			Version::Lite(lite::Version::Lite01),
-			Version::Ietf(ietf::Version::Draft19),
-			Version::Ietf(ietf::Version::Draft18),
-			Version::Ietf(ietf::Version::Draft17),
-			Version::Ietf(ietf::Version::Draft16),
-			Version::Ietf(ietf::Version::Draft15),
-			Version::Ietf(ietf::Version::Draft14),
-		])
+		Self(
+			ALL.iter()
+				.filter(|version| !matches!(version, Version::Lite(lite::Version::Lite06Wip)))
+				.copied()
+				.collect(),
+		)
 	}
 
 	/// Compute the unique ALPN strings needed for these versions.

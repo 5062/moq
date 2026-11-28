@@ -234,6 +234,40 @@ fn test_vp9_only_catalog() {
 	assert!(matches!(v.container, Container::Legacy));
 }
 
+#[tokio::test(start_paused = true)]
+async fn public_container_preserves_loc_for_mkv() {
+	let payload = b"vp9-key";
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.track_video(1, "V_VP9", 320, 240)
+		.cluster(0, || vec![simple_block(1, 0, true, payload)])
+		.segment_end()
+		.build();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+	let reserved = catalog.reserve();
+	let mut import = super::Import::new(broadcast, reserved).with_container(hang::catalog::Container::Loc);
+	import.decode(&data).unwrap();
+	import.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let (name, config) = snapshot.video.renditions.iter().next().unwrap();
+	assert_eq!(config.container, Container::Loc);
+
+	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
+	let mut media = crate::container::Consumer::new(track, crate::catalog::hang::Container::Loc);
+	let frame = tokio::time::timeout(std::time::Duration::from_secs(1), media.read())
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert_eq!(frame.payload.as_ref(), payload);
+}
+
 #[test]
 fn test_vp9_opus_catalog() {
 	let data = MkvBuilder::new()
@@ -372,4 +406,43 @@ fn test_block_timestamp_scaling() {
 	// container::Producer; the catalog round-trip above already exercises the
 	// rendition wiring.
 	let _ = run(&data);
+}
+
+/// A rendition must never be advertised when its media producer could not be built.
+///
+/// `media_producer` is fallible (it mints the rendition's `<name>.timeline.z` track, which can
+/// collide), so publishing the catalog entry first would leave consumers a rendition that is
+/// announced but has no producer behind it and is therefore never served.
+#[test]
+fn rendition_is_not_published_when_the_media_producer_fails() {
+	let data = MkvBuilder::new()
+		.header("webm")
+		.segment_start()
+		.info(1_000_000)
+		.tracks(vec![track_entry_video_vp9(1, 640, 480)])
+		.segment_end()
+		.build();
+
+	// Control: the same fixture publishes exactly one rendition when nothing collides, so the
+	// assertion below cannot pass merely because the fixture stopped reaching track import.
+	assert_eq!(run(&data).video.renditions.len(), 1, "fixture must publish a rendition");
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+
+	// Squat the timeline track the first video rendition will want, so building its media
+	// producer fails. `unique_name` is deterministic, so this is the name it will pick. The
+	// handle must stay alive: the broadcast tracks names weakly, so dropping it frees the name.
+	let _squat = broadcast.create_track("0.mkv-v.timeline.z", None).unwrap();
+
+	let mut mkv = crate::container::mkv::Import::new(broadcast, catalog.reserve());
+	let buf = bytes::BytesMut::from(&data[..]);
+	// The importer logs and skips a track it cannot build, rather than failing the whole
+	// decode, so the outcome shows up in the catalog rather than in this result.
+	let _ = mkv.decode(&buf);
+
+	assert!(
+		catalog.snapshot().video.renditions.is_empty(),
+		"a rendition whose media producer failed must not be advertised"
+	);
 }

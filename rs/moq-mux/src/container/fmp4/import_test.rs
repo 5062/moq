@@ -74,6 +74,84 @@ fn test_bbb_catalog() {
 	assert!(matches!(audio.container, Container::Cmaf { .. }));
 }
 
+/// fMP4 is passthrough: it republishes the fragments its source already produced, so it exposes no
+/// container selection (unlike the demuxers, which decode to elementary payloads) and every
+/// rendition it publishes carries the CMAF init it parsed.
+#[test]
+fn every_rendition_is_cmaf() {
+	let data = include_bytes!("test_data/bbb.mp4");
+	let mut cursor = std::io::Cursor::new(data.as_slice());
+	mp4_atom::Ftyp::decode(&mut cursor).unwrap();
+	mp4_atom::Moov::decode(&mut cursor).unwrap();
+	let init = &data[..cursor.position() as usize];
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+	let mut import = super::Import::new(broadcast, catalog.reserve());
+	import.decode(init).unwrap();
+	import.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let video = snapshot.video.renditions.values().next().expect("a video rendition");
+	assert!(matches!(video.container, Container::Cmaf { .. }));
+	let audio = snapshot.audio.renditions.values().next().expect("an audio rendition");
+	assert!(matches!(audio.container, Container::Cmaf { .. }));
+}
+
+#[test]
+fn aac_without_decoder_specific_info_is_rejected() {
+	let data = include_bytes!("test_data/bbb.mp4");
+	let (ftyp, mut moov) = decode_init(data);
+
+	let dec_config = moov
+		.trak
+		.iter_mut()
+		.find_map(|trak| match &mut trak.mdia.minf.stbl.stsd.codecs[0] {
+			mp4_atom::Codec::Mp4a(mp4a) => Some(&mut mp4a.esds.es_desc.dec_config),
+			_ => None,
+		})
+		.expect("bbb has an AAC track");
+	dec_config.dec_specific = None;
+
+	let mut init = Vec::new();
+	ftyp.encode(&mut init).unwrap();
+	moov.encode(&mut init).unwrap();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
+	let err = fmp4.decode(&init).unwrap_err();
+
+	assert!(matches!(
+		err,
+		crate::Error::Cmaf(crate::container::fmp4::Error::MissingDecoderSpecific)
+	));
+}
+
+#[test]
+fn aac_decoder_specific_info_is_preserved() {
+	let data = include_bytes!("test_data/bbb.mp4");
+	let (ftyp, mut moov) = decode_init(data);
+	let expected = vec![0x12, 0x10, 0x56, 0xe5, 0x00];
+
+	let dec_specific = moov
+		.trak
+		.iter_mut()
+		.find_map(|trak| match &mut trak.mdia.minf.stbl.stsd.codecs[0] {
+			mp4_atom::Codec::Mp4a(mp4a) => mp4a.esds.es_desc.dec_config.dec_specific.as_mut(),
+			_ => None,
+		})
+		.expect("bbb has an AAC DecoderSpecificInfo");
+	dec_specific.raw = expected.clone();
+
+	let mut init = Vec::new();
+	ftyp.encode(&mut init).unwrap();
+	moov.encode(&mut init).unwrap();
+
+	let catalog = run_fmp4(&init);
+	let audio = catalog.audio.renditions.values().next().expect("AAC rendition");
+	assert_eq!(audio.description.as_deref(), Some(expected.as_slice()));
+}
+
 #[test]
 fn dropping_import_retires_catalog_renditions() {
 	let data = include_bytes!("test_data/bbb.mp4");
@@ -328,10 +406,75 @@ async fn test_msf_catalog_roundtrip() {
 	assert!(matches!(audio.container, Container::Cmaf { .. }));
 }
 
+/// Passthrough writes groups by hand (no `container::Producer`), so the timeline recorder is fed
+/// directly. This guards that every rendition advertises a `<name>.timeline.z` section and that its
+/// group opens are actually recorded, the index the VOD/playlist export reads. Regression for the
+/// missing-timeline break that skipped VOD renditions.
+#[tokio::test]
+async fn import_populates_per_rendition_timeline() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let mut catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
+
+	let data = include_bytes!("test_data/bbb.mp4");
+	let buf = bytes::BytesMut::from(&data[..]);
+	// Trailing partial fragments may error; ignore.
+	let _ = fmp4.decode(&buf);
+	fmp4.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+
+	// Every rendition (one video + one audio) advertises a timeline named after its media track.
+	let mut sections = Vec::new();
+	for (name, config) in &snapshot.video.renditions {
+		let section = config
+			.timeline
+			.clone()
+			.unwrap_or_else(|| panic!("video {name} advertises no timeline"));
+		assert_eq!(section.track, format!("{name}.timeline.z"));
+		sections.push(section);
+	}
+	for (name, config) in &snapshot.audio.renditions {
+		let section = config
+			.timeline
+			.clone()
+			.unwrap_or_else(|| panic!("audio {name} advertises no timeline"));
+		assert_eq!(section.track, format!("{name}.timeline.z"));
+		sections.push(section);
+	}
+	assert_eq!(sections.len(), 2, "bbb has one video and one audio rendition");
+
+	// Subscribe while the producer is alive, then finish so each timeline group closes and the reader
+	// terminates rather than blocking; the first recorded group (sequence 0) must be present.
+	let mut timelines: Vec<crate::timeline::Consumer> = Vec::new();
+	for section in sections {
+		timelines.push(crate::timeline::Consumer::subscribe(&consumer, &section).await.unwrap());
+	}
+	catalog.finish().unwrap();
+
+	for mut timeline in timelines {
+		let first = timeline
+			.next()
+			.await
+			.unwrap()
+			.expect("a group open should be recorded in the timeline");
+		assert_eq!(first.group, 0, "the first recorded group is sequence 0");
+	}
+}
+
 // ---- Sample-duration handling in decode() ----
 
 fn scale() -> moq_net::Timescale {
 	moq_net::Timescale::new(1_000_000).unwrap()
+}
+
+fn info(track_id: u32, timescale: moq_net::Timescale, sequence_number: u32) -> super::FragmentInfo {
+	super::FragmentInfo {
+		track_id,
+		timescale,
+		sequence_number,
+	}
 }
 
 fn sample(timestamp_us: u64, keyframe: bool, duration_us: Option<u64>) -> crate::container::Frame {
@@ -348,7 +491,7 @@ fn sample(timestamp_us: u64, keyframe: bool, duration_us: Option<u64>) -> crate:
 #[test]
 fn decode_rejects_durationless_multisample() {
 	let frames = vec![sample(0, true, None), sample(33_000, false, None)];
-	let frag = super::encode_fragment(1, scale(), 0, &frames).unwrap();
+	let frag = super::encode_fragment(info(1, scale(), 0), &frames).unwrap();
 	let err = super::decode(frag, scale()).unwrap_err();
 	assert!(matches!(err, super::Error::MissingSampleDuration), "got {err:?}");
 }
@@ -356,7 +499,7 @@ fn decode_rejects_durationless_multisample() {
 /// A single-sample fragment needs no duration (nothing follows it), so it still decodes.
 #[test]
 fn decode_single_sample_no_duration_ok() {
-	let frag = super::encode_fragment(1, scale(), 0, &[sample(0, true, None)]).unwrap();
+	let frag = super::encode_fragment(info(1, scale(), 0), &[sample(0, true, None)]).unwrap();
 	let out = super::decode(frag, scale()).unwrap();
 	assert_eq!(out.len(), 1);
 	assert_eq!(out[0].timestamp.as_micros(), 0);
@@ -367,7 +510,7 @@ fn decode_single_sample_no_duration_ok() {
 #[test]
 fn decode_multisample_with_durations_roundtrips() {
 	let frames = vec![sample(0, true, Some(33_000)), sample(33_000, false, Some(33_000))];
-	let frag = super::encode_fragment(1, scale(), 0, &frames).unwrap();
+	let frag = super::encode_fragment(info(1, scale(), 0), &frames).unwrap();
 	let out = super::decode(frag, scale()).unwrap();
 	assert_eq!(out.len(), 2);
 	assert_eq!(out[0].timestamp.as_micros(), 0);
@@ -443,4 +586,112 @@ fn test_flac_catalog() {
 	// The WebCodecs FLAC description: `fLaC` marker + STREAMINFO.
 	let desc = a.description.as_ref().expect("flac description");
 	assert_eq!(&desc[..4], b"fLaC");
+}
+
+/// One audio fragment for bbb's track 2, carrying a single sample at the track's 44100 timescale.
+///
+/// `trun.data_offset` is left unset so the samples start at the front of the mdat, which is all
+/// the importer needs to slice them back out.
+fn audio_fragment(base_media_decode_time: u64, duration: u32, size: u32) -> Vec<u8> {
+	let moof = mp4_atom::Moof {
+		mfhd: mp4_atom::Mfhd { sequence_number: 0 },
+		traf: vec![mp4_atom::Traf {
+			tfhd: mp4_atom::Tfhd {
+				track_id: 2,
+				default_sample_duration: Some(duration),
+				default_sample_size: Some(size),
+				..Default::default()
+			},
+			tfdt: Some(mp4_atom::Tfdt { base_media_decode_time }),
+			trun: vec![mp4_atom::Trun {
+				data_offset: None,
+				entries: vec![mp4_atom::TrunEntry::default()],
+			}],
+			..Default::default()
+		}],
+	};
+
+	let mut buf = Vec::new();
+	moof.encode(&mut buf).unwrap();
+	mp4_atom::Mdat {
+		data: vec![0xAA; size as usize],
+	}
+	.encode(&mut buf)
+	.unwrap();
+	buf
+}
+
+/// Every fragment restates its decode time, so a stale one puts two different samples on the same
+/// timestamp, which a decoder reads as an undeclared hole and resets on. ffmpeg writes exactly that
+/// when `frag_every_frame` interleaves audio and video, so refuse the fragment rather than publish
+/// the collision.
+#[test]
+fn non_advancing_fragment_decode_time_is_rejected() {
+	let data = include_bytes!("test_data/bbb.mp4");
+	let (ftyp, moov) = decode_init(data);
+	let mut init = Vec::new();
+	ftyp.encode(&mut init).unwrap();
+	moov.encode(&mut init).unwrap();
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
+	fmp4.decode(&init).unwrap();
+
+	// An advancing pair imports, one AAC frame apart.
+	fmp4.decode(&audio_fragment(3072, 1024, 327)).unwrap();
+	fmp4.decode(&audio_fragment(4096, 1024, 361)).unwrap();
+
+	// A third fragment repeating the previous decode time is a different sample landing on the
+	// same timestamp.
+	let err = fmp4.decode(&audio_fragment(4096, 1024, 339)).unwrap_err();
+	assert!(
+		matches!(
+			err,
+			crate::Error::Cmaf(crate::container::fmp4::Error::NonMonotonicDecodeTime {
+				track: 2,
+				decode_time,
+				previous,
+			}) if decode_time == moq_net::Timestamp::from_scale(4096, 44100).unwrap()
+				&& previous == decode_time
+		),
+		"expected a non-monotonic decode time, got {err:?}"
+	);
+}
+
+#[test]
+fn seek_resets_fragment_decode_time() {
+	let (ftyp, moov) = decode_init(include_bytes!("test_data/bbb.mp4"));
+	let mut init = Vec::new();
+	ftyp.encode(&mut init).unwrap();
+	moov.encode(&mut init).unwrap();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
+	fmp4.decode(&init).unwrap();
+	fmp4.decode(&audio_fragment(4096, 1024, 327)).unwrap();
+	fmp4.seek(1).unwrap();
+	fmp4.decode(&audio_fragment(0, 1024, 327)).unwrap();
+	fmp4.decode(&audio_fragment(1024, 1024, 327)).unwrap();
+}
+
+#[test]
+fn rejected_fragment_preserves_decode_time() {
+	let (ftyp, moov) = decode_init(include_bytes!("test_data/bbb.mp4"));
+	let mut init = Vec::new();
+	ftyp.encode(&mut init).unwrap();
+	moov.encode(&mut init).unwrap();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = crate::catalog::Producer::new(&mut broadcast).unwrap();
+	let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve());
+	fmp4.decode(&init).unwrap();
+	fmp4.decode(&audio_fragment(4096, 1024, 327)).unwrap();
+	assert!(fmp4.decode(&audio_fragment(3000, 1024, 327)).is_err());
+	assert!(matches!(
+		fmp4.decode(&audio_fragment(3500, 1024, 327)),
+		Err(crate::Error::Cmaf(
+			crate::container::fmp4::Error::NonMonotonicDecodeTime { decode_time, previous, .. }
+		)) if previous == moq_net::Timestamp::from_scale(4096, 44100).unwrap()
+			&& decode_time == moq_net::Timestamp::from_scale(3500, 44100).unwrap()
+	));
 }

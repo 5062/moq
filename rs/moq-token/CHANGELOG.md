@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4](https://github.com/moq-dev/moq/compare/moq-token-v0.7.3...moq-token-v0.7.4) - 2026-09-13
+
+### Other
+
+- prefer the moq token subcommand ([#3557](https://github.com/moq-dev/moq/pull/3557))
+
+## [0.7.3](https://github.com/moq-dev/moq/compare/moq-token-v0.7.2...moq-token-v0.7.3) - 2026-09-01
+
+### Other
+
+- *(rs)* point shared dependencies at [workspace.dependencies] ([#3098](https://github.com/moq-dev/moq/pull/3098))
+
+## [0.7.2](https://github.com/moq-dev/moq/compare/moq-token-v0.7.1...moq-token-v0.7.2) - 2026-08-05
+
+### Other
+
+- *(rs)* clean up pedantic clippy warnings ([#2621](https://github.com/moq-dev/moq/pull/2621))
+
+## [0.7.1](https://github.com/moq-dev/moq/compare/moq-token-v0.7.0...moq-token-v0.7.1) - 2026-08-03
+
+### Fixed
+
+- *(moq-token)* write private key files owner-only ([#2596](https://github.com/moq-dev/moq/pull/2596))
+
+### Other
+
+- *(deps)* bump the cargo group with 2 updates ([#2591](https://github.com/moq-dev/moq/pull/2591))
+
+## [0.7.0](https://github.com/moq-dev/moq/compare/moq-token-v0.6.3...moq-token-v0.7.0) - 2026-07-22
+
+### Added
+
+- *(token)* scope signing keys to publish/subscribe paths ([#2416](https://github.com/moq-dev/moq/pull/2416))
+
+### Fixed
+
+- *(moq-token)* default missing key_ops to sign and verify ([#2436](https://github.com/moq-dev/moq/pull/2436))
+- [**breaking**] correct catalog, timeline, token, and teardown contracts found in API review ([#2439](https://github.com/moq-dev/moq/pull/2439))
+
+### Other
+
+- [**breaking**] pre-bump API polish across the release batch ([#2423](https://github.com/moq-dev/moq/pull/2423))
+- compile doc examples across the workspace ([#2421](https://github.com/moq-dev/moq/pull/2421))
+- Merge branch 'main' into dev
+
 ## [0.6.3](https://github.com/moq-dev/moq/compare/moq-token-v0.6.2...moq-token-v0.6.3) - 2026-07-18
 
 ### Other

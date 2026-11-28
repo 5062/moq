@@ -8,6 +8,9 @@
 /** Cancels a subscription, effect, or other registration when called. */
 export type Dispose = () => void;
 
+/** Placeholder for a teardown slot that was cancelled while it was being drained. */
+const noop: Dispose = () => {};
+
 type Subscriber<T> = (value: T) => void;
 
 // @ts-ignore - Some environments don't recognize import.meta.env
@@ -370,6 +373,12 @@ export class Effect {
 
 	#fn?: (effect: Effect) => void;
 	#dispose?: Dispose[] = [];
+
+	// The teardown list a drain is walking, and how far it has got. Shared by the rerun and close
+	// paths so a `close` landing inside a rerun's drain continues that pass instead of starting a
+	// second one over callbacks that already ran. Set only while a drain is running.
+	#draining?: Dispose[];
+	#drained = 0;
 	#unwatch: Dispose[] = [];
 	#async: Promise<void>[] = [];
 
@@ -381,6 +390,10 @@ export class Effect {
 
 	#abort: AbortController = new AbortController();
 	#abortUsed = false;
+
+	// True between a run's teardown and the start of the next one. A spawn task that resumes in
+	// this window belongs to the run that just died, so its cleanup has to fire now.
+	#stale = false;
 
 	/** If a function is provided, it runs immediately and reruns whenever a tracked signal changes. */
 	constructor(fn?: (effect: Effect) => void) {
@@ -418,42 +431,60 @@ export class Effect {
 	async #run(): Promise<void> {
 		if (this.#dispose === undefined) return; // closed, no error because this is a microtask
 
+		// The next run's scope is created when that run starts, not here, so a spawn task
+		// resuming in between still sees its own run's state: aborted and cancelled.
+		this.#stale = true;
 		this.#stopped.resolve();
 		this.#abort.abort();
-		this.#abort = new AbortController();
-		this.#abortUsed = false;
-
-		this.#stopped = Promise.withResolvers();
 
 		// Unsubscribe from all signals.
 		for (const unwatch of this.#unwatch) unwatch();
 		this.#unwatch.length = 0;
 
 		// Run the cleanup functions for the previous run.
-		for (const fn of this.#dispose) fn();
-		this.#dispose.length = 0;
+		const dispose = this.#dispose;
+		this.#drain(dispose);
 
-		// Wait for all async effects to complete.
+		// A cleanup may have closed the effect, which drained the rest of the list and finished
+		// teardown already. There is no next run to open.
+		if (this.#dispose === undefined) return;
+		dispose.length = 0;
+
+		// Wait for every task this run spawned. Opening the next run while one is still in flight
+		// would hand that task's cleanup registrations, and its `abort` signal, to a run it never
+		// belonged to. The dispose functions above already closed whatever the task was awaiting,
+		// so anything that observes cancellation unwinds from here.
 		if (this.#async.length > 0) {
+			// Diagnostic only: a task that ignores cancellation stalls the rerun, so name it.
+			const warn = DEV
+				? setTimeout(() => {
+						// A close() racing the timer disarms it, but the callback can already be
+						// queued by then. There is nothing to warn about once the effect is gone.
+						if (this.#dispose === undefined) return;
+
+						console.warn(
+							"spawn is still running after 5s; the effect cannot rerun until it settles",
+							this.#stack,
+						);
+					}, 5000)
+				: undefined;
+
 			try {
-				let warn: ReturnType<typeof setTimeout> | undefined;
-				const timeout = new Promise<void>((resolve) => {
-					warn = setTimeout(() => {
-						if (DEV) {
-							console.warn("spawn is still running after 5s; continuing anyway", this.#stack);
-						}
+				// A task can spawn another as it unwinds, so drain until nothing new is queued.
+				while (this.#dispose !== undefined && this.#async.length > 0) {
+					const pending = this.#async;
+					this.#async = [];
 
-						resolve();
-					}, 5000);
-				});
-
-				await Promise.race([Promise.all(this.#async), timeout]);
-				if (warn) clearTimeout(warn);
-
-				this.#async.length = 0;
+					// close() has to release the wait rather than wait behind it. It already ran
+					// every dispose function, and there is no next run left to protect, so a task
+					// that never settles must not pin this loop (or the timer below) forever.
+					await Promise.race([Promise.all(pending), this.#closed.promise]);
+				}
 			} catch (error) {
 				console.error("async effect error", error);
 				if (this.#stack) console.error("stack", this.#stack);
+			} finally {
+				if (warn !== undefined) clearTimeout(warn);
 			}
 		}
 
@@ -463,6 +494,12 @@ export class Effect {
 		// IMPORTANT: must run all of the dispose functions before unscheduling.
 		// Otherwise, cleanup functions could get us stuck in an infinite loop.
 		this.#scheduled = false;
+
+		// Open this run's scope. Anything still holding the previous one keeps seeing it torn down.
+		this.#stale = false;
+		this.#stopped = Promise.withResolvers();
+		this.#abort = new AbortController();
+		this.#abortUsed = false;
 
 		if (this.#fn) {
 			this.#fn(this);
@@ -526,10 +563,6 @@ export class Effect {
 	 */
 	// TODO: Add effect for another layer of nesting
 	spawn(fn: () => Promise<void>) {
-		const promise = fn().catch((error) => {
-			console.error("spawn error", error);
-		});
-
 		if (this.#dispose === undefined) {
 			if (DEV) {
 				console.warn("Effect.spawn called when closed");
@@ -537,6 +570,14 @@ export class Effect {
 
 			return;
 		}
+
+		const promise = fn().catch((error) => {
+			console.error("spawn error", error);
+		});
+
+		// `fn` can close the effect before it first awaits. `close()` empties `#async` and only the
+		// rerun path drains it, so pushing now would pin the task on an effect that can never rerun.
+		if (this.#dispose === undefined) return;
 
 		this.#async.push(promise);
 	}
@@ -555,10 +596,15 @@ export class Effect {
 			timeout = undefined;
 			fn();
 		}, ms);
-		this.cleanup(() => timeout && clearTimeout(timeout));
+		this.cleanup(() => timeout !== undefined && clearTimeout(timeout));
 	}
 
-	/** Runs `fn` as a nested effect, then closes that effect after `ms` milliseconds. */
+	/**
+	 * Runs `fn` as a nested effect, then closes that effect after `ms` milliseconds.
+	 *
+	 * Shares {@link run}'s handling of a task that outlived its run: the child is closed at the
+	 * next teardown, not immediately.
+	 */
 	timeout(fn: (effect: Effect) => void, ms: DOMHighResTimeStamp) {
 		if (this.#dispose === undefined) {
 			if (DEV) {
@@ -575,7 +621,7 @@ export class Effect {
 		}, ms);
 
 		this.#dispose.push(() => {
-			if (timeout) {
+			if (timeout !== undefined) {
 				clearTimeout(timeout);
 				effect.close();
 			}
@@ -596,7 +642,7 @@ export class Effect {
 			animate = undefined;
 		});
 		this.cleanup(() => {
-			if (animate) cancelAnimationFrame(animate);
+			if (animate !== undefined) cancelAnimationFrame(animate);
 		});
 	}
 
@@ -621,6 +667,10 @@ export class Effect {
 	 * Returns a disposer that closes the child early and releases it from the parent, so a long-lived
 	 * effect spawning a child per event (e.g. one per accepted subscription) doesn't accumulate dead
 	 * scopes until it finally reruns or closes.
+	 *
+	 * Called from a task that outlived its run, the child is closed at the *next* teardown rather
+	 * than immediately, unlike {@link cleanup}. Closing it now would cancel its first run before
+	 * `fn` executes, so whatever teardown `fn` registers would never fire at all.
 	 */
 	run(fn: (effect: Effect) => void): Dispose {
 		if (this.#dispose === undefined) {
@@ -636,10 +686,17 @@ export class Effect {
 
 		return () => {
 			effect.close();
+
 			// Drop our disposer from the parent so repeated run()/dispose() cycles don't pile up.
 			const disposers = this.#dispose;
 			const index = disposers?.indexOf(dispose) ?? -1;
-			if (index !== -1) disposers?.splice(index, 1);
+			if (disposers === undefined || index === -1) return;
+
+			// Removing shifts every later entry down, which would step an active drain's cursor
+			// straight over a cleanup that has not run yet. Blank the slot while one is running
+			// and let the drain skip it; the list is cleared when that drain finishes anyway.
+			if (this.#draining === disposers) disposers[index] = noop;
+			else disposers.splice(index, 1);
 		};
 	}
 
@@ -765,11 +822,49 @@ export class Effect {
 		target.addEventListener(type, listener, merged);
 	}
 
-	/** Registers a function to run when the effect reruns or closes. */
+	/**
+	 * Registers a function to run when the effect reruns or closes.
+	 *
+	 * Runs `fn` immediately if the run that registered it is already over, which is what an
+	 * {@link spawn} task resuming after a rerun or close sees. Registering teardown is
+	 * therefore enough to own a resource, with no staleness check needed first.
+	 */
+	/**
+	 * Run every callback in `list` exactly once, including ones registered while draining.
+	 *
+	 * Iterative, so a cascade of any depth stays flat rather than nesting a stack frame per link.
+	 * Re-entrant: a `close` from inside a rerun's teardown resumes this pass at the cursor instead
+	 * of replaying it. A callback that throws is reported and the rest still run, since teardown
+	 * that stops half way leaks whatever the remaining callbacks owned.
+	 */
+	#drain(list: Dispose[]): void {
+		const owner = this.#draining !== list;
+		if (owner) {
+			this.#draining = list;
+			this.#drained = 0;
+		}
+
+		try {
+			while (this.#drained < list.length) {
+				const fn = list[this.#drained++];
+				try {
+					fn();
+				} catch (error) {
+					console.error("cleanup error", error, this.#stack);
+				}
+			}
+		} finally {
+			if (owner) this.#draining = undefined;
+		}
+	}
+
 	cleanup(fn: Dispose): void {
-		if (this.#dispose === undefined) {
-			if (DEV) {
-				console.warn("Effect.cleanup called when closed, running immediately");
+		if (this.#dispose === undefined || this.#stale) {
+			// Teardown that cascades joins the drain in progress rather than running nested inside
+			// the callback that registered it, which would turn a long chain into a stack overflow.
+			if (this.#draining !== undefined) {
+				this.#draining.push(fn);
+				return;
 			}
 
 			fn();
@@ -781,16 +876,21 @@ export class Effect {
 
 	/** Stops the effect permanently, running all cleanup and unsubscribing from every signal. */
 	close(): void {
-		if (this.#dispose === undefined) {
+		const dispose = this.#dispose;
+		if (dispose === undefined) {
 			return;
 		}
+
+		// Mark closed before running teardown. A cleanup that calls back into this effect has to
+		// hit the closed guard: otherwise `spawn`/`timer`/`animate` register work against a list
+		// this call is about to discard, and the task keeps running with nothing tracking it.
+		this.#dispose = undefined;
 
 		this.#closed.resolve();
 		this.#stopped.resolve();
 		this.#abort.abort();
 
-		for (const fn of this.#dispose) fn();
-		this.#dispose = undefined;
+		this.#drain(dispose);
 
 		for (const signal of this.#unwatch) signal();
 		this.#unwatch.length = 0;

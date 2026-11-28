@@ -1,4 +1,4 @@
-use crate::{frame, group, origin, stats, track};
+use crate::{frame, group, origin, track};
 use std::{
 	collections::HashMap,
 	sync::{Arc, atomic},
@@ -17,24 +17,29 @@ use crate::{
 	track::Subscription,
 };
 
-use super::{ConnectingProducer, Version};
+use super::{RouteCost, Version};
 
 use web_async::Lock;
 
 pub(super) struct SubscriberConfig<S: web_transport_trait::Session> {
 	pub session: S,
-	/// The origin into which remote broadcasts are inserted.
+	/// The origin into which remote broadcasts are inserted. Traffic stats are
+	/// attributed through this handle: tag it with [`origin::Producer::with_stats`]
+	/// first.
 	pub origin: origin::Producer,
 	/// Receiver-side bandwidth producer for PROBE feedback. None disables the
 	/// feature (used by versions that don't carry probe streams).
 	pub recv_bandwidth: Option<bandwidth::Producer>,
-	/// Stats aggregator for this session's ingress. Use [`stats::Handle::default`]
-	/// to opt out.
-	pub stats: stats::Handle,
 	pub version: Version,
 	/// Shared slot for the peer's SETUP (lite-05+). Written when the peer's Setup
 	/// stream is read; the probe stream waits on it before opening.
 	pub peer_setup: super::PeerSetup,
+	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
+	/// declare one itself. See `Client::with_peer_origin`.
+	pub peer_origin: Option<crate::Origin>,
+	/// Local policy for what pulling from this peer costs, overriding whatever it
+	/// declared in its SETUP. `None` charges the peer's declared price.
+	pub cost: Option<u64>,
 	/// Driver-owned scope for broadcast and track handlers.
 	pub tasks: Tasks,
 }
@@ -44,38 +49,61 @@ pub(super) struct Subscriber<S: web_transport_trait::Session> {
 	session: S,
 
 	origin: origin::Producer,
-	stats: stats::Handle,
-	/// Per-session ingress broadcast-subscription tracker. Each upstream
-	/// subscription holds a guard so `broadcasts - broadcasts_closed` counts the
-	/// distinct upstream sessions feeding each broadcast.
-	broadcasts: stats::SessionBroadcasts,
 	recv_bandwidth: Option<bandwidth::Producer>,
-	// Session-level origin id shared with the Publisher. Used to filter out
-	// reflected announces: we ask the peer (via AnnounceInterest.exclude_hop)
-	// to skip broadcasts whose hop chain already passed through us, and we
-	// double-check incoming announces against it as defense in depth.
+	// Session-level origin id shared with the Publisher. Used to drop reflected
+	// announces: any incoming announce whose hop chain already passed through us
+	// has looped, so it is neither used as a route nor forwarded. On lite-04/05
+	// we also ask the peer to filter them out (AnnounceRequest.exclude_hop) so
+	// they never hit the wire, but this check is what makes it correct.
 	self_origin: crate::Origin,
-	// A random per-connection origin stamped into the hop chain of broadcasts
-	// from versions that don't carry real hop ids on the wire (Lite01/02/03).
-	// It gives each upstream session a stable, unique identity in the hop list
-	// so two sessions publishing the same path resolve as distinct routes
-	// instead of colliding on an empty/placeholder chain.
+	// The origin stamped into the hop chain of broadcasts from versions that
+	// don't carry real hop ids on the wire (Lite01/02/03), and into the
+	// placeholder entries Lite03 sends in place of real ids.
+	//
+	// This is the peer's assigned identity (`peer_origin`) when the caller gave
+	// it one, which also makes the route recognizable across sessions. Otherwise
+	// it is `Origin::UNKNOWN` (0), the reserved "no identity" value.
+	//
+	// Assigning one is the caller's call, not this layer's: a server gives every
+	// accepted session a fresh id so its routes are at least distinguishable from
+	// another session's, while a client only assigns one it knows out of band. Either
+	// way the peer never learns the id, so only we can exclude it for loop detection.
 	session_origin: crate::Origin,
+	// The identity assigned to the peer by the caller (`Client::with_peer_origin`,
+	// or the per-session default a server hands every request), standing in wherever
+	// the peer declines to declare one (an AnnounceOk reporting origin id 0).
+	peer_origin: Option<crate::Origin>,
 	subscribes: Lock<HashMap<u64, TrackEntry>>,
 	next_id: Arc<atomic::AtomicU64>,
 	version: Version,
 	/// The peer's advertised SETUP (lite-05+), set when its Setup stream is read.
 	peer_setup: super::PeerSetup,
+	/// Local policy overriding the peer's declared egress price. See `resolve_cost`.
+	cost: Option<u64>,
 	tasks: Tasks,
 }
 
 #[derive(Clone)]
 struct TrackEntry {
 	producer: track::Producer,
-	stats: Arc<stats::SubscriberTrack>,
 	/// Timestamp scale from this track's TRACK_INFO, known before the SUBSCRIBE is
 	/// even opened, so group streams decode frames without blocking.
 	timescale: Option<Timescale>,
+}
+
+// Owns the active subscriptions for exactly as long as `Subscriber::run`.
+// The driver future can be dropped at any await, so cleanup cannot depend on
+// reaching a normal return path.
+struct SubscriptionCleanup(Lock<HashMap<u64, TrackEntry>>);
+
+impl Drop for SubscriptionCleanup {
+	fn drop(&mut self) {
+		// Group handlers own their cancellation cleanup independently. This records
+		// session cancellation as the track's terminal state.
+		for (_, entry) in self.0.lock().drain() {
+			let _ = entry.producer.abort(Error::Cancel);
+		}
+	}
 }
 
 impl<S: web_transport_trait::Session> Subscriber<S> {
@@ -85,34 +113,54 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		// every session sharing that origin, required for cross-session
 		// loop detection.
 		let self_origin = *config.origin;
-		let broadcasts = config.stats.subscriber_broadcasts();
 		Self {
 			session: config.session,
 			origin: config.origin,
-			stats: config.stats,
-			broadcasts,
 			recv_bandwidth: config.recv_bandwidth,
 			self_origin,
-			session_origin: crate::Origin::random(),
+			session_origin: config.peer_origin.unwrap_or(crate::Origin::UNKNOWN),
+			peer_origin: config.peer_origin,
 			subscribes: Default::default(),
 			next_id: Default::default(),
 			version: config.version,
 			peer_setup: config.peer_setup,
+			cost: config.cost,
 			tasks: config.tasks,
 		}
 	}
 
-	/// `connecting` is the connection-progress producer for this session (None for
-	/// versions with no initial-set boundary). It is threaded through the announce path
-	/// rather than stored on `Subscriber`: the struct is cloned for several long-lived
-	/// tasks (`bw`, `run_uni`), and any clone retaining a producer would keep the channel
-	/// open and hang `connect()`.
-	pub async fn run(self, connecting: Option<ConnectingProducer>, mut tasks: TaskSet) -> Result<(), Error> {
+	/// What pulling content across this session's link costs, added to the route cost
+	/// of every announcement received over it.
+	///
+	/// A locally configured price wins, since what we charge our own routing is local
+	/// policy. Otherwise we charge what the peer declared, which is how a server prices
+	/// a link at all: it cannot tell a sibling from a stranger, so the dialer that chose
+	/// the peer declares the price for both of them. Falls back to
+	/// [`super::DEFAULT_COST`] when neither priced it, and to `0` on a version that
+	/// carries no cost at all, whose routes rank on hop count alone.
+	///
+	/// Our own price short-circuits the peer's, so a session that configured one never
+	/// blocks on a SETUP to start routing.
+	async fn resolve_cost(&self) -> u64 {
+		// Older versions carry no cost on the wire, so nothing is charged and their
+		// routes rank on hop count alone. Returning early also avoids blocking on a
+		// SETUP that versions without a Setup Stream never send.
+		if !self.version.has_route_cost() {
+			return 0;
+		}
+		match self.cost {
+			Some(cost) => cost,
+			None => self.peer_setup.cost().await.unwrap_or(super::DEFAULT_COST),
+		}
+	}
+
+	pub async fn run(self, mut tasks: TaskSet) -> Result<(), Error> {
+		let _cleanup = SubscriptionCleanup(self.subscribes.clone());
 		let bw = self.clone();
 		let dg = self.clone();
 		// The watchdog halves (announce/bandwidth/datagrams) only end the session on
 		// error; their clean completion parks and the other futures keep running.
-		let mut announce = std::pin::pin!(err_only(self.clone().run_announce(connecting)));
+		let mut announce = std::pin::pin!(err_only(self.clone().run_announce()));
 		let mut uni = std::pin::pin!(self.run_uni());
 		let mut bandwidth = std::pin::pin!(err_only(bw.run_recv_bandwidth()));
 		let mut datagrams = std::pin::pin!(err_only(dg.run_datagrams()));
@@ -183,18 +231,13 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		Ok(())
 	}
 
-	async fn run_announce(self, connecting: Option<ConnectingProducer>) -> Result<(), Error> {
+	async fn run_announce(self) -> Result<(), Error> {
 		let prefixes: Vec<PathOwned> = self.origin.allowed().map(|p| p.to_owned()).collect();
 
 		let mut tasks = FuturesUnordered::new();
 		for prefix in prefixes {
-			tasks.push(self.clone().run_announce_prefix(prefix, connecting.clone()));
+			tasks.push(self.clone().run_announce_prefix(prefix));
 		}
-
-		// Each prefix holds its own producer clone; drop ours so the channel closes (and
-		// connect() unblocks) once the last prefix finishes its initial set. With no
-		// prefixes, this is the only producer, so the session is connected now.
-		drop(connecting);
 
 		while let Some(result) = tasks.next().await {
 			result?;
@@ -203,39 +246,43 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		Ok(())
 	}
 
-	async fn run_announce_prefix(
-		mut self,
-		prefix: PathOwned,
-		mut connecting: Option<ConnectingProducer>,
-	) -> Result<(), Error> {
+	async fn run_announce_prefix(mut self, prefix: PathOwned) -> Result<(), Error> {
 		let mut stream = Stream::open(&self.session, self.version).await?;
 		stream.writer.encode(&lite::ControlType::Announce).await?;
 
-		// Ask the peer to filter out announces that already passed through us, so
-		// reflected announces (the simple loop case) never hit the wire. Lite03
-		// peers ignore this field, in which case start_announce below still drops.
+		// Lite04/05: ask the peer to filter out announces that already passed through
+		// us, so the reflected ones never hit the wire. Encoding drops this on every
+		// other version, where start_announce below is the only filter.
 		let msg = lite::AnnounceRequest {
 			prefix: prefix.as_path(),
 			exclude_hop: self.self_origin.id(),
 		};
 		stream.writer.encode(&msg).await?;
 
-		// Lite05+: the publisher reports its own origin id (which we stamp onto every
-		// received Announce's hop chain, since it no longer does so itself) plus the
-		// count of initial active announces that follow immediately.
-		let (responder_origin, initial_count) = if self.version.has_announce_ok() {
+		// Lite05+: the publisher reports its own origin id, which we stamp onto every
+		// received Announce's hop chain since it no longer does so itself. Its `active`
+		// count marks where the initial set ends; nothing here needs that boundary, so
+		// it is read and dropped. Callers that must not race an announcement use
+		// `origin::Consumer::announced_broadcast`, which waits for the path itself.
+		let responder_origin = if self.version.has_announce_ok() {
 			let ok: lite::AnnounceOk = stream.reader.decode().await?;
-			(Some(ok.origin), ok.active)
+			// A peer may legally report id 0 (no identity). When the caller assigned
+			// it one, stand that in so the route isn't loop-blind.
+			let origin = match ok.origin.id() {
+				0 => self.peer_origin.unwrap_or(ok.origin),
+				_ => ok.origin,
+			};
+			Some(origin)
 		} else {
-			(None, 0)
+			None
 		};
 
-		let mut routes = HashMap::new();
-		// Per-broadcast subscriber-side stats guards. Dropping the guard records
-		// `subscriber.broadcasts_closed`. We only insert a guard when start_announce
-		// actually accepted the announcement (it may drop reflected loops), so the
-		// guard set tracks `routes` exactly.
-		let mut stats_guards: HashMap<PathOwned, stats::Subscriber> = HashMap::new();
+		// What we charge every announcement arriving on this stream. Resolved once:
+		// it comes from the connect config or the peer's SETUP, neither of which
+		// changes for the life of the session.
+		let link_cost = self.resolve_cost().await;
+
+		let mut announced = Announced::default();
 
 		// Lite06+: announce ids. Each received `active` implicitly assigns the next
 		// per-stream ordinal; `ended`/`restart` reference it instead of repeating the
@@ -245,31 +292,22 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		let mut next_announce_id: u64 = 0;
 		let mut announced_by_id: HashMap<u64, PathOwned> = HashMap::new();
 
-		// Stats keys are absolute paths (matching the publisher side) so the
-		// fanned-out level keys line up with the absolute broadcast paths a
-		// dashboard sees on the origin.
-
-		// `connecting` is a local (a param), not a `self` field, so the `self.clone()` that
-		// start_announce uses for long-lived broadcast tasks doesn't carry the producer
-		// (which would keep the channel open for the broadcast's lifetime). Dropping it marks
-		// this prefix connected; on an early error it drops via scope exit, so a failed prefix
-		// can't hang connect().
-
 		match self.version {
 			Version::Lite01 | Version::Lite02 => {
 				let msg: lite::AnnounceInit = stream.reader.decode().await?;
 				for suffix in msg.suffixes {
 					let path = prefix.join(&suffix);
-					let abs = self.origin.absolute(&path).to_owned();
-					// Count every received name, even ones start_announce drops as loops.
-					self.stats
-						.broadcast(&abs)
-						.subscriber_announced_bytes(abs.as_str().len() as u64);
 					// Lite01/02 don't carry hop information; the broadcast starts with
-					// an empty chain.
-					if self.start_announce(path.clone(), crate::OriginList::new(), responder_origin, &mut routes)? {
-						stats_guards.insert(abs.clone(), self.stats.broadcast(&abs).subscriber());
-					}
+					// an empty chain and an unpriced link. Stats are attributed in the
+					// model when this enters the origin via `create_broadcast`.
+					self.start_announce(
+						path.clone(),
+						crate::OriginList::new(),
+						RouteCost::default(),
+						0,
+						responder_origin,
+						&mut announced,
+					)?;
 				}
 			}
 			_ => {
@@ -277,36 +315,10 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 			}
 		}
 
-		// Release the producer once this prefix's initial set is in. Lite01/02 delivered it
-		// via AnnounceInit (consumed just above); Lite05 delivers `initial_count`
-		// Announce::Active counted in the loop below; Lite03/04 have no boundary (already None).
-		let mut initial_remaining = match self.version {
-			Version::Lite01 | Version::Lite02 => {
-				connecting.take();
-				0
-			}
-			_ if self.version.has_announce_ok() => {
-				if initial_count == 0 {
-					connecting.take();
-				}
-				initial_count
-			}
-			_ => {
-				connecting.take();
-				0
-			}
-		};
-
 		while let Some(announce) = stream.reader.decode_maybe::<lite::AnnounceBroadcast>().await? {
 			match announce {
-				lite::AnnounceBroadcast::Active { suffix, hops } => {
+				lite::AnnounceBroadcast::Active { suffix, hops, cost } => {
 					let path = prefix.join(&suffix);
-					let abs = self.origin.absolute(&path).to_owned();
-					// Count the broadcast name length (not the encoded message size) for
-					// every received announce, even ones start_announce drops as loops.
-					self.stats
-						.broadcast(&abs)
-						.subscriber_announced_bytes(abs.as_str().len() as u64);
 					if self.version.has_announce_id() {
 						// Every `active` assigns the next ordinal, even ones we drop locally.
 						announced_by_id.insert(next_announce_id, path.clone());
@@ -314,50 +326,25 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 					}
 					if lite::restart_supported(self.version)
 						&& !self.version.has_announce_id()
-						&& routes.contains_key(&path)
+						&& announced.contains(&path)
 					{
 						// lite-05 only: a duplicate ANNOUNCE for an already-announced path is a RESTART;
 						// atomically replace the broadcast. Lite06+ restarts by announce id, and older
 						// versions never defined restarts, so both fall through to start_announce, which
-						// rejects the duplicate (Error::Duplicate).
-						if self.restart_announce(path.clone(), hops, responder_origin, &mut routes)? {
-							// Continuity: keep the existing stats guard if present.
-							stats_guards
-								.entry(abs.clone())
-								.or_insert_with(|| self.stats.broadcast(&abs).subscriber());
-						} else {
-							stats_guards.remove(&abs);
-						}
-					} else if self.start_announce(path.clone(), hops, responder_origin, &mut routes)? {
-						stats_guards.insert(abs.clone(), self.stats.broadcast(&abs).subscriber());
-					}
-					// The first `initial_count` Active messages are the initial set; once
-					// they're all in, drop our producer to mark this prefix connected.
-					if initial_remaining > 0 {
-						initial_remaining -= 1;
-						if initial_remaining == 0 {
-							connecting.take();
-						}
+						// rejects the duplicate (Error::ProtocolViolation).
+						self.restart_announce(path.clone(), hops, cost, link_cost, responder_origin, &mut announced)?;
+					} else {
+						self.start_announce(path.clone(), hops, cost, link_cost, responder_origin, &mut announced)?;
 					}
 				}
 				lite::AnnounceBroadcast::Ended { suffix, .. } => {
 					let path = prefix.join(&suffix);
 					tracing::debug!(broadcast = %self.log_path(&path), "unannounced");
-					let abs = self.origin.absolute(&path).to_owned();
-					// Count the unannounce name length whether or not a matching guard exists.
-					self.stats
-						.broadcast(&abs)
-						.subscriber_announced_bytes(abs.as_str().len() as u64);
 
-					// The matching Active may have been silently dropped by
-					// start_announce as a reflected loop, in which case
-					// `routes` has no entry; that's expected, not an error.
-					// A deliberate unannounce, so finish() rather than drop; the origin
-					// unannounces if this was the broadcast's last route.
-					if let Some(entry) = routes.remove(&path) {
-						entry.finish();
-						stats_guards.remove(&abs);
-					}
+					// A deliberate unannounce, so `retire` finishes the source rather than
+					// dropping it; the origin unannounces if this was the broadcast's last
+					// route. An advertisement we declined locally has none to finish.
+					announced.retire(&path);
 				}
 				lite::AnnounceBroadcast::EndedId { id } => {
 					// Resolve and retire the id; an unknown or already-retired id is a
@@ -366,46 +353,22 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 						return Err(Error::ProtocolViolation);
 					};
 					tracing::debug!(broadcast = %self.log_path(&path), "unannounced");
-					let abs = self.origin.absolute(&path).to_owned();
-					// Count the unannounce name length whether or not a matching guard exists.
-					self.stats
-						.broadcast(&abs)
-						.subscriber_announced_bytes(abs.as_str().len() as u64);
 
-					// The matching Active may have been silently dropped by
-					// start_announce as a reflected loop, in which case
-					// `routes` has no entry; that's expected, not an error.
-					// A deliberate unannounce, so finish() rather than drop; the origin
-					// unannounces if this was the broadcast's last route.
-					if let Some(entry) = routes.remove(&path) {
-						entry.finish();
-						stats_guards.remove(&abs);
-					}
+					// The id resolves to whatever the peer advertised at it, which is the
+					// point: an id whose announce we declined locally retires that record
+					// and nothing else, rather than a later announce's route.
+					announced.retire(&path);
 				}
-				lite::AnnounceBroadcast::Restart { id, hops } => {
+				lite::AnnounceBroadcast::Restart { id, hops, cost } => {
 					// Resolve the id; it stays live (the replacement reuses it). An unknown
 					// or retired id is a protocol violation.
 					let Some(path) = announced_by_id.get(&id).cloned() else {
 						return Err(Error::ProtocolViolation);
 					};
-					let abs = self.origin.absolute(&path).to_owned();
-					self.stats
-						.broadcast(&abs)
-						.subscriber_announced_bytes(abs.as_str().len() as u64);
-					if routes.contains_key(&path) {
-						if self.restart_announce(path.clone(), hops, responder_origin, &mut routes)? {
-							// Continuity: keep the existing stats guard if present.
-							stats_guards
-								.entry(abs.clone())
-								.or_insert_with(|| self.stats.broadcast(&abs).subscriber());
-						} else {
-							stats_guards.remove(&abs);
-						}
-					} else if self.start_announce(path.clone(), hops, responder_origin, &mut routes)? {
-						// The original announce was dropped locally (e.g. a reflected loop);
-						// the replacement may be routable, so treat it as a fresh start.
-						stats_guards.insert(abs.clone(), self.stats.broadcast(&abs).subscriber());
-					}
+					// A restart replaces an advertisement that is already live, so it never
+					// consults the one-advertisement-per-path rule. `restart_announce`
+					// attaches a route whether or not the original had one.
+					self.restart_announce(path.clone(), hops, cost, link_cost, responder_origin, &mut announced)?;
 				}
 			}
 		}
@@ -476,27 +439,56 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		stream.writer.encode(&lite::ControlType::Probe).await?;
 
 		while let Some(probe) = stream.reader.decode_maybe::<lite::Probe>().await? {
-			bandwidth.set(Some(probe.bitrate))?;
+			// `None` is the publisher reporting "unknown", not an estimate of zero.
+			bandwidth.set(probe.bitrate)?;
 		}
 
 		Ok(())
 	}
 
-	/// Returns `Ok(true)` if the announce was accepted (and a route was attached to
-	/// the origin's broadcast at the path), `Ok(false)` if it was dropped as a
-	/// reflected loop.
+	/// Records the advertisement either way. Returns `Ok(true)` if it was accepted (and a
+	/// route was attached to the origin's broadcast at the path), `Ok(false)` if it was
+	/// declined locally: a chain reflected by its sender, one at `MAX_HOPS`, one reflected
+	/// through us, or a path outside our scope.
 	fn start_announce(
 		&mut self,
 		path: PathOwned,
 		mut hops: crate::OriginList,
+		// The route cost off the wire, i.e. as the peer advertised it. Zero before
+		// lite-06, leaving the hop chain as the only routing input as before.
+		cost: RouteCost,
+		// This link's price, added to the wire cost; the pre-charge value is kept
+		// on the route so the origin's handover gate can tell a warm peer apart.
+		link_cost: u64,
 		// Lite05+: the announce sender's origin id (from AnnounceOk). The sender no
 		// longer stamps itself onto the chain, so we append it here to reconstruct
 		// the full `[src...sender]` chain Lite04 stored. None for older versions,
 		// where the sender already appended itself.
 		responder_origin: Option<crate::Origin>,
-		routes: &mut HashMap<PathOwned, AnnouncedRoute>,
+		announced: &mut Announced,
 	) -> Result<bool, Error> {
+		// One current advertisement per path per stream. Tested against what the peer
+		// advertised rather than what we accepted: a second start for a path whose first
+		// announce we declined is the same violation, and letting it through is how an
+		// id ends up bound to a path holding a different announce's route.
+		//
+		// One of the three conditions the draft ends the session over, alongside an
+		// unknown or retired announce id, so it reports the same code as those rather
+		// than the narrower `Duplicate`.
+		if announced.contains(&path) {
+			return Err(Error::ProtocolViolation);
+		}
+
 		if let Some(responder) = responder_origin {
+			// A chain already naming the sender came back through it: a reflection, and
+			// appending the sender again would name it twice. That is legal in a lite
+			// chain but a PROTOCOL_VIOLATION for an IETF peer we forward it to, so it
+			// must not enter the model at all. Zero names nobody, so it may repeat.
+			if responder != crate::Origin::UNKNOWN && hops.contains(&responder) {
+				tracing::debug!(broadcast = %self.log_path(&path), "dropping announce reflected by its sender");
+				announced.declined(path);
+				return Ok(false);
+			}
 			// If the chain is already full, drop the announce. This is the same decision
 			// the Lite04 sender makes at its push site.
 			if hops.push(responder).is_err() {
@@ -504,16 +496,19 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 					broadcast = %self.log_path(&path),
 					"dropping announce; hop chain at MAX_HOPS (possible loop)",
 				);
+				announced.declined(path);
 				return Ok(false);
 			}
 		}
 
 		// Drop announces that already passed through us. This connection is
-		// a reflection, not a new path. Peers should be filtering via
-		// AnnounceInterest.exclude_hop, but Lite03 peers can't, so this is
-		// the authoritative cluster-loop check on the receiver.
+		// a reflection, not a new path. Lite04/05 peers filter these out for us
+		// via AnnounceRequest.exclude_hop, but that is only an optimization:
+		// this is the authoritative cluster-loop check, and the only one on
+		// every other version.
 		if hops.contains(&self.self_origin) {
 			tracing::debug!(broadcast = %self.log_path(&path), "dropping reflected announce");
+			announced.declined(path);
 			return Ok(false);
 		}
 
@@ -528,15 +523,12 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 
 		// Guarantee at least one attributable hop for versions that did not provide
 		// one. Lite05 peers may legally advertise responder id 0; preserve it above
-		// rather than replacing it, even though that route stays loop-blind.
+		// rather than replacing it, even though that route stays loop-blind (the
+		// caller can assign an identity via `with_peer_origin`, substituted where
+		// the AnnounceOk is read).
 		if hops.is_empty() {
 			hops.push(self.session_origin)
 				.expect("an empty hop chain always has room for one entry");
-		}
-
-		// Make sure the peer doesn't double announce.
-		if routes.contains_key(&path) {
-			return Err(Error::Duplicate);
 		}
 
 		tracing::debug!(broadcast = %self.log_path(&path), hops = hops.len(), "announce");
@@ -551,15 +543,20 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		// (other sessions announcing the same path) join it silently as standbys.
 		// An error means the path is outside our scope, so don't serve it.
 		// Reflections are already filtered above.
-		let route = crate::broadcast::Route::new().with_hops(hops).with_announce(true);
+		let mut route = crate::broadcast::Route::new()
+			.with_hops(hops)
+			.with_cost(cost.charged(link_cost).0)
+			.with_announce(true);
+		route.advertised = cost.0;
 		let Ok(source) = self.origin.create_broadcast(&path, route) else {
+			announced.declined(path);
 			return Ok(false);
 		};
 
 		// Serve the origin's track requests for this source in the background; the
 		// announce loop keeps the producer so an unannounce can finish it.
 		self.tasks.push(self.clone().run_source(path.clone(), source.dynamic()));
-		routes.insert(path, AnnouncedRoute::new(source, publisher));
+		announced.attach(path, AnnouncedRoute::new(source, publisher));
 
 		Ok(true)
 	}
@@ -567,50 +564,67 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 	/// Handle a RESTART (an explicit restart status, or a duplicate ANNOUNCE on lite-05).
 	///
 	/// The first hop of the chain identifies the original publisher. When it matches
-	/// the prior advertisement, the broadcast is the same content on a new path:
-	/// this session's route metadata updates in place, in-flight tracks keep
-	/// flowing, and the origin only hands over if the winner changed. Consumers
-	/// observe nothing. When the first hop differs, the original publisher was
-	/// replaced: the old route detaches gracefully and a fresh one attaches, so
-	/// downstream sees a real Ended + Active (a new broadcast, nothing resumes).
+	/// the prior advertisement and is a real identity, the broadcast is the same
+	/// content on a new path: this session's route metadata updates in place,
+	/// in-flight tracks keep flowing, and the origin only hands over if the winner
+	/// changed. Consumers observe nothing. When the first hop differs, or is
+	/// `Origin::UNKNOWN` (which identifies nothing, so two UNKNOWN advertisements
+	/// can be unrelated publishers), the old route detaches gracefully and a fresh
+	/// one attaches, so downstream sees a real Ended + Active (a new broadcast,
+	/// nothing resumes).
+	/// The advertisement is already live, so this never applies the one-per-path rule
+	/// and never needs the original to have carried a route: an announce we declined
+	/// may restart into one that is routable.
+	///
 	/// Returns `Ok(false)` if the new hop chain is a reflected loop (this session's
 	/// route is now gone), `Ok(true)` otherwise.
 	fn restart_announce(
 		&mut self,
 		path: PathOwned,
 		mut hops: crate::OriginList,
+		// The route cost off the wire and this link's price. See `start_announce`.
+		cost: RouteCost,
+		link_cost: u64,
 		// Lite05+: the announce sender's origin id (from AnnounceOk), appended here to
 		// rebuild the full chain since the sender no longer stamps itself. None for older
 		// versions. See `start_announce`.
 		responder_origin: Option<crate::Origin>,
-		routes: &mut HashMap<PathOwned, AnnouncedRoute>,
+		announced: &mut Announced,
 	) -> Result<bool, Error> {
-		// Reflected loop (or a full chain): the route can't be used here anymore. Retire it.
+		// Reflected loop (or a full chain): the route can't be used here anymore. Detach
+		// it, leaving the advertisement live so its id still resolves here.
 		let reflected = match responder_origin {
-			Some(responder) => hops.push(responder).is_err() || hops.contains(&self.self_origin),
+			// A chain already naming the sender came back through it; see `start_announce`.
+			Some(responder) => {
+				(responder != crate::Origin::UNKNOWN && hops.contains(&responder))
+					|| hops.push(responder).is_err()
+					|| hops.contains(&self.self_origin)
+			}
 			None => hops.contains(&self.self_origin),
 		};
 		if reflected {
 			tracing::debug!(broadcast = %self.log_path(&path), "dropping reflected restart");
-			// The peer retracted the route deliberately; detach gracefully.
-			if let Some(entry) = routes.remove(&path) {
-				entry.finish();
-			}
+			// The peer replaced the route deliberately; detach gracefully.
+			announced.declined(path);
 			return Ok(false);
 		}
 
 		tracing::debug!(broadcast = %self.log_path(&path), hops = hops.len(), "restart");
 		let publisher = hops.iter().next().copied().unwrap_or(self.session_origin);
-		let metadata = crate::broadcast::Route::new().with_hops(hops).with_announce(true);
+		let mut metadata = crate::broadcast::Route::new()
+			.with_hops(hops)
+			.with_cost(cost.charged(link_cost).0)
+			.with_announce(true);
+		metadata.advertised = cost.0;
 
-		match routes.get_mut(&path) {
-			Some(entry) if entry.publisher != publisher => {
-				// A different original publisher: a brand-new broadcast replaced the
-				// old one at this path. Detach gracefully (downstream unannounces if
-				// this was the last source) and attach fresh below; cached TRACK_INFO
-				// and subscriptions must not carry over.
-				let entry = routes.remove(&path).expect("matched above");
-				entry.finish();
+		match announced.attached(&path) {
+			Some(entry) if entry.publisher != publisher || publisher == crate::Origin::UNKNOWN => {
+				// A different original publisher, or no identity at all (UNKNOWN
+				// never proves continuity): a brand-new broadcast may have replaced
+				// the old one at this path. Detach gracefully (downstream unannounces
+				// if this was the last source) and attach fresh below; cached
+				// TRACK_INFO and subscriptions must not carry over.
+				announced.declined(path.clone());
 			}
 			Some(entry) => {
 				// Same publisher, new path: update the source's route in place.
@@ -619,14 +633,17 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 				entry.set_route(metadata);
 				return Ok(true);
 			}
+			// Nothing attached: either a fresh path, or an advertisement we declined
+			// whose replacement may be routable.
 			None => {}
 		}
 
 		let Ok(source) = self.origin.create_broadcast(&path, metadata) else {
+			announced.declined(path);
 			return Ok(false);
 		};
 		self.tasks.push(self.clone().run_source(path.clone(), source.dynamic()));
-		routes.insert(path, AnnouncedRoute::new(source, publisher));
+		announced.attach(path, AnnouncedRoute::new(source, publisher));
 
 		Ok(true)
 	}
@@ -661,16 +678,10 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 			};
 
 			let name = request.name().to_string();
-			let abs = self.origin.absolute(&path);
-			// Subscriber-side track stats; counters bump as frames/bytes/groups arrive.
-			// subscriber_track avoids double-counting broadcasts: the broadcast lifetime
-			// is tracked separately by the announce loop's `stats_guards`.
-			let track_stats = Arc::new(self.stats.broadcast(&abs).subscriber_track(&name));
 
 			let serve = TrackServe {
 				subscriber: self.clone(),
 				path: path.clone(),
-				track_stats,
 				name,
 			};
 
@@ -720,30 +731,30 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 			timestamp,
 			payload: dg.payload,
 		})?;
-		entry.stats.group();
 		Ok(())
 	}
 
 	pub async fn recv_group(&mut self, stream: &mut Reader<S::RecvStream, Version>) -> Result<(), Error> {
 		let hdr: lite::Group = stream.decode().await?;
 
-		let (mut group, track, track_stats, timescale) = {
+		let (group, track, timescale) = {
 			let mut subs = self.subscribes.lock();
 			let entry = subs.get_mut(&hdr.subscribe).ok_or(Error::Cancel)?;
 
 			let group_info = group::Info { sequence: hdr.sequence };
+			// Stats (groups/frames/bytes) are counted in the model as the group is
+			// written, through the tagged `track::Producer`.
 			let group = entry.producer.create_group(group_info)?;
-			(group, entry.producer.clone(), entry.stats.clone(), entry.timescale)
+			(group, entry.producer.clone(), entry.timescale)
 		};
 
-		// Bump groups counter for this incoming group on the subscriber side.
-		track_stats.group();
+		let group = crate::recv::Group::new(group);
 
 		// The timescale came from TRACK_INFO (read before this subscription was even
 		// registered), so frames decode immediately. No SUBSCRIBE_OK to wait on.
 
 		let res = {
-			let mut serve = std::pin::pin!(self.run_group(stream, group.clone(), track_stats.clone(), timescale));
+			let mut serve = std::pin::pin!(self.run_group(stream, group.clone(), timescale));
 			kio::wait(|waiter| {
 				if let Poll::Ready(err) = track.poll_closed(waiter) {
 					return Poll::Ready(Err(err));
@@ -776,7 +787,6 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		&mut self,
 		stream: &mut Reader<S::RecvStream, Version>,
 		mut group: group::Producer,
-		track_stats: Arc<stats::SubscriberTrack>,
 		timescale: Option<Timescale>,
 	) -> Result<(), Error> {
 		// Previous frame's raw timestamp value (in `timescale` units), for the
@@ -810,10 +820,9 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 			// `size` before allocating, so no pre-check is needed. No wire timestamp
 			// (pre-lite-05) means local receive time.
 			let timestamp = timestamp.unwrap_or_else(Timestamp::now);
-			let mut frame = group.create_frame(frame::Info { size, timestamp })?;
-			track_stats.frame();
+			let mut frame = crate::recv::Frame::new(group.create_frame(frame::Info { size, timestamp })?);
 
-			if let Err(err) = self.run_frame(stream, &mut frame, &track_stats).await {
+			if let Err(err) = self.run_frame(stream, &mut frame).await {
 				let _ = frame.abort(err.clone());
 				return Err(err);
 			}
@@ -828,12 +837,10 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 		&mut self,
 		stream: &mut Reader<S::RecvStream, Version>,
 		frame: &mut frame::Producer<'_>,
-		track_stats: &stats::SubscriberTrack,
 	) -> Result<(), Error> {
 		while frame.remaining() > 0 {
 			match stream.read_chunk(frame.remaining()).await? {
 				Some(chunk) if !chunk.is_empty() => {
-					track_stats.bytes(chunk.len() as u64);
 					frame.write(chunk)?;
 				}
 				_ => return Err(Error::WrongSize),
@@ -853,23 +860,552 @@ impl<S: web_transport_trait::Session> Subscriber<S> {
 	}
 }
 
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::coding::Decode;
+	use crate::lite::test_transport::SinkSession;
+	use crate::util::TaskSet;
+
+	const VERSION: Version = Version::Lite05;
+
+	/// Cancelling a receive task must terminate both an open group and a partial frame.
+	#[tokio::test]
+	async fn cancelled_group_receive() {
+		use crate::{coding::Encode, lite::test_transport::ScriptedSession};
+
+		for partial in [false, true] {
+			let mut wire = Vec::new();
+			lite::Group {
+				subscribe: 0,
+				sequence: 7,
+			}
+			.encode(&mut wire, VERSION)
+			.unwrap();
+			if partial {
+				4u64.encode(&mut wire, VERSION).unwrap();
+				wire.push(1);
+			}
+			let session = ScriptedSession::new(wire);
+			let (_, recv) = web_transport_trait::Session::open_bi(&session).await.unwrap();
+			let (tasks, _task_set) = TaskSet::new();
+			let mut subscriber = Subscriber::new(SubscriberConfig {
+				session,
+				origin: origin::Info::new(crate::Origin::new(1).unwrap()).produce(),
+				recv_bandwidth: None,
+				version: VERSION,
+				peer_setup: Default::default(),
+				cost: None,
+				peer_origin: None,
+				tasks,
+			});
+			let producer = track::Producer::new(
+				Arc::new(crate::broadcast::Info::default()),
+				"video",
+				track::Info::default(),
+			);
+			let mut consumer = producer.subscribe(None);
+			subscriber.subscribes.lock().insert(
+				0,
+				TrackEntry {
+					producer,
+					timescale: None,
+				},
+			);
+			let mut reader = Reader::new(recv, VERSION);
+			let mut receiving = Box::pin(subscriber.recv_group(&mut reader));
+			assert!(futures::poll!(receiving.as_mut()).is_pending());
+			let mut group = consumer.next_group().await.unwrap().unwrap();
+			drop(receiving);
+			assert!(
+				matches!(
+					futures::poll!(Box::pin(group.read_frame())),
+					Poll::Ready(Err(Error::Cancel))
+				),
+				"partial={partial}"
+			);
+			drop(SubscriptionCleanup(subscriber.subscribes.clone()));
+			assert!(matches!(
+				futures::poll!(Box::pin(consumer.next_group())),
+				Poll::Ready(Err(Error::Cancel))
+			));
+		}
+	}
+
+	/// `establish` puts exactly one SUBSCRIBE on the wire, and the id is registered
+	/// before any of it reaches the transport.
+	///
+	/// Both halves matter: a second stream re-requests the same id, which the peer is
+	/// free to serve twice, and a late insert loses the race with a publisher that
+	/// serves its first group the instant it reads the request (`recv_group` drops a
+	/// group whose id isn't in the map yet).
+	#[tokio::test]
+	async fn establish_sends_one_registered_subscribe() {
+		// Writes park until this opens, so the assertions below run at the exact moment
+		// the request would hit the wire.
+		let gate = kio::Producer::new(false);
+		let session = SinkSession::gated_bi(gate.consume());
+
+		let origin = origin::Info::new(crate::Origin::new(1).unwrap()).produce();
+		let (tasks, _task_set) = TaskSet::new();
+		let subscriber = Subscriber::new(SubscriberConfig {
+			session: session.clone(),
+			origin,
+			recv_bandwidth: None,
+			version: VERSION,
+			peer_setup: Default::default(),
+			cost: None,
+			peer_origin: None,
+			tasks,
+		});
+		let subscribes = subscriber.subscribes.clone();
+		let serve = TrackServe {
+			subscriber,
+			path: Path::new("room/host").to_owned(),
+			name: "catalog.json".to_string(),
+		};
+
+		let mut broadcast = crate::broadcast::Info::new().produce();
+		let mut producer = broadcast.create_track("catalog.json", None).unwrap();
+		let mut sub = Sub::None;
+		let mut establish = std::pin::pin!(serve.establish(
+			&mut producer,
+			&mut sub,
+			Subscription::default(),
+			Some(Timescale::default()),
+		));
+
+		// Parked on the first write: the stream is open and nothing has been sent yet.
+		assert!(futures::poll!(establish.as_mut()).is_pending());
+		assert_eq!(session.log.bi_opens(), 1);
+		assert!(subscribes.lock().contains_key(&0), "registered before the wire");
+
+		let Ok(mut open) = gate.write() else {
+			panic!("gate closed")
+		};
+		*open = true;
+		drop(open);
+
+		establish.await.unwrap();
+
+		// One request, on one stream, and nothing else behind it.
+		assert_eq!(session.log.bi_opens(), 1);
+
+		let writes = session.log.writes.lock().unwrap().clone();
+		let mut wire = writes.as_slice();
+		assert_eq!(
+			lite::ControlType::decode(&mut wire, VERSION).unwrap(),
+			lite::ControlType::Subscribe
+		);
+		let msg = lite::Subscribe::decode(&mut wire, VERSION).unwrap();
+		assert_eq!(msg.id, 0);
+		assert_eq!(msg.track, "catalog.json");
+		assert!(wire.is_empty(), "a second SUBSCRIBE trailed the first");
+	}
+
+	/// A second announce for a live path is a protocol error whatever its hops say. It
+	/// must be caught before the reflection drops, because the caller has already bound
+	/// an announce id to it: dropping it silently leaves that id pointing at a path
+	/// owned by the earlier announce, and the `ANNOUNCE_END` that follows retires the
+	/// wrong route.
+	#[tokio::test]
+	async fn a_double_announce_is_an_error_even_when_reflected() {
+		let assigned = crate::Origin::new(777).unwrap();
+		let origin = origin::Info::new(crate::Origin::new(1).unwrap()).produce();
+		let (tasks, _task_set) = TaskSet::new();
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			session: SinkSession::new(Default::default()),
+			origin,
+			recv_bandwidth: None,
+			version: VERSION,
+			peer_setup: Default::default(),
+			cost: None,
+			peer_origin: Some(assigned),
+			tasks,
+		});
+
+		let path = Path::new("room/host").to_owned();
+		let mut announced = Announced::default();
+		assert!(
+			subscriber
+				.start_announce(
+					path.clone(),
+					crate::OriginList::new(),
+					RouteCost::default(),
+					0,
+					Some(assigned),
+					&mut announced,
+				)
+				.unwrap()
+		);
+
+		// The same path again, this time with a chain that names the sender.
+		let mut reflected = crate::OriginList::new();
+		reflected.push(assigned).unwrap();
+		assert!(
+			matches!(
+				subscriber.start_announce(path, reflected, RouteCost::default(), 0, Some(assigned), &mut announced),
+				Err(Error::ProtocolViolation)
+			),
+			"the double announce must be reported, not silently dropped",
+		);
+	}
+
+	/// A dropped announce still holds its path.
+	///
+	/// The peer numbers and retracts advertisements regardless of what the receiver made
+	/// of them, so an announce dropped as a reflected loop is still live on the wire. If
+	/// only accepted announces were recorded, its path would read as free: a second start
+	/// would be accepted instead of reported, and the first announce's `ANNOUNCE_END`
+	/// would then resolve to the path and retire the second one's route. A relay meshed
+	/// with its own peer drops reflected announces routinely, so this is the common case
+	/// rather than a corner of one.
+	#[tokio::test]
+	async fn a_dropped_announce_still_holds_its_path() {
+		let assigned = crate::Origin::new(777).unwrap();
+
+		let origin = origin::Info::new(crate::Origin::new(1).unwrap()).produce();
+		let consumer = origin.consume();
+		let (tasks, _task_set) = TaskSet::new();
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			session: SinkSession::new(Default::default()),
+			origin,
+			recv_bandwidth: None,
+			version: VERSION,
+			peer_setup: Default::default(),
+			cost: None,
+			peer_origin: Some(assigned),
+			tasks,
+		});
+
+		let path = Path::new("room/host").to_owned();
+		let mut announced = Announced::default();
+
+		// Announce id 0: reflected by its sender, so it is dropped locally.
+		let mut reflected = crate::OriginList::new();
+		reflected.push(assigned).unwrap();
+		assert!(
+			!subscriber
+				.start_announce(
+					path.clone(),
+					reflected,
+					RouteCost::default(),
+					0,
+					Some(assigned),
+					&mut announced,
+				)
+				.unwrap(),
+			"a chain naming its own sender must be dropped",
+		);
+		assert!(consumer.get_broadcast("room/host").is_none());
+
+		// Announce id 1, for a path the peer never retracted: two starts with no end
+		// between them. Catching it requires testing against what the peer advertised, since
+		// nothing was accepted at this path for an acceptance record to hold.
+		let mut hops = crate::OriginList::new();
+		hops.push(crate::Origin::new(7).unwrap()).unwrap();
+		let err = subscriber
+			.start_announce(path, hops, RouteCost::default(), 0, Some(assigned), &mut announced)
+			.expect_err(
+				"a start for a path the peer already advertised must be reported, even though the first was dropped",
+			);
+
+		// `lite::session` closes with `to_code()`, and the draft ends the session over this
+		// alongside an unknown or retired announce id. Reporting a narrower code would tell
+		// the peer it hit a different rule than the one it broke.
+		assert!(matches!(err, Error::ProtocolViolation));
+		assert_eq!(err.to_code(), Error::ProtocolViolation.to_code());
+	}
+
+	/// An announce whose chain already names the sender came back through the sender.
+	/// Appending it again would name one identity twice, which is tolerated in a lite
+	/// chain but is a PROTOCOL_VIOLATION for an IETF peer the route is later forwarded
+	/// to, so the route must never enter the model carrying it.
+	#[tokio::test]
+	async fn an_announce_reflected_by_its_sender_is_dropped() {
+		let assigned = crate::Origin::new(777).unwrap();
+
+		let origin = origin::Info::new(crate::Origin::new(1).unwrap()).produce();
+		let consumer = origin.consume();
+		let (tasks, _task_set) = TaskSet::new();
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			session: SinkSession::new(Default::default()),
+			origin,
+			recv_bandwidth: None,
+			version: VERSION,
+			peer_setup: Default::default(),
+			cost: None,
+			peer_origin: Some(assigned),
+			tasks,
+		});
+
+		// The sender reports origin 0, so it takes the assigned identity, and its chain
+		// already carries that identity: the route came back through it.
+		let mut hops = crate::OriginList::new();
+		hops.push(assigned).unwrap();
+
+		let mut announced = Announced::default();
+		let accepted = subscriber
+			.start_announce(
+				Path::new("room/host").to_owned(),
+				hops,
+				RouteCost::default(),
+				0,
+				Some(assigned),
+				&mut announced,
+			)
+			.unwrap();
+		assert!(!accepted, "a chain naming its own sender must not become a route");
+
+		tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+		assert!(consumer.get_broadcast("room/host").is_none());
+	}
+
+	/// A peer that declares no identity gets attributed the origin the caller
+	/// assigned it (`Client::with_peer_origin`), so every session dialing the same
+	/// relay yields one recognizable hop instead of a random id per connection.
+	#[tokio::test]
+	async fn assigned_peer_origin_attributes_announces() {
+		let session = SinkSession::new(Default::default());
+		let assigned = crate::Origin::new(777).unwrap();
+
+		let origin = origin::Info::new(crate::Origin::new(1).unwrap()).produce();
+		let consumer = origin.consume();
+		let (tasks, _task_set) = TaskSet::new();
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			session,
+			origin,
+			recv_bandwidth: None,
+			version: VERSION,
+			peer_setup: Default::default(),
+			cost: None,
+			peer_origin: Some(assigned),
+			tasks,
+		});
+
+		// An announce with an empty chain and no responder id: the versions that
+		// carry no hop information on the wire.
+		let mut announced = Announced::default();
+		let accepted = subscriber
+			.start_announce(
+				Path::new("room/host").to_owned(),
+				crate::OriginList::new(),
+				RouteCost::default(),
+				0,
+				None,
+				&mut announced,
+			)
+			.unwrap();
+		assert!(accepted);
+
+		// Broadcast visibility is deferred until the executor ticks.
+		tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+		let broadcast = consumer.get_broadcast("room/host").unwrap();
+		let hops: Vec<_> = broadcast.routes()[0].hops.iter().copied().collect();
+		assert_eq!(hops, vec![assigned]);
+	}
+
+	/// A peer with no assigned identity is attributed the reserved origin 0
+	/// (UNKNOWN). This layer never mints one of its own: whether an anonymous peer
+	/// gets an identity, and whether two of its sessions share it, is the caller's
+	/// policy, and a minted id here would be indistinguishable from a declared one.
+	#[tokio::test]
+	async fn absent_peer_origin_stamps_unknown() {
+		let (mut subscriber, consumer) = restart_subscriber(SinkSession::new(Default::default()));
+
+		let mut announced = Announced::default();
+		subscriber
+			.start_announce(
+				Path::new("room/host").to_owned(),
+				crate::OriginList::new(),
+				RouteCost::default(),
+				0,
+				None,
+				&mut announced,
+			)
+			.unwrap();
+		tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+		let broadcast = consumer.get_broadcast("room/host").unwrap();
+		let hops: Vec<_> = broadcast.routes()[0].hops.iter().copied().collect();
+		assert_eq!(hops, vec![crate::Origin::UNKNOWN]);
+	}
+
+	fn restart_subscriber(session: SinkSession) -> (Subscriber<SinkSession>, crate::origin::Consumer) {
+		let origin = origin::Info::new(crate::Origin::new(1).unwrap()).produce();
+		let consumer = origin.consume();
+		let (tasks, task_set) = TaskSet::new();
+		// The task set must outlive the test; leak it so spawned run_source tasks stay alive.
+		std::mem::forget(task_set);
+		let subscriber = Subscriber::new(SubscriberConfig {
+			session,
+			origin,
+			recv_bandwidth: None,
+			version: VERSION,
+			peer_setup: Default::default(),
+			cost: None,
+			peer_origin: None,
+			tasks,
+		});
+		(subscriber, consumer)
+	}
+
+	/// An UNKNOWN (0) first hop identifies nothing, so a restart advertising
+	/// UNKNOWN again may be a different publisher entirely: the old broadcast must
+	/// be replaced, not updated in place. Regression: plain `==` on the publisher
+	/// id treated 0 == 0 as content-continuous and spliced unrelated broadcasts.
+	#[tokio::test]
+	async fn unknown_publisher_restart_replaces() {
+		let (mut subscriber, consumer) = restart_subscriber(SinkSession::new(Default::default()));
+
+		let mut announced = Announced::default();
+		let path = Path::new("room/host").to_owned();
+		subscriber
+			.start_announce(
+				path.clone(),
+				crate::OriginList::new(),
+				RouteCost::default(),
+				0,
+				Some(crate::Origin::UNKNOWN),
+				&mut announced,
+			)
+			.unwrap();
+		tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+		let before = consumer.get_broadcast("room/host").unwrap();
+
+		subscriber
+			.restart_announce(
+				path,
+				crate::OriginList::new(),
+				RouteCost::default(),
+				0,
+				Some(crate::Origin::UNKNOWN),
+				&mut announced,
+			)
+			.unwrap();
+		tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+		assert!(before.is_closed(), "an UNKNOWN restart must replace the broadcast");
+		assert!(
+			consumer.get_broadcast("room/host").is_some(),
+			"the fresh source re-attaches"
+		);
+	}
+
+	/// The counterpart: a real (non-zero) publisher id restarting is a route
+	/// change for the same content, so the broadcast survives in place.
+	#[tokio::test]
+	async fn known_publisher_restart_updates_in_place() {
+		let (mut subscriber, consumer) = restart_subscriber(SinkSession::new(Default::default()));
+		let publisher = crate::Origin::new(7).unwrap();
+
+		let mut announced = Announced::default();
+		let path = Path::new("room/host").to_owned();
+		subscriber
+			.start_announce(
+				path.clone(),
+				crate::OriginList::new(),
+				RouteCost::default(),
+				0,
+				Some(publisher),
+				&mut announced,
+			)
+			.unwrap();
+		tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+		let before = consumer.get_broadcast("room/host").unwrap();
+
+		subscriber
+			.restart_announce(
+				path,
+				crate::OriginList::new(),
+				RouteCost(5),
+				0,
+				Some(publisher),
+				&mut announced,
+			)
+			.unwrap();
+		tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+		assert!(
+			!before.is_closed(),
+			"a known publisher restart keeps the broadcast live"
+		);
+	}
+
+	/// An announce stream that dies without an explicit `ended` must detach ABRUPTLY,
+	/// leaving the origin's linger window open so a source reconnecting into it resumes
+	/// the broadcast rather than viewers seeing it end here.
+	///
+	/// This already falls out of `Announced` being a local whose `AnnouncedRoute` guards
+	/// drop, which is exactly what makes it worth pinning: a refactor that finished them
+	/// on the way out, or hoisted the map to the session, would be a silent behavior
+	/// change. `ietf::Subscriber` names the same distinction explicitly as `Detach`.
+	/// A zero-linger origin cannot tell the two apart, so this sets one.
+	#[tokio::test(start_paused = true)]
+	async fn a_lost_announce_stream_leaves_the_linger_window_open() {
+		let origin = crate::origin::Info::new(crate::Origin::new(1).unwrap())
+			.with_linger(Duration::from_secs(30))
+			.produce();
+		let consumer = origin.consume();
+		let (tasks, task_set) = TaskSet::new();
+		std::mem::forget(task_set);
+		let mut subscriber = Subscriber::new(SubscriberConfig {
+			session: SinkSession::new(Default::default()),
+			origin,
+			recv_bandwidth: None,
+			version: VERSION,
+			peer_setup: Default::default(),
+			cost: None,
+			peer_origin: None,
+			tasks,
+		});
+
+		let path = Path::new("room/host").to_owned();
+		let hops = crate::OriginList::try_from(vec![crate::Origin::new(7).unwrap()]).unwrap();
+		let mut announced = Announced::default();
+		subscriber
+			.start_announce(path.clone(), hops, RouteCost(0), 1, None, &mut announced)
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		assert!(consumer.get_broadcast("room/host").is_some());
+
+		// The stream ends without retracting anything: the record dies with it.
+		drop(announced);
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		assert!(
+			consumer.get_broadcast("room/host").is_some(),
+			"an abnormal stream loss closed the broadcast instead of lingering for a reconnect",
+		);
+
+		// An explicit retraction still closes it now, linger or not.
+		let hops = crate::OriginList::try_from(vec![crate::Origin::new(7).unwrap()]).unwrap();
+		let mut announced = Announced::default();
+		subscriber
+			.start_announce(path.clone(), hops, RouteCost(0), 1, None, &mut announced)
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		assert!(announced.contains(&path), "the announce was not recorded");
+		announced.retire(&path);
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		assert!(
+			consumer.get_broadcast("room/host").is_none(),
+			"an explicit retraction lingered instead of closing",
+		);
+	}
+}
+
 /// The at-most-one live upstream subscription: its control stream plus the params
 /// echoed in every SUBSCRIBE_UPDATE.
 struct SubStream<S: web_transport_trait::Session> {
 	stream: Stream<S, Version>,
 	id: u64,
-	/// Capped at the latest group and dropped to priority 0 because the last
-	/// downstream subscriber left. The stream stays open during the linger window
-	/// so a returning consumer resumes without a fresh SUBSCRIBE.
-	paused: bool,
 	/// Original SUBSCRIBE params, echoed in every SUBSCRIBE_UPDATE; refreshed as the
 	/// downstream aggregate changes.
 	ordered: bool,
 	max_latency: Duration,
 	start_group: Option<u64>,
 	priority: u8,
-	/// Per-(session, broadcast) viewer sentinel, held for the subscription's life.
-	_broadcast_sub: stats::BroadcastSubscription,
 }
 
 enum Sub<S: web_transport_trait::Session> {
@@ -877,7 +1413,58 @@ enum Sub<S: web_transport_trait::Session> {
 	Active(SubStream<S>),
 }
 
-/// The source created for one received announce, remembering the publisher
+/// Every advertisement the peer currently has live on one announce stream.
+///
+/// Keyed by path, because that is what the protocol allows one of: a second
+/// `ANNOUNCE_START` for a path already advertised is a violation whether or not the
+/// receiver did anything with the first. An announce declined locally (a reflected
+/// loop, a full hop chain, a path outside our scope) is recorded with no route, since
+/// the peer numbered it and will retract it regardless of what we made of it.
+///
+/// Keeping acceptance in the same record is what stops the two from disagreeing: a
+/// declined announce that fell out of the table entirely would leave its path reading
+/// as free, and its `ANNOUNCE_END` would then retire whatever took it.
+#[derive(Default)]
+struct Announced(HashMap<PathOwned, Option<AnnouncedRoute>>);
+
+impl Announced {
+	/// Whether the peer already has an advertisement live at this path.
+	fn contains(&self, path: &PathOwned) -> bool {
+		self.0.contains_key(path)
+	}
+
+	/// Record an advertisement we accepted, attaching its source.
+	fn attach(&mut self, path: PathOwned, route: AnnouncedRoute) {
+		self.0.insert(path, Some(route));
+	}
+
+	/// Record an advertisement we declined, finishing whatever was attached at the path.
+	///
+	/// The advertisement stays live either way: the peer still holds the path and its
+	/// announce id still resolves here, so a later `ANNOUNCE_END` retires this and a
+	/// later `ANNOUNCE_START` is still the duplicate it always was.
+	fn declined(&mut self, path: PathOwned) {
+		if let Some(Some(route)) = self.0.insert(path, None) {
+			route.finish();
+		}
+	}
+
+	/// The source attached at this path, or `None` if we declined the advertisement or
+	/// the peer never made one.
+	fn attached(&mut self, path: &PathOwned) -> Option<&mut AnnouncedRoute> {
+		self.0.get_mut(path)?.as_mut()
+	}
+
+	/// Retire the advertisement, finishing its source so the origin detaches it
+	/// immediately (unannouncing downstream if it was the last).
+	fn retire(&mut self, path: &PathOwned) {
+		if let Some(Some(route)) = self.0.remove(path) {
+			route.finish();
+		}
+	}
+}
+
+/// The source created for one accepted announce, remembering the publisher
 /// identity (the first hop of the reconstructed chain) so a restart can tell an
 /// alternate route to the same broadcast from a brand-new broadcast.
 struct AnnouncedRoute {
@@ -913,6 +1500,10 @@ enum Teardown {
 	/// The route or session failed: abort the track so the origin re-splices it
 	/// from another source.
 	GiveBack(Error),
+	/// The origin released this copy: nobody is reading it, so drop it (and the
+	/// `TRACK_INFO` behind it) rather than holding the state for a reader that
+	/// may never come back.
+	Released,
 }
 
 /// One step for the [`TrackServe`] loop, produced by racing track demand, the
@@ -928,26 +1519,27 @@ enum Event {
 	SubResponse(lite::SubscribeResponse),
 	/// The upstream subscribe stream closed: `Ok` is a clean FIN, `Err` a transport error.
 	SubClosed(Result<(), Error>),
+	/// Every reader of this copy went away (the origin released it).
+	Unused,
 	/// The whole session died.
 	SessionClosed,
 }
 
 /// Serves one requested track for a relay: owns this session's copy of the
 /// track (spliced into the origin's logical track), driving the single upstream
-/// subscription (opened lazily on the first downstream subscriber,
-/// paused/resumed across consumer churn) concurrently with any number of
-/// one-shot fetches.
+/// subscription (opened lazily on the first downstream subscriber, canceled when
+/// the last one leaves) concurrently with any number of one-shot fetches.
 #[derive(Clone)]
 struct TrackServe<S: web_transport_trait::Session> {
 	subscriber: Subscriber<S>,
 	path: PathOwned,
-	track_stats: Arc<stats::SubscriberTrack>,
 	name: String,
 }
 
 impl<S: web_transport_trait::Session> TrackServe<S> {
 	async fn run(self, request: track::Request) {
-		// SUBSCRIBE_UPDATE (and thus pause/resume) only exists on Lite03+.
+		// SUBSCRIBE_UPDATE only exists on Lite03+, so older peers can't carry a
+		// preference change to an established subscription.
 		let supports_update = !matches!(self.subscriber.version, Version::Lite01 | Version::Lite02);
 		let supports_fetch = self.subscriber.version.has_track_stream();
 
@@ -972,7 +1564,10 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 				}
 			}
 		} else {
-			(track::Info::default(), None)
+			// No TRACK stream, so the publisher's retention window never reaches us: the
+			// accepting side picks it (see `origin::Info::latency_default`).
+			let info = track::Info::default().with_latency_max(self.subscriber.origin.latency_default());
+			(info, None)
 		};
 
 		// Accept with the resolved info. The origin splices this session's copy
@@ -1025,7 +1620,15 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 						}
 					}
 
-					// (3) The upstream subscribe stream closed, or carried a START/END/DROP.
+					// (3) Nobody reads this copy anymore: the origin released it after its
+					// idle linger, so drop it instead of holding the track state (and its
+					// TRACK_INFO) for a reader that may never return. In-flight fetches
+					// keep it alive: work already accepted still gets finished.
+					if fetches.is_empty() && serving.poll_unused(waiter).is_ready() {
+						return Poll::Ready(Event::Unused);
+					}
+
+					// (4) The upstream subscribe stream closed, or carried a START/END/DROP.
 					if let Poll::Ready(res) = waiter.poll_future(sub_msg.as_mut()) {
 						return Poll::Ready(match res {
 							Ok(Some(msg)) => Event::SubResponse(msg),
@@ -1034,7 +1637,7 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 						});
 					}
 
-					// (4) The session died: hand the track back for another route.
+					// (5) The session died: hand the track back for another route.
 					if waiter.poll_future(session_closed.as_mut()).is_ready() {
 						return Poll::Ready(Event::SessionClosed);
 					}
@@ -1094,6 +1697,10 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 					tracing::warn!(broadcast = %self.subscriber.log_path(&self.path), track = %self.name, %err, "subscribe error");
 					break Teardown::GiveBack(err);
 				}
+				Event::Unused => {
+					tracing::debug!(broadcast = %self.subscriber.log_path(&self.path), track = %self.name, "track released (idle)");
+					break Teardown::Released;
+				}
 				Event::SessionClosed => {
 					break Teardown::GiveBack(Error::Dropped);
 				}
@@ -1115,6 +1722,12 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 				// Mark this copy dead: subscribers stall while the origin
 				// re-splices the track from the next source.
 				let _ = serving.abort(err);
+			}
+			Teardown::Released => {
+				// A deliberate end with no reader to observe it, which also drops the
+				// cached groups. The origin re-requests the track from this session if
+				// one comes back.
+				let _ = serving.abort(Error::Cancel);
 			}
 		}
 	}
@@ -1159,7 +1772,7 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 	}
 
 	/// Apply a subscription-demand change: open the upstream SUBSCRIBE on the first
-	/// subscriber, resume/update it while live, or pause it when the last leaves.
+	/// subscriber, update it while live, or cancel it when the last one leaves.
 	async fn handle_subscription(
 		&self,
 		producer: &mut track::Producer,
@@ -1174,16 +1787,6 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 					// Open an upstream SUBSCRIBE for the first subscriber.
 					self.establish(producer, sub, subscription, timescale).await?;
 				}
-				Sub::Active(active) if active.paused => {
-					// A consumer returned: resume by uncapping.
-					active.paused = false;
-					active.priority = subscription.priority;
-					active.ordered = subscription.ordered;
-					active.max_latency = subscription.latency_max;
-					active.start_group = subscription.group_start;
-					self.send_update(active, subscription.group_end).await?;
-					tracing::info!(track = %self.name, "subscribe resumed");
-				}
 				Sub::Active(active) => {
 					// Downstream preferences changed: forward them upstream as a
 					// SUBSCRIBE_UPDATE (Lite03+ only; older peers can't carry one).
@@ -1197,29 +1800,11 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 				}
 			},
 			None => {
-				// Last subscriber left: pause the upstream (cap at the latest cached
-				// group, priority 0) but keep the stream open in case one returns.
-				if supports_update {
-					if let Sub::Active(active) = sub {
-						if !active.paused {
-							active.paused = true;
-							active.start_group = None;
-							let cap = producer.latest().unwrap_or(0);
-							let update = lite::SubscribeUpdate {
-								priority: 0,
-								ordered: active.ordered,
-								max_latency: active.max_latency,
-								start_group: active.start_group,
-								end_group: Some(cap),
-							};
-							active.stream.writer.encode(&update).await?;
-						}
-					}
-				} else if let Sub::Active(active) = sub {
-					// No SUBSCRIBE_UPDATE to pause with (Lite01/02): cancel the
-					// upstream subscription outright, or it streams every group into
-					// the cache with zero consumers. A returning subscriber
-					// re-establishes from the current demand.
+				// Last subscriber left: cancel the upstream subscription outright. An
+				// idle subscription still streams every group into a cache nobody
+				// reads, and the upstream counts it as a live viewer of the broadcast.
+				// A returning subscriber re-establishes from the current demand.
+				if let Sub::Active(active) = sub {
 					self.subscriber.subscribes.lock().remove(&active.id);
 					let _ = active.stream.writer.finish();
 					tracing::info!(track = %self.name, "subscribe canceled (idle)");
@@ -1240,10 +1825,11 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 
 	/// Open the upstream SUBSCRIBE and start routing groups into the producer.
 	///
-	/// The subscription's bounds come straight from the demand aggregate: when this
-	/// segment resumes a track after a route change, the origin's slice already
-	/// carries the boundary as `group_start`, so the upstream delivers exactly the
-	/// missing range.
+	/// The subscription's bounds come straight from the demand aggregate. After a
+	/// route change a takeover boundary caps the *previous* segment's `end_group`;
+	/// the segment resuming the track keeps whatever start the subscribers asked for,
+	/// so a live-edge subscriber gets the live edge upstream rather than a replay of
+	/// the outage.
 	async fn establish(
 		&self,
 		producer: &mut track::Producer,
@@ -1266,18 +1852,6 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 
 		tracing::info!(id, broadcast = %self.subscriber.log_path(&self.path), track = %self.name, "subscribe started");
 
-		let mut stream = Stream::open(&self.subscriber.session, self.subscriber.version).await?;
-		stream.writer.encode(&lite::ControlType::Subscribe).await?;
-		stream.writer.encode(&msg).await?;
-
-		// Pre-lite-05 acknowledges with SUBSCRIBE_OK; it arrives on this stream and
-		// is consumed (and logged) by the serve loop's response arm.
-
-		// This session is now actively feeding the broadcast, so take the per-(session,
-		// broadcast) viewer sentinel for the subscription's life.
-		let abs = self.subscriber.origin.absolute(&self.path).to_owned();
-		let broadcast_sub = self.subscriber.broadcasts.subscribe(&abs);
-
 		// Register before the SUBSCRIBE hits the wire. `id` is live the moment the peer
 		// reads it, and a publisher may serve its first group immediately, so a late
 		// insert races the group stream: `recv_group` would find no entry and drop it,
@@ -1286,7 +1860,6 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 			id,
 			TrackEntry {
 				producer: producer.clone(),
-				stats: self.track_stats.clone(),
 				timescale,
 			},
 		);
@@ -1332,12 +1905,10 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 		*sub = Sub::Active(SubStream {
 			stream,
 			id,
-			paused: false,
 			ordered: subscription.ordered,
 			max_latency: subscription.latency_max,
 			start_group: subscription.group_start,
 			priority: subscription.priority,
-			_broadcast_sub: broadcast_sub,
 		});
 
 		Ok(())
@@ -1364,7 +1935,6 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 		let TrackServe {
 			mut subscriber,
 			path,
-			track_stats,
 			name,
 		} = self;
 		let group = request.sequence();
@@ -1401,7 +1971,9 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 		// live subscription); otherwise the group inherits the accepted timescale.
 		// Relay-served FETCH is lite-05+, so `timescale` is `Some`; fall back to the
 		// default scale defensively rather than panicking.
-		let group_info = track::Info::default().with_timescale(timescale.unwrap_or_default());
+		let group_info = track::Info::default()
+			.with_timescale(timescale.unwrap_or_default())
+			.with_latency_max(subscriber.origin.latency_default());
 		let mut producer = match request.accept(group_info) {
 			Ok(producer) => producer,
 			Err(err) => {
@@ -1413,7 +1985,7 @@ impl<S: web_transport_trait::Session> TrackServe<S> {
 		};
 
 		let res = subscriber
-			.run_group(&mut stream.reader, producer.clone(), track_stats, timescale)
+			.run_group(&mut stream.reader, producer.clone(), timescale)
 			.await;
 		match res {
 			Ok(()) => {

@@ -128,14 +128,19 @@ export class Encoder {
 	/** The live-editable codec selection plus its encoder settings. */
 	codec: Signal<Codec>;
 
-	// Observed capture format. #out.catalog is derived from this plus the codec, so the
-	// worklet handlers only ever write here, never read-modify-write the catalog.
+	// Observed capture format. #config is derived from this plus the codec; #out.catalog also folds in
+	// encoder metadata. Worklet handlers write those inputs, never read-modify-write the catalog.
 	#captured = new Signal<Captured | undefined>(undefined);
 
 	// Only the mime picks the capture sample rate, so the capture graph tracks this rather than the
 	// whole codec signal. Otherwise changing an encode-only knob (bitrate, complexity) would rebuild
 	// the AudioContext, drop #worklet, and close the track we're publishing.
 	#codecMime: Signal<CodecMime>;
+
+	// The catalog fields known before encoding starts. Opus adds its decoder description from the
+	// first encoder output without feeding that catalog-only update back into the encoder.
+	#config = new Signal<Catalog.AudioConfig | undefined>(undefined);
+	#decoderDescription = new Signal<{ config: Catalog.AudioConfig; description: Catalog.Hex } | undefined>(undefined);
 
 	readonly #out: EncoderOutput = {
 		catalog: new Signal<Catalog.AudioConfig | undefined>(undefined),
@@ -146,6 +151,10 @@ export class Encoder {
 	readonly out = readonlys(this.#out);
 
 	#worklet = new Signal<AudioWorkletNode | undefined>(undefined);
+
+	// The fatal error an AudioEncoder reported, if any. That instance can never encode again and
+	// reconfiguring it would be a retry, so the rendition stays down for the life of this encoder.
+	#fatal = new Signal<Error | undefined>(undefined);
 
 	// The tail of the capture graph, typed for the gain ramps in #runGain. #out.root is the
 	// same node, widened for consumers.
@@ -174,6 +183,7 @@ export class Encoder {
 		this.#signals.run(this.#runSource.bind(this));
 		this.#signals.run(this.#runGain.bind(this));
 		this.#signals.run(this.#runConfig.bind(this));
+		this.#signals.run(this.#runCatalog.bind(this));
 		this.#signals.run(this.#runRegister.bind(this));
 	}
 
@@ -189,14 +199,30 @@ export class Encoder {
 		// Publish the resolved config; undefined (no capture) drops it from the catalog.
 		effect.proxy(rendition.config, this.out.catalog);
 
+		// The pipeline outlives any one subscription: it is built as soon as capture runs and
+		// #encode reads the live producer per frame rather than subscribing to it. Rebuilding on a
+		// swap would close the AudioEncoder, which discards every chunk the codec still holds, and
+		// would restart the framer mid-frame, so the output fell permanently behind its input.
+		effect.run((effect) => {
+			const enabled = effect.get(this.in.enabled);
+			const worklet = effect.get(this.#worklet);
+			const fatal = effect.get(this.#fatal);
+			if (!enabled || !worklet || fatal) return;
+
+			this.#encode(rendition.track, worklet, effect);
+		});
+
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled);
 			const worklet = effect.get(this.#worklet);
 			const track = effect.get(rendition.track);
-			effect.set(this.#out.active, enabled && !!worklet && !!track, false);
-			if (!enabled || !worklet || !track) return;
+			const fatal = effect.get(this.#fatal);
 
-			this.#encode(track, worklet, effect);
+			// A dead encoder can't serve anyone, so the current subscriber and every later one get
+			// the real error rather than a track that stays silent.
+			if (fatal) track?.close(fatal);
+
+			effect.set(this.#out.active, enabled && !!worklet && !!track && !fatal, false);
 		});
 	}
 
@@ -259,7 +285,7 @@ export class Encoder {
 				// worklet sees it. The default "max" just follows the input, which is the unreliable
 				// path on macOS. Only force it when we actually have a requested count to honor.
 				channelCountMode: requestedChannels !== undefined ? "explicit" : "max",
-				// Stamp audio against the same wall clock as video (see video/polyfill.ts), so both
+				// Stamp audio against the same wall clock as video (see video/processor.ts), so both
 				// tracks share an epoch and stay in sync.
 				processorOptions: { zero: performance.now() * 1000 },
 			});
@@ -332,17 +358,31 @@ export class Encoder {
 		};
 	}
 
-	// Derive the catalog from the captured format and the codec. Re-runs whenever either changes, so a
+	// Derive the encoder config from the captured format and the codec. Re-runs whenever either changes, so a
 	// codec update (bitrate, frame duration) reconfigures without waiting for a channel-count change.
 	#runConfig(effect: Effect): void {
 		const captured = effect.get(this.#captured);
 		if (!captured) {
-			effect.set(this.#out.catalog, undefined);
+			effect.set(this.#config, undefined);
 			return;
 		}
 
 		const codec = normalizeCodec(effect.get(this.codec));
-		effect.set(this.#out.catalog, this.#createConfig(captured, codec));
+		effect.set(this.#config, this.#createConfig(captured, codec));
+	}
+
+	// Publish the config immediately so a consumer can request the demand-gated track. Once encoding
+	// starts, republish Opus with the exact decoder description reported for that encoder config.
+	#runCatalog(effect: Effect): void {
+		const config = effect.get(this.#config);
+		if (!config) {
+			effect.set(this.#out.catalog, undefined);
+			return;
+		}
+
+		const decoder = effect.get(this.#decoderDescription);
+		const catalog = decoder?.config === config ? { ...config, description: decoder.description } : config;
+		effect.set(this.#out.catalog, catalog);
 	}
 
 	// Collect the encode-only Opus knobs that are set, reading the codec through the effect so the
@@ -375,15 +415,15 @@ export class Encoder {
 		}
 	}
 
-	// Encode captured audio frames into the track producer. The broadcast owns the track's lifetime, so
-	// this only aborts it on a fatal encoder error, never on teardown.
-	#encode(track: Moq.Track.Producer, worklet: AudioWorkletNode, effect: Effect): void {
+	// Encode captured audio frames into whichever track producer is live. The broadcast owns the
+	// track's lifetime, so this never closes it; a fatal encoder error is reported through #fatal.
+	#encode(track: Getter<Moq.Track.Producer | undefined>, worklet: AudioWorkletNode, effect: Effect): void {
 		effect.spawn(async () => {
 			// We're using an async polyfill temporarily for Safari support.
 			await Util.Libav.polyfill();
 
 			effect.run((effect: Effect) => {
-				const config = effect.get(this.out.catalog);
+				const config = effect.get(this.#config);
 				if (!config) return;
 
 				const source = effect.get(this.in.source);
@@ -392,10 +432,12 @@ export class Encoder {
 				const framer = createFramer(config);
 
 				const encoder = new AudioEncoder({
-					output: (frame) => {
+					output: (frame, metadata) => {
 						if (frame.type !== "key") {
 							throw new Error("only key frames are supported");
 						}
+
+						this.#setDecoderDescription(config, metadata?.decoderConfig?.description);
 
 						this.#out.stats.update((stats) => ({
 							frames: stats.frames + 1,
@@ -404,17 +446,23 @@ export class Encoder {
 
 						// Each audio frame is its own group so the relay can forward it without
 						// waiting for a group boundary. Loss is handled by the codec's PLC.
-						track.writeFrame({
+						track.peek()?.writeFrame({
 							payload: Container.Legacy.encodeFrame(frame, frame.timestamp as Time.Micro),
 							timestamp: Time.Timestamp.fromMicros(frame.timestamp as Time.Micro),
 						});
 					},
 					error: (err) => {
 						console.error("encoder error", err);
-						track.close(err);
+						// #runRegister owns the abort, so the current producer and every later one
+						// are closed with this in one place.
+						this.#fatal.set(err);
 					},
 				});
-				effect.cleanup(() => encoder.close());
+				// A fatal error closes the encoder before the callback runs, and close() throws
+				// InvalidStateError once it is closed.
+				effect.cleanup(() => {
+					if (encoder.state !== "closed") encoder.close();
+				});
 
 				console.debug("encoding audio", encoderConfig);
 				encoder.configure(encoderConfig);
@@ -430,6 +478,10 @@ export class Encoder {
 					}
 
 					for (const data of framer.push(captured)) {
+						// The demand gate. The framer still consumes every sample so its timestamps stay
+						// on the capture clock, but there is nowhere to send a chunk with no subscriber.
+						if (!track.peek()) continue;
+
 						const joinedLength = data.channels.reduce((total, channel) => total + channel.length, 0);
 						const joined = new Float32Array(joinedLength);
 
@@ -455,6 +507,19 @@ export class Encoder {
 			});
 			worklet.port.start();
 		});
+	}
+
+	#setDecoderDescription(config: Catalog.AudioConfig, source: AllowSharedBufferSource | undefined): void {
+		if (config.codec !== "opus" || !source) return;
+
+		const bytes = ArrayBuffer.isView(source)
+			? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
+			: new Uint8Array(source);
+		const description = Util.Hex.fromBytes(bytes);
+		const current = this.#decoderDescription.peek();
+		if (current?.config === config && current.description === description) return;
+
+		this.#decoderDescription.set({ config, description });
 	}
 
 	close() {

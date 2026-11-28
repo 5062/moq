@@ -12,7 +12,7 @@
 //!   Length prefixes are replaced with `00 00 00 01` start codes; SPS/PPS
 //!   extracted from the avcC are injected ahead of every keyframe.
 
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -96,8 +96,8 @@ impl<S: Stream> Export<S> {
 				return Poll::Pending;
 			};
 
-			match track.source.poll_read(waiter) {
-				Poll::Ready(Ok(Some(frame))) => {
+			match ready!(track.source.poll_read(waiter))? {
+				Some(frame) => {
 					let bytes = match &track.convert {
 						None => frame.payload,
 						Some(convert) => {
@@ -110,17 +110,18 @@ impl<S: Stream> Export<S> {
 					}
 					return Poll::Ready(Ok(Some(bytes)));
 				}
-				Poll::Ready(Ok(None)) => {
+				None => {
 					self.track = None;
 					continue;
 				}
-				Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-				Poll::Pending => return Poll::Pending,
 			}
 		}
 	}
 
 	fn update_catalog(&mut self, catalog: &Catalog) -> crate::Result<()> {
+		let mut catalog = catalog.clone();
+		self.source.retain_valid_media(&mut catalog);
+
 		let picked = catalog
 			.video
 			.renditions
@@ -149,7 +150,9 @@ impl<S: Stream> Export<S> {
 			return Ok(());
 		}
 
-		let source = ExportSource::for_video_raw(&self.source, name, config, self.latency)?;
+		let Some(source) = ExportSource::for_video_raw(&self.source, name, config, self.latency)? else {
+			unreachable!("invalid broadcast references were removed above");
+		};
 		let convert = match config.description.as_ref().filter(|d| !d.is_empty()) {
 			None => None,
 			Some(avcc) => {

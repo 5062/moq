@@ -3,6 +3,7 @@ import MoqFFI
 /// Read side of a raw-audio track. Iterating yields decoded PCM frames in the
 /// layout declared by the `AudioDecoderOutput` passed at subscribe time.
 public final class AudioConsumer: AsyncSequence, Sendable {
+    /// The decoded PCM audio frame emitted by this sequence.
     public typealias Element = AudioFrame
 
     let ffi: MoqAudioConsumer
@@ -21,6 +22,7 @@ public final class AudioConsumer: AsyncSequence, Sendable {
         ffi.cancel()
     }
 
+    /// Create an iterator that cancels native reads when iteration ends.
     public func makeAsyncIterator() -> AsyncThrowingStream<AudioFrame, Swift.Error>.Iterator {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
             try await ffi.next()
@@ -35,6 +37,26 @@ public final class AudioProducer: Sendable {
 
     init(_ ffi: MoqAudioProducer) {
         self.ffi = ffi
+    }
+
+    /// The audio track's name.
+    public var name: String {
+        get throws { try ffi.name() }
+    }
+
+    /// Suspend until the audio track has at least one active consumer.
+    public func used() async throws {
+        try await ffi.used()
+    }
+
+    /// Suspend until the audio track has no active consumers.
+    public func unused() async throws {
+        try await ffi.unused()
+    }
+
+    /// Re-anchor the timeline to the next frame after an idle gap.
+    public func resetEpoch() throws {
+        try ffi.resetEpoch()
     }
 
     /// Encode and write one PCM frame.

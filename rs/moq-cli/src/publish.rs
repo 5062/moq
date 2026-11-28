@@ -49,18 +49,19 @@ impl From<VideoCodec> for moq_video::encode::Codec {
 #[command(group = clap::ArgGroup::new("audio-source").multiple(false))]
 pub struct CaptureArgs {
 	/// Capture a camera, by the id `moq devices` reports (an AVFoundation
-	/// `uniqueID` on macOS, a camera index / `/dev/videoN` path elsewhere).
+	/// `uniqueID`, `/dev/videoN` path, or Media Foundation symbolic link).
 	/// Bare `--camera`, or no source flag at all, opens the default camera.
 	#[arg(long, num_args = 0..=1, group = "video-source")]
 	pub camera: Option<Option<String>>,
 
-	/// Capture a whole display, by the index `moq devices` reports. Bare
-	/// `--display` captures the main display. On Linux the desktop portal opens a
-	/// picker dialog and the index is ignored.
+	/// Capture a whole display, by the id `moq devices` reports. Bare
+	/// `--display` captures the main display. On Wayland the desktop portal opens
+	/// a picker dialog; X11 accepts the listed monitor id.
 	#[arg(long, num_args = 0..=1, group = "video-source", alias = "screen")]
 	pub display: Option<Option<String>>,
 
-	/// Capture a single window, by the id `moq devices` reports. macOS only.
+	/// Capture a single window, by the id `moq devices` reports. Supported on
+	/// macOS, Windows, and X11.
 	#[arg(long, group = "video-source")]
 	pub window: Option<String>,
 
@@ -128,6 +129,29 @@ pub struct CaptureArgs {
 	pub no_audio: bool,
 }
 
+/// Report the streams whose frame-sync counters moved since `previous`, one line each.
+///
+/// The importer already warns on each individual resync; this is the running total, which is
+/// what an operator turns into a rate.
+fn log_stats(latest: Option<&ts::Stats>, previous: Option<&ts::Stats>) {
+	let Some(latest) = latest else {
+		return;
+	};
+	for (pid, stream) in &latest.streams {
+		if previous.and_then(|previous| previous.streams.get(pid)) == Some(stream) {
+			continue;
+		}
+		tracing::info!(
+			pid = *pid,
+			track = stream.track,
+			resyncs = stream.resyncs,
+			discarded = stream.discarded,
+			unconfirmed = stream.unconfirmed,
+			"audio frame sync lost"
+		);
+	}
+}
+
 enum PublishDecoder {
 	Avc3 {
 		split: Box<moq_mux::codec::h264::Split>,
@@ -157,6 +181,15 @@ impl PublishDecoder {
 		Ok(())
 	}
 
+	/// Audio frame sync the decoder has lost so far, for the formats that scan for it.
+	/// `None` where the container frames audio explicitly and so can't lose sync.
+	fn stats(&self) -> Option<ts::Stats> {
+		match self {
+			Self::Ts(d) => Some(d.stats()),
+			Self::Avc3 { .. } | Self::Fmp4(_) | Self::Flv(_) => None,
+		}
+	}
+
 	/// Flush any buffered trailing frame and close the tracks at end of input.
 	/// The avc3 split holds the final access unit until the next start code, so
 	/// stdin EOF must flush it explicitly.
@@ -175,8 +208,8 @@ impl PublishDecoder {
 	}
 
 	/// Abort the tracks with `err` instead of finishing, so subscribers see the
-	/// real cause rather than `Error::Dropped`.
-	fn abort(&mut self, err: moq_net::Error) {
+	/// real cause rather than `Error::Dropped`. Consumes the decoder.
+	fn abort(self, err: moq_net::Error) {
 		match self {
 			Self::Avc3 { import, .. } => import.abort(err),
 			Self::Fmp4(d) => d.abort(err),
@@ -217,16 +250,20 @@ pub struct Publish {
 impl Publish {
 	/// Build a publisher decoding the given container format from stdin into
 	/// `broadcast` (typically created on the origin that announces it).
-	pub fn new(mut broadcast: moq_net::broadcast::Producer, format: &PublishFormat) -> anyhow::Result<Self> {
+	pub fn new(
+		mut broadcast: moq_net::broadcast::Producer,
+		format: &PublishFormat,
+		latency_max: Option<std::time::Duration>,
+	) -> anyhow::Result<Self> {
 		// TS carries undecoded elementary streams (SCTE-35, teletext, DVB AC-3, ...)
 		// verbatim, so it uses the `mpegts` catalog extension rather than the media-only
 		// `()`. The catalog producer owns the broadcast's catalog tracks, so each broadcast
 		// gets exactly one; TS builds its `Ext` catalog here instead of the shared `()` below.
+		let config = moq_mux::catalog::Config::default().with_latency_max(latency_max);
+
 		if let PublishFormat::Ts = format {
-			let catalog = moq_mux::catalog::Producer::with_catalog(
-				&mut broadcast,
-				moq_mux::catalog::hang::Catalog::<ts::Ext>::default(),
-			)?;
+			let config = config.with_catalog(moq_mux::catalog::hang::Catalog::<ts::Ext>::default());
+			let catalog = moq_mux::catalog::Producer::with_config(&mut broadcast, config)?;
 			let ts = ts::Import::new(broadcast.clone(), catalog.reserve());
 			return Ok(Self {
 				source: Source::Stream(PublishDecoder::Ts(Box::new(ts))),
@@ -234,11 +271,11 @@ impl Publish {
 			});
 		}
 
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast)?;
+		let catalog = moq_mux::catalog::Producer::with_config(&mut broadcast, config)?;
 		let source = match format {
 			PublishFormat::Avc3 => {
-				let track = moq_mux::import::unique_track(&mut broadcast, ".avc3")?;
-				let import = moq_mux::codec::h264::Import::new(track, catalog.reserve(), Default::default());
+				let track = broadcast.unique_track(".avc3", catalog.track_info())?;
+				let import = moq_mux::codec::h264::Import::new(track, catalog.reserve(), Default::default())?;
 				let split = Box::new(moq_mux::codec::h264::Split::new());
 				Source::Stream(PublishDecoder::Avc3 {
 					split,
@@ -270,8 +307,10 @@ impl Publish {
 		mut broadcast: moq_net::broadcast::Producer,
 		args: &CaptureArgs,
 		bandwidth: Option<moq_net::bandwidth::Consumer>,
+		latency_max: Option<std::time::Duration>,
 	) -> anyhow::Result<Self> {
-		let catalog = moq_mux::catalog::Producer::new(&mut broadcast)?;
+		let config = moq_mux::catalog::Config::default().with_latency_max(latency_max);
+		let catalog = moq_mux::catalog::Producer::with_config(&mut broadcast, config)?;
 
 		let video = (!args.no_video).then(|| (args.video_config(), args.video_encode(bandwidth)));
 		let audio = (!args.no_audio).then(|| (args.audio_config(), args.audio_encode()));
@@ -290,6 +329,11 @@ impl Publish {
 				let mut stdin = tokio::io::stdin();
 				let mut buffer = bytes::BytesMut::new();
 
+				// Damage reported so far, so only the change is logged. A live feed is
+				// diagnosed by the rate at which these climb, and stdin may never end, so
+				// they have to surface as they accumulate rather than at exit.
+				let mut reported = decoder.stats();
+
 				// Run the read/decode loop so an error surfaces here rather than
 				// dropping the decoder (and its tracks) with a bare Error::Dropped.
 				let result: anyhow::Result<()> = async {
@@ -300,6 +344,12 @@ impl Publish {
 							return Ok(()); // EOF
 						}
 						decoder.decode_chunk(&buffer)?;
+
+						let latest = decoder.stats();
+						if latest != reported {
+							log_stats(latest.as_ref(), reported.as_ref());
+							reported = latest;
+						}
 					}
 				}
 				.await;
@@ -308,6 +358,9 @@ impl Publish {
 				// itself) abort with the real cause so subscribers see it instead of
 				// a bare Error::Dropped.
 				let outcome = result.and_then(|()| decoder.finish());
+				// The drain at end of input can publish a frame nothing vouched for, so the
+				// final snapshot is only complete after `finish`.
+				log_stats(decoder.stats().as_ref(), reported.as_ref());
 				if let Err(err) = &outcome {
 					decoder.abort(moq_net::Error::Transport(err.to_string()));
 				}
@@ -319,8 +372,9 @@ impl Publish {
 				// broadcast + catalog. A single shared clock keeps the audio and
 				// video timelines aligned even though the devices open at
 				// different times. Video encodes on demand (camera opens only
-				// while subscribed); audio (cpal) is blocking, so it runs on a
-				// dedicated thread.
+				// while subscribed). Both run on this task rather than a spawn:
+				// on macOS the audio future holds ObjC handles across an await,
+				// so it is `!Send`.
 				let clock = moq_mux::Clock::new();
 				let video_fut = {
 					let broadcast = self.broadcast.clone();
@@ -577,7 +631,7 @@ mod tests {
 			.create_broadcast("cli", moq_net::broadcast::Route::new().with_announce(true))
 			.unwrap();
 		settle().await;
-		let mut publish = Publish::new(broadcast, &PublishFormat::Ts).unwrap();
+		let mut publish = Publish::new(broadcast, &PublishFormat::Ts, None).unwrap();
 		#[allow(irrefutable_let_patterns)]
 		let Source::Stream(decoder) = &mut publish.source else {
 			panic!("expected a stream source");

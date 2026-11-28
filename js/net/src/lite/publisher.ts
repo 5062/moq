@@ -1,17 +1,18 @@
 import { type Dispose, Signal } from "@moq/signals";
 import type * as broadcast from "../broadcast.ts";
+import { error, reason } from "../error.ts";
 import type * as group from "../group.ts";
+import type { Origin } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Stream, Writer } from "../stream.ts";
 import { Timescale } from "../time.ts";
 import type * as track from "../track.ts";
-import { error, reason } from "../util/error.ts";
 import { AnnounceInit, AnnounceOk, type AnnounceRequest, encodeAnnounceBroadcast } from "./announce.ts";
 import { Datagram as DatagramMessage } from "./datagram.ts";
 import * as DatagramStream from "./datagram_stream.ts";
 import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
-import type { Origin } from "./origin.ts";
+import { Priority, sendOrder } from "./priority.ts";
 import { Probe } from "./probe.ts";
 import {
 	encodeSubscribeResponse,
@@ -22,15 +23,34 @@ import {
 	SubscribeUpdate,
 } from "./subscribe.ts";
 import { TrackInfo as TrackInfoMessage, type Track as TrackMessage } from "./track.ts";
-import { hasAnnounceId, hasAnnounceOk, hasDatagrams, Version } from "./version.ts";
+import { hasAnnounceId, hasAnnounceOk, hasDatagrams, hasProbeRtt, Version } from "./version.ts";
 
 const PROBE_INTERVAL = 100; // ms
 const PROBE_MAX_AGE = 10_000; // ms
 const PROBE_MAX_DELTA = 0.25;
+const PROBE_RTT_DELTA = 0.25;
 
 /** Map a signed delta to an unsigned zigzag varint value (mirrors Rust `VarInt::from_zigzag`). */
 function zigzag(delta: bigint): bigint {
 	return delta >= 0n ? delta << 1n : (-delta << 1n) - 1n;
+}
+
+/** What {@link Publisher.runGroup} needs to serve one group. */
+interface RunGroup {
+	/** The subscription ID. */
+	sub: bigint;
+
+	/** The group to serve. */
+	group: group.Consumer;
+
+	/** The track's advertised timescale, applied to every frame timestamp. */
+	timescale: Timescale;
+
+	/** The subscription's ranking, which this stream joins for as long as it runs. */
+	priority: Priority;
+
+	/** Settles when the subscriber leaves, dropping a group still queued for a stream slot. */
+	unsubscribed: Promise<void>;
 }
 
 // The TRACK stream, implicit SUBSCRIBE acceptance, and SUBSCRIBE_START/END are
@@ -110,10 +130,12 @@ export class Publisher {
 			broadcasts.set(path, broadcast);
 		});
 
-		// Remove the broadcast from the lookup when it's closed.
+		// Remove the broadcast from the lookup when it's closed, unless the path was republished.
 		void broadcast.closed.then(() => {
 			this.#broadcasts.mutate((broadcasts) => {
-				broadcasts?.delete(path);
+				if (broadcasts?.get(path) === broadcast) {
+					broadcasts.delete(path);
+				}
 			});
 		});
 	}
@@ -128,109 +150,125 @@ export class Publisher {
 	async runAnnounce(msg: AnnounceRequest, stream: Stream) {
 		console.debug(`announce: prefix=${msg.prefix}`);
 
-		// Send initial announcements
-		let active = new Set<Path.Valid>();
-
-		const broadcasts = this.#broadcasts.peek();
-		if (!broadcasts) return; // closed
-
-		for (const name of broadcasts.keys()) {
-			const suffix = Path.stripPrefix(msg.prefix, name);
-			if (suffix === null) continue;
-			console.debug(`announce: broadcast=${name} active=true`);
-			active.add(suffix);
-		}
+		// Which producer holds each announced suffix. Keyed on the producer rather than the path
+		// alone, so a path handed to a new producer is retracted and re-announced instead of
+		// diffing away to nothing and leaving the subscriber on the dead generation.
+		let active = new Map<Path.Valid, broadcast.Producer>();
 
 		// Lite06+: announce ids. Every active we send implicitly assigns the next
 		// per-stream ordinal; ended references the id instead of repeating the path.
 		let nextAnnounceId = 0n;
 		const announceIds = new Map<Path.Valid, bigint>();
 
-		switch (this.version) {
-			case Version.DRAFT_01:
-			case Version.DRAFT_02: {
-				const init = new AnnounceInit([...active]);
-				await init.encode(stream.writer, this.version);
-				break;
+		const announce = async (suffix: Path.Valid, hops: Origin[]) => {
+			console.debug(`announce: broadcast=${suffix} active=true`);
+			if (hasAnnounceId(this.version)) announceIds.set(suffix, nextAnnounceId++);
+			await encodeAnnounceBroadcast(stream.writer, { status: "active", suffix, hops }, this.version);
+		};
+
+		const retract = async (suffix: Path.Valid) => {
+			console.debug(`announce: broadcast=${suffix} active=false`);
+			if (!hasAnnounceId(this.version)) {
+				await encodeAnnounceBroadcast(stream.writer, { status: "ended", suffix }, this.version);
+				return;
 			}
-			default: {
-				if (!hasAnnounceOk(this.version)) {
-					// Draft03/04: send individual Announce messages, stamping our origin as a hop.
-					for (const suffix of active) {
-						await encodeAnnounceBroadcast(
-							stream.writer,
-							{ status: "active", suffix, hops: [this.origin] },
-							this.version,
-						);
+
+			const id = announceIds.get(suffix);
+			announceIds.delete(suffix);
+			if (id === undefined) return; // never announced
+			await encodeAnnounceBroadcast(stream.writer, { status: "endedId", id }, this.version);
+		};
+
+		// Subscribe BEFORE writing anything: every encode below awaits the wire, and a publish
+		// landing in that window only notifies the listeners already registered. One created
+		// afterwards would sleep through it, leaving the change unannounced until something
+		// unrelated moved.
+		// TODO Make a better helper within Signals.
+		let dispose!: Dispose;
+		let changed = new Promise<Map<Path.Valid, broadcast.Producer> | undefined>((resolve) => {
+			dispose = this.#broadcasts.changed(resolve);
+		});
+
+		try {
+			const initial = this.#broadcasts.peek();
+			if (!initial) return; // closed
+
+			for (const [name, producer] of initial) {
+				const suffix = Path.stripPrefix(msg.prefix, name);
+				if (suffix === null) continue;
+				active.set(suffix, producer);
+			}
+
+			switch (this.version) {
+				case Version.DRAFT_01:
+				case Version.DRAFT_02: {
+					for (const suffix of active.keys()) {
+						console.debug(`announce: broadcast=${suffix} active=true`);
+					}
+					const init = new AnnounceInit([...active.keys()]);
+					await init.encode(stream.writer, this.version);
+					break;
+				}
+				default: {
+					if (!hasAnnounceOk(this.version)) {
+						// Draft03/04: send individual Announce messages, stamping our origin as a hop.
+						for (const suffix of active.keys()) {
+							await announce(suffix, [this.origin]);
+						}
+						break;
+					}
+
+					// Report our origin id once via AnnounceOk and the count of initial announces
+					// that follow; the subscriber stamps our origin onto each hop chain, so we omit it.
+					const ok = new AnnounceOk(this.origin, active.size);
+					await ok.encode(stream.writer, this.version);
+					for (const suffix of active.keys()) {
+						await announce(suffix, []);
 					}
 					break;
 				}
+			}
 
-				// Report our origin id once via AnnounceOk and the count of initial announces
-				// that follow; the subscriber stamps our origin onto each hop chain, so we omit it.
-				const ok = new AnnounceOk(this.origin, active.size);
-				await ok.encode(stream.writer, this.version);
-				for (const suffix of active) {
-					if (hasAnnounceId(this.version)) {
-						announceIds.set(suffix, nextAnnounceId++);
-					}
-					await encodeAnnounceBroadcast(stream.writer, { status: "active", suffix, hops: [] }, this.version);
+			// Wait for updates to the broadcasts.
+			for (;;) {
+				// Wait until the map of broadcasts changes.
+				const broadcasts = await Promise.race([changed, stream.reader.closed]);
+				dispose();
+				if (!broadcasts) break;
+
+				// Re-arm before writing, for the same reason as above.
+				changed = new Promise<Map<Path.Valid, broadcast.Producer> | undefined>((resolve) => {
+					dispose = this.#broadcasts.changed(resolve);
+				});
+
+				// Rebuild who holds what.
+				// This is SLOW, but it's not worth optimizing because we often have just 1 broadcast anyway.
+				const updated = new Map<Path.Valid, broadcast.Producer>();
+				for (const [name, producer] of broadcasts) {
+					const suffix = Path.stripPrefix(msg.prefix, name);
+					if (suffix === null) continue; // Not our prefix.
+					updated.set(suffix, producer);
 				}
-				break;
-			}
-		}
 
-		// Wait for updates to the broadcasts.
-		for (;;) {
-			// TODO Make a better helper within Signals.
-			let dispose!: Dispose;
-			const changed = new Promise<Map<Path.Valid, broadcast.Producer> | undefined>((resolve) => {
-				dispose = this.#broadcasts.changed(resolve);
-			});
+				// Retract first, so a replacement reads as an end followed by a start.
+				for (const [suffix, producer] of active) {
+					if (updated.get(suffix) === producer) continue;
+					await retract(suffix);
+				}
 
-			// Wait until the map of broadcasts changes.
-			const broadcasts = await Promise.race([changed, stream.reader.closed]);
-			dispose();
-			if (!broadcasts) break;
-
-			// Create a new set of active broadcasts.
-			// This is SLOW, but it's not worth optimizing because we often have just 1 broadcast anyway.
-			const newActive = new Set<Path.Valid>();
-			for (const name of broadcasts.keys()) {
-				const suffix = Path.stripPrefix(msg.prefix, name);
-				if (suffix === null) continue; // Not our prefix.
-				newActive.add(suffix);
-			}
-
-			// Announce any new broadcasts. Lite05+ reports our origin once via AnnounceOk, so
-			// the subscriber stamps it onto each hop chain; older versions stamp it here.
-			for (const added of newActive.difference(active)) {
-				console.debug(`announce: broadcast=${added} active=true`);
+				// Announce anything new, including a path a different producer now holds. Lite05+
+				// reports our origin once via AnnounceOk, so the subscriber stamps it onto each hop
+				// chain; older versions stamp it here.
 				const hops = hasAnnounceOk(this.version) ? [] : [this.origin];
-				if (hasAnnounceId(this.version)) {
-					announceIds.set(added, nextAnnounceId++);
+				for (const [suffix, producer] of updated) {
+					if (active.get(suffix) === producer) continue;
+					await announce(suffix, hops);
 				}
-				await encodeAnnounceBroadcast(stream.writer, { status: "active", suffix: added, hops }, this.version);
+
+				active = updated;
 			}
-
-			// Announce any removed broadcasts. Lite06+ retracts by announce id;
-			// older versions repeat the path (ended announces don't need hops).
-			for (const removed of active.difference(newActive)) {
-				console.debug(`announce: broadcast=${removed} active=false`);
-				if (hasAnnounceId(this.version)) {
-					const id = announceIds.get(removed);
-					announceIds.delete(removed);
-					if (id === undefined) continue; // never announced
-					await encodeAnnounceBroadcast(stream.writer, { status: "endedId", id }, this.version);
-				} else {
-					await encodeAnnounceBroadcast(stream.writer, { status: "ended", suffix: removed }, this.version);
-				}
-			}
-
-			// NOTE: This is kind of a hack that won't work with a rapid UNANNOUNCE/ANNOUNCE cycle.
-			// However, our client doesn't do that anyway.
-
-			active = newActive;
+		} finally {
+			dispose();
 		}
 	}
 
@@ -249,12 +287,21 @@ export class Publisher {
 			return;
 		}
 
-		const track = broadcast.subscribe(msg.track, { priority: msg.priority });
+		const track = broadcast.subscribe(msg.track, {
+			priority: msg.priority,
+			ordered: msg.ordered,
+			latencyMax: msg.maxLatency,
+			startGroup: msg.startGroup,
+			endGroup: msg.endGroup,
+		});
+		const startGroup = msg.startGroup ?? track.latest();
+		if (startGroup !== undefined) track.startAt(startGroup);
+		track.endAt(msg.endGroup);
 
 		// The best-effort datagram loop, started once serving begins. It parks when the
 		// track finishes (recvDatagram returns undefined), so #runTrack alone ends the
 		// subscription; awaited during teardown so it doesn't outlive the subscription.
-		let datagrams: Promise<void> | undefined;
+		let datagrams = Promise.resolve();
 
 		try {
 			let timescale: Timescale = Timescale.MILLI;
@@ -273,7 +320,13 @@ export class Publisher {
 				timescale = info.timescale;
 			} else {
 				// Older drafts acknowledge with SUBSCRIBE_OK and stream frames verbatim.
-				const ok = new SubscribeOk({ priority: msg.priority });
+				const ok = new SubscribeOk({
+					priority: msg.priority,
+					ordered: msg.ordered,
+					maxLatency: msg.maxLatency,
+					startGroup: msg.startGroup,
+					endGroup: msg.endGroup,
+				});
 				await encodeSubscribeResponse(stream.writer, { ok }, this.version);
 			}
 
@@ -294,10 +347,16 @@ export class Publisher {
 				if (!result) break;
 
 				if (result instanceof SubscribeUpdate) {
-					console.debug(
-						`subscribe update: broadcast=${msg.broadcast} track=${track.name} priority=${result.priority}`,
-					);
-					track.update({ priority: result.priority });
+					console.debug(`subscribe update: broadcast=${msg.broadcast} track=${track.name}`);
+					track.update({
+						priority: result.priority,
+						ordered: result.ordered,
+						latencyMax: result.maxLatency,
+						startGroup: result.startGroup,
+						endGroup: result.endGroup,
+					});
+					if (result.startGroup !== undefined) track.startAt(result.startGroup);
+					track.endAt(result.endGroup);
 				}
 			}
 
@@ -332,6 +391,10 @@ export class Publisher {
 			stream.writer.reset(new Error("not found"));
 			return;
 		}
+
+		// The subscriber opened this stream, so its send order only ranked the request. Rank the
+		// response here, on the same scale as the group streams it competes with.
+		stream.writer.setPriority(sendOrder({ priority: msg.priority }));
 
 		let group: group.Consumer | undefined;
 		try {
@@ -372,8 +435,31 @@ export class Publisher {
 		// the encoding for a track that produced no groups.
 		let end = 0;
 
+		// One ranking for the whole subscription, shared by every group it serves.
+		const priority = new Priority(track);
+
+		// Cancels groups still queued for a stream slot. Only the subscriber leaving counts:
+		// a track that ran out of groups still has to flush the ones already queued, and we
+		// FIN the subscribe stream ourselves below to say so.
+		let finished = false;
+		let unsubscribe!: () => void;
+		const unsubscribed = new Promise<void>((resolve) => {
+			unsubscribe = resolve;
+		});
+		void stream.closed.then(
+			() => {
+				if (!finished) unsubscribe();
+			},
+			// A reset is always the peer.
+			() => unsubscribe(),
+		);
+
 		try {
 			for (;;) {
+				// Exactly-once serving, not the sequence cursor: on a relay, a burst can be
+				// ingested micro-reordered by the upstream leg, and a sequence cursor would
+				// permanently skip the older group even though it is cached and in demand.
+				// Staleness is the latency window's job (cache expiry), not arrival order's.
 				const next = track.recvGroup();
 				const group = await Promise.race([next, stream.closed]);
 				if (!group) {
@@ -383,11 +469,15 @@ export class Publisher {
 
 				if (emitRange && !startSent) {
 					startSent = true;
+					// SUBSCRIBE_START promises nothing below this sequence will be delivered.
+					// Arrival-order serving could later surface a straggler below the first
+					// group, so pin the floor to what was announced.
+					track.startAt(group.sequence);
 					await encodeSubscribeResponse(stream, { start: new SubscribeStart(group.sequence) }, this.version);
 				}
 				end = Math.max(end, group.sequence + 1);
 
-				void this.#runGroup(sub, group, timescale);
+				void this.#runGroup({ sub, group, timescale, priority, unsubscribed });
 			}
 
 			if (emitRange) {
@@ -395,13 +485,17 @@ export class Publisher {
 			}
 
 			console.debug(`publish close: broadcast=${broadcast} track=${track.name}`);
+			finished = true;
 			track.close();
 			stream.close();
 		} catch (err: unknown) {
 			const e = error(err);
 			console.warn(`publish error: broadcast=${broadcast} track=${track.name} error=${reason(e)}`);
+			unsubscribe();
 			track.close(e);
 			stream.reset(e);
+		} finally {
+			priority.close();
 		}
 	}
 
@@ -492,13 +586,6 @@ export class Publisher {
 		}
 	}
 
-	/**
-	 * Runs a group and sends its frames to the stream.
-	 * @param sub - The subscription ID
-	 * @param group - The group to run
-	 *
-	 * @internal
-	 */
 	// Serialize a fetched group's frames onto the FETCH stream as bare records: each a
 	// zigzag-delta timestamp (at the track's advertised timescale) followed by size + bytes.
 	async #runFetchGroup(group: group.Consumer, stream: Writer, timescale: Timescale) {
@@ -516,19 +603,47 @@ export class Publisher {
 		}
 	}
 
-	async #runGroup(sub: bigint, group: group.Consumer, timescale: Timescale) {
+	/**
+	 * Serves one group on its own unidirectional stream.
+	 *
+	 * @internal
+	 */
+	async #runGroup(options: RunGroup) {
+		const { sub, group, timescale, priority, unsubscribed } = options;
 		const msg = new GroupMessage(sub, group.sequence);
 		try {
-			const stream = await Writer.open(this.#quic);
-			await stream.u53(0); // stream type
-			await msg.encode(stream);
+			// The transport drains streams by send order, so this is what makes a high-priority
+			// track (and a newer group within it) win the link when there isn't room for both.
+			//
+			// One stream per group is faster than a peer at its limit can retire them, so this
+			// is the one path that doesn't wait for a slot: the transport would serve the opens
+			// in the order we asked, which is oldest-first, exactly backwards for live media.
+			// Failing here drops the group and lets the next one compete for the next slot.
+			const stream = await Writer.tryOpen(this.#quic, {
+				sendOrder: priority.rank(group.sequence),
+				cancel: unsubscribed,
+				waitUntilAvailable: false,
+			});
+			if (!stream) {
+				group.close(new Error("no stream slot"));
+				return;
+			}
 
-			// Lite05+ prefixes every frame with a zigzag-delta timestamp at the track's
-			// advertised timescale; older drafts omit it.
-			const timestamps = supportsTrackStream(this.version);
-			let prevTs = 0n;
-
+			// Everything past this point runs inside the cleanup scope, so a failure never leaves
+			// a finished group's stream being ranked.
 			try {
+				// A SUBSCRIBE_UPDATE re-ranks the subscription, so a group already on the wire
+				// follows it too rather than keeping a stale rank until it finishes.
+				priority.add(stream, group.sequence);
+
+				await stream.u53(0); // stream type
+				await msg.encode(stream);
+
+				// Lite05+ prefixes every frame with a zigzag-delta timestamp at the track's
+				// advertised timescale; older drafts omit it.
+				const timestamps = supportsTrackStream(this.version);
+				let prevTs = 0n;
+
 				for (;;) {
 					const frame = await Promise.race([group.readFrame(), stream.closed]);
 					if (!frame) break;
@@ -550,6 +665,8 @@ export class Publisher {
 				const e = error(err);
 				stream.reset(e);
 				group.close(e);
+			} finally {
+				priority.remove(stream);
 			}
 		} catch (err: unknown) {
 			const e = error(err);
@@ -566,7 +683,7 @@ export class Publisher {
 	async runProbe(stream: Stream) {
 		// getStats is not yet in the TypeScript WebTransport type definitions.
 		const quic = this.#quic as unknown as {
-			getStats?: () => Promise<{ estimatedSendRate: number | null }>;
+			getStats?: () => Promise<{ estimatedSendRate: number | null; smoothedRtt?: number | null }>;
 		};
 		if (!quic.getStats) {
 			// Best-effort: we can't supply bandwidth estimates, so close the
@@ -575,8 +692,17 @@ export class Publisher {
 			return;
 		}
 
-		let lastSentBitrate: number | undefined;
+		let lastSent: Probe | undefined;
 		let lastSentTime: number | undefined;
+
+		// Whether a metric moved enough to be worth another report. Gaining or
+		// losing a value always counts; both unknown never does.
+		const moved = (prev?: number, next?: number, threshold = 0): boolean => {
+			if (prev === undefined && next === undefined) return false;
+			if (prev === undefined || next === undefined) return true;
+			if (prev === 0) return next !== 0;
+			return Math.abs(next - prev) / prev >= threshold;
+		};
 
 		try {
 			for (;;) {
@@ -586,27 +712,48 @@ export class Publisher {
 				const result = await Promise.race([timeout, stream.reader.closed]);
 				if (result !== "timeout") break;
 
+				// The two fields are independent on the wire, each using 0 for
+				// unknown, so a transport exposing only one still has something to
+				// report. Anything this version can't carry is dropped here rather
+				// than by the encoder, so it reads as unknown to every check below.
 				const stats = await quic.getStats();
-				const bitrate = stats.estimatedSendRate;
-				if (bitrate == null) continue;
+				// `smoothedRtt` is a DOMHighResTimeStamp, i.e. a double, but the wire
+				// carries whole milliseconds and the varint encoder throws on a
+				// fractional value. Round before it ever reaches `Probe`.
+				const rtt = stats.smoothedRtt != null ? Math.round(stats.smoothedRtt) : undefined;
+				const report = new Probe({
+					bitrate: stats.estimatedSendRate ?? undefined,
+					rtt: hasProbeRtt(this.version) ? rtt : undefined,
+				});
+
+				// Nothing left to report. Say so once if it retracts a value the peer
+				// is still holding, then stay quiet rather than repeating "unknown"
+				// every time the max age comes around.
+				if (report.bitrate === undefined && report.rtt === undefined) {
+					const retracts =
+						lastSent !== undefined && (lastSent.bitrate !== undefined || lastSent.rtt !== undefined);
+					if (!retracts) continue;
+				}
 
 				let shouldSend: boolean;
-				if (lastSentBitrate === undefined || lastSentTime === undefined) {
+				if (lastSent === undefined || lastSentTime === undefined) {
 					shouldSend = true;
-				} else if (lastSentBitrate === 0) {
-					shouldSend = bitrate > 0;
 				} else {
 					const elapsed = performance.now() - lastSentTime;
+					// The bitrate threshold decays to zero as the last report ages: a
+					// stale estimate is worth refreshing for a smaller move.
 					const t = Math.max(PROBE_INTERVAL, Math.min(PROBE_MAX_AGE, elapsed));
 					const range = PROBE_MAX_AGE - PROBE_INTERVAL;
 					const threshold = (PROBE_MAX_DELTA * (PROBE_MAX_AGE - t)) / range;
-					const change = Math.abs(bitrate - lastSentBitrate) / lastSentBitrate;
-					shouldSend = change >= threshold;
+					shouldSend =
+						elapsed >= PROBE_MAX_AGE ||
+						moved(lastSent.bitrate, report.bitrate, threshold) ||
+						moved(lastSent.rtt, report.rtt, PROBE_RTT_DELTA);
 				}
 
 				if (shouldSend) {
-					await new Probe(bitrate).encode(stream.writer, this.version);
-					lastSentBitrate = bitrate;
+					await report.encode(stream.writer, this.version);
+					lastSent = report;
 					lastSentTime = performance.now();
 				}
 			}

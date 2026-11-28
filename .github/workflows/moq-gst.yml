@@ -4,6 +4,10 @@ on:
   push:
     tags:
       - "moq-gst-v*"
+  # Dry-run: build everything, publish nothing. Nightly calls every release
+  # workflow this way so a broken build surfaces before the tag is cut.
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,18 +25,11 @@ jobs:
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          # Both Apple targets build on the Apple Silicon runner. The
-          # Determinate Nix installer dropped Intel macOS, so x86_64 is
-          # cross-compiled against an x86_64 GStreamer (see nix/overlay.nix);
-          # its gst-inspect smoke test is skipped (an arm gst-inspect can't
-          # load an x86_64 plugin).
-          - target: x86_64-apple-darwin
-            os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -62,11 +59,7 @@ jobs:
       # This is the customer-facing scenario: `nix build .#moq-gst` then
       # `gst-inspect-1.0 moq`. If dyld/ld.so can't resolve the plugin's deps
       # against the system GStreamer, this step fails.
-      # Skipped for the x86_64-darwin cross build: the arm runner's
-      # gst-inspect can't load an x86_64 plugin. Native builds (incl. the
-      # arm mac) still exercise the full load test.
       - name: Install system GStreamer
-        if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == "Linux" ]]; then
@@ -80,15 +73,14 @@ jobs:
           fi
 
       - name: Smoke test (gst-inspect against system GStreamer)
-        if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.parse.outputs.version }}
         run: |
           set -euo pipefail
-          tar -xzf "dist/moq-gst-${VERSION}-${TARGET}.tar.gz" -C dist/
-          ./rs/moq-gst/smoke.sh "dist/moq-gst-${VERSION}-${TARGET}/lib/gstreamer-1.0"
+          tar -xzf "dist/moq-gst-v${VERSION}-${TARGET}.tar.gz" -C dist/
+          ./rs/moq-gst/smoke.sh "dist/moq-gst-v${VERSION}-${TARGET}/lib/gstreamer-1.0"
 
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -116,7 +108,7 @@ jobs:
             rpm-arch: aarch64
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -156,7 +148,7 @@ jobs:
         # libgobject-2.0.so.
         env:
           PKG_CONFIG_ALLOW_SYSTEM_LIBS: "1"
-        run: cargo zigbuild --release --target ${{ matrix.target }}.2.34 -p moq-gst
+        run: cargo zigbuild --locked --release --target ${{ matrix.target }}.2.34 -p moq-gst
 
       - name: Package .deb
         shell: bash
@@ -168,10 +160,7 @@ jobs:
           PLUGIN_DIR: /usr/lib/${{ matrix.deb-multiarch }}/gstreamer-1.0
         run: |
           mkdir -p dist
-          # shellcheck disable=SC2016  # envsubst varlist must be single-quoted
-          envsubst '$VERSION $ARCH $PKG_NAME $PLUGIN_PATH $PLUGIN_DIR' \
-            < packaging/moq-gst/nfpm.yaml > /tmp/nfpm.yaml
-          nfpm pkg --packager deb --config /tmp/nfpm.yaml --target dist/
+          rs/scripts/package-nfpm.sh packaging/moq-gst/nfpm.yaml deb dist/
 
       - name: Package .rpm
         shell: bash
@@ -183,10 +172,7 @@ jobs:
           PLUGIN_DIR: /usr/lib64/gstreamer-1.0
         run: |
           mkdir -p dist
-          # shellcheck disable=SC2016  # envsubst varlist must be single-quoted
-          envsubst '$VERSION $ARCH $PKG_NAME $PLUGIN_PATH $PLUGIN_DIR' \
-            < packaging/moq-gst/nfpm.yaml > /tmp/nfpm.yaml
-          nfpm pkg --packager rpm --config /tmp/nfpm.yaml --target dist/
+          rs/scripts/package-nfpm.sh packaging/moq-gst/nfpm.yaml rpm dist/
 
       - name: Upload artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -197,13 +183,14 @@ jobs:
   release:
     name: Release
     needs: [build, package]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: write
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false

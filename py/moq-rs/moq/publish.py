@@ -21,9 +21,23 @@ from moq_ffi import (
     MoqTrackDynamic,
     MoqTrackProducer,
     MoqTrackRequest,
+    MoqVideoProducer,
 )
 
-from .types import AudioEncoderInput, AudioEncoderOutput, AudioFrame, Frame, Route, Subscription, TrackInfo, VideoHint
+from .types import (
+    AudioEncoderInput,
+    AudioEncoderOutput,
+    AudioFrame,
+    Frame,
+    Route,
+    Subscription,
+    TrackInfo,
+    VideoEncoderInput,
+    VideoEncoderOutput,
+    VideoFrame,
+    VideoHint,
+    VideoProperties,
+)
 
 if TYPE_CHECKING:
     from .subscribe import BroadcastConsumer, GroupConsumer, TrackConsumer
@@ -34,7 +48,11 @@ def _media_init(format: str, init: bytes, video: VideoHint | None) -> MoqInit:
 
 
 class MediaProducer:
-    """Wraps MoqMediaProducer with a cleaner interface."""
+    """Publish encoded media frames on a single track, one payload at a time.
+
+    Built via :meth:`BroadcastProducer.publish_media`. Push each encoded frame
+    with :meth:`write_frame`, then :meth:`finish` when the stream ends.
+    """
 
     def __init__(self, inner: MoqMediaProducer) -> None:
         self._inner = inner
@@ -53,9 +71,11 @@ class MediaProducer:
         await self._inner.unused()
 
     def write_frame(self, payload: bytes, timestamp_us: int = 0) -> None:
+        """Write one encoded frame with a presentation timestamp in microseconds."""
         self._inner.write_frame(Frame(payload=payload, timestamp_us=timestamp_us))
 
     def finish(self) -> None:
+        """Finish publishing and flush a clean end to subscribers."""
         self._inner.finish()
 
 
@@ -76,6 +96,7 @@ class MediaStreamProducer:
         self._inner.write(payload)
 
     def finish(self) -> None:
+        """Finish publishing and flush a clean end to subscribers."""
         self._inner.finish()
 
 
@@ -101,6 +122,7 @@ class GroupProducer:
         self._inner.write_frame(Frame(payload=payload, timestamp_us=timestamp_us))
 
     def finish(self) -> None:
+        """Close this group cleanly, marking it complete for subscribers."""
         self._inner.finish()
 
     def abort(self, error_code: int) -> None:
@@ -168,6 +190,7 @@ class TrackProducer:
         self._inner.abort(error_code)
 
     def finish(self) -> None:
+        """Finish publishing and flush a clean end to subscribers."""
         self._inner.finish()
 
     def finish_at(self, final_sequence: int) -> None:
@@ -303,12 +326,84 @@ class AudioProducer:
     def __init__(self, inner: MoqAudioProducer) -> None:
         self._inner = inner
 
+    @property
+    def name(self) -> str:
+        """The audio track name."""
+        return self._inner.name()
+
+    async def used(self) -> None:
+        """Wait until this audio track has at least one active subscriber."""
+        await self._inner.used()
+
+    async def unused(self) -> None:
+        """Wait until this audio track has no active subscribers."""
+        await self._inner.unused()
+
+    def reset_epoch(self) -> None:
+        """Re-anchor the timeline to the next frame after an idle gap."""
+        self._inner.reset_epoch()
+
     def write(self, frame: AudioFrame) -> None:
         """Push one frame of PCM in the configured input format."""
         self._inner.write(frame)
 
     def finish(self) -> None:
         """Flush any pending samples and finalize the track."""
+        self._inner.finish()
+
+
+class VideoProducer:
+    """Publish raw pictures and let a native encoder compress them on the way out.
+
+    Built via :meth:`BroadcastProducer.publish_video`. Pixel format,
+    resolution, and framerate are fixed at construction; each
+    :meth:`write` call passes only pixels and a presentation timestamp.
+    """
+
+    def __init__(self, inner: MoqVideoProducer) -> None:
+        self._inner = inner
+
+    @property
+    def name(self) -> str:
+        """The video track name."""
+        return self._inner.name()
+
+    async def used(self) -> None:
+        """Wait until this video track has at least one active subscriber."""
+        await self._inner.used()
+
+    async def unused(self) -> None:
+        """Wait until this video track has no active subscribers."""
+        await self._inner.unused()
+
+    def write(self, frame: VideoFrame) -> None:
+        """Encode and publish one frame in the configured input format.
+
+        A hardware encoder pipelines, so a call that puts nothing on the wire
+        is normal rather than an error.
+        """
+        self._inner.write(frame)
+
+    def cut(self) -> None:
+        """Start a new group at the next written frame.
+
+        Optional: the encoder keyframes every ``gop`` frames on its own, and
+        each of those cuts a group, so a subscriber can always join without
+        this. Reach for it only to place the boundaries yourself.
+        """
+        self._inner.cut()
+
+    def set_bitrate(self, bitrate: int) -> None:
+        """Retune the live encoder, in bits per second.
+
+        Cheap enough to drive from a congestion controller: no keyframe is
+        forced. Raises if this backend cannot retune while running. That is
+        not fatal: the encoder keeps its current rate.
+        """
+        self._inner.set_bitrate(bitrate)
+
+    def finish(self) -> None:
+        """Flush any frames the codec is holding and finalize the track."""
         self._inner.finish()
 
 
@@ -328,9 +423,11 @@ class BroadcastDynamic:
         return await self.requested_track()
 
     async def requested_track(self) -> TrackRequest:
+        """Await the next track a subscriber requested but that isn't published yet."""
         return TrackRequest(await self._inner.requested_track())
 
     def cancel(self) -> None:
+        """Stop accepting track requests and release the underlying handle."""
         self._inner.cancel()
 
 
@@ -374,6 +471,10 @@ class BroadcastProducer:
         """
         self._inner.set_announce(announce)
 
+    def set_video_properties(self, properties: VideoProperties) -> None:
+        """Replace the catalog properties shared by every video rendition."""
+        self._inner.set_video_properties(properties)
+
     def publish_media(
         self,
         format: str,
@@ -414,6 +515,20 @@ class BroadcastProducer:
     ) -> AudioProducer:
         """Publish a raw-audio track with an in-process Opus encoder."""
         return AudioProducer(self._inner.publish_audio(name, input, output))
+
+    def publish_video(
+        self,
+        input: VideoEncoderInput,
+        output: VideoEncoderOutput,
+    ) -> VideoProducer:
+        """Publish a raw-video track with an in-process H.264/H.265 encoder.
+
+        Set ``output.track`` to choose the track name; otherwise one is derived
+        from the codec (``.avc3`` / ``.hev1``). The catalog rendition is
+        published immediately so subscribers can discover it before the first
+        frame exists.
+        """
+        return VideoProducer(self._inner.publish_video(input, output))
 
     def publish_track(self, name: str, info: TrackInfo | None = None) -> TrackProducer:
         """Create a track. Send any bytes, no codec validation. ``info`` sets track
@@ -475,4 +590,5 @@ class BroadcastProducer:
         return BroadcastConsumer(self._inner.consume())
 
     def finish(self) -> None:
+        """Finish the broadcast, closing its tracks and unpublishing it."""
         self._inner.finish()

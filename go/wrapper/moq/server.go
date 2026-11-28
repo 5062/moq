@@ -14,8 +14,11 @@ type Transport string
 // Known transports reported by Request.Transport. Future native versions may
 // report values not listed here, so treat Transport as an open set.
 const (
-	TransportQUIC      Transport = "quic"
-	TransportIroh      Transport = "iroh"
+	// TransportQUIC is a session that arrived over native QUIC.
+	TransportQUIC Transport = "quic"
+	// TransportIroh is a session that arrived over an Iroh peer-to-peer connection.
+	TransportIroh Transport = "iroh"
+	// TransportWebSocket is a session that arrived over the WebSocket fallback transport.
 	TransportWebSocket Transport = "websocket"
 )
 
@@ -28,6 +31,16 @@ type Request struct {
 // URL is the requested URL, if any.
 func (r *Request) URL() *string {
 	return r.inner.Url()
+}
+
+// Path is the query-free request path, or an empty string for the root/missing path.
+func (r *Request) Path() string {
+	return r.inner.Path()
+}
+
+// Query is the encoded request query without "?"; it may contain credentials.
+func (r *Request) Query() *string {
+	return r.inner.Query()
 }
 
 // Transport is the wire transport the request arrived over, e.g. TransportQUIC.
@@ -244,7 +257,7 @@ func (s *Server) Requests(ctx context.Context) iter.Seq2[*Request, error] {
 //	    if err != nil {
 //	        return err
 //	    }
-//	    if url := req.URL(); url != nil && strings.Contains(*url, "/admin") {
+//	    if req.Path() == "/admin" {
 //	        _ = req.Reject(ctx, 403)
 //	        continue
 //	    }

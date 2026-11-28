@@ -17,6 +17,8 @@ export interface ConsumerProps {
 interface Group {
 	consumer: Moq.Group.Consumer;
 	frames: Frame[]; // decode order
+	empty: boolean; // no wire frame was published, which declares a discontinuity
+	start?: Time.Micro; // First decoded timestamp, retained after delivery for epoch classification
 	latest?: Time.Micro; // The timestamp of the latest known frame
 	end?: Time.Micro; // The furthest presentation point so far, i.e. max(timestamp + duration)
 	done?: boolean; // Set when #runGroup finishes reading all frames
@@ -58,20 +60,53 @@ class Reset {
 }
 
 /**
- * Live state for detecting timeline rewinds and classifying out-of-order groups.
+ * Live state for declared discontinuities and detected timeline rewinds.
  *
  * A publisher reneges its buffered tail by rewinding timestamps while group sequence keeps
  * climbing (e.g. a voice agent interrupted mid-utterance). We track the live edge to spot the
- * jump, a {@link Reset} boundary to classify out-of-order groups across it, and a counter that
- * downstream consumers watch to flush their own queues.
+ * jump and a {@link Reset} boundary to classify out-of-order groups across it. The counter also
+ * advances when delivery reaches an explicit empty-group discontinuity.
  */
 class Rewind {
 	/** The live edge of playback: max delivered timestamp and the group that carried it. */
 	liveEdge?: { group: number; timestamp: Time.Micro };
 	/** The active rewind boundary, if any. */
 	boundary?: Reset;
-	/** Increments on every rewind; downstream consumers flush their queues when it changes. */
+	/** Increments on every declared discontinuity or rewind. */
 	discontinuity = 0;
+}
+
+// Two adjacent groups are treated as timeline-contiguous when the next group's first PTS is within
+// this slack of the current group's end. Per-sample durations and base-decode-times are each rounded
+// to microseconds independently, so a genuinely contiguous boundary can be off by ~1µs (seen on 48kHz
+// audio). A real missing group spans ~one group duration (orders of magnitude larger), so 1ms cleanly
+// separates rounding noise from an actual gap.
+const CONTIGUITY_TOLERANCE = Moq.Time.Micro.fromMilli(1 as Time.Milli);
+
+/**
+ * True when `nextStart` continues the timeline that ends at `end`: it lands at or before `end`,
+ * within CONTIGUITY_TOLERANCE to absorb the µs rounding of independently-rounded per-sample
+ * durations and base-decode-times. Undefined on either side means continuity can't be proven.
+ *
+ * The bound is one-sided (upper only) by design: a next start at or before `end` continues the
+ * timeline, a start past `end` beyond the tolerance is a gap. A start well before `end` (a backward
+ * jump) is a rewind, handled by Rewind / #checkReset, not here.
+ */
+function ptsContiguous(end: Time.Micro | undefined, nextStart: Time.Micro | undefined): boolean {
+	return end !== undefined && nextStart !== undefined && nextStart <= Moq.Time.Micro.add(end, CONTIGUITY_TOLERANCE);
+}
+
+/**
+ * True when `next` continues `prev`'s presentation timeline, i.e. nothing is missing between them.
+ * Either its sequence is the very next one, which is the only proof available for containers that
+ * carry no per-frame duration (Legacy), or the PTS timeline is unbroken across the boundary, which
+ * is what non-sequential group numbering (e.g. DTS-derived ids) needs.
+ */
+function continues(prev: Group, next: Group | undefined): next is Group {
+	if (next === undefined) return false;
+	return (
+		next.consumer.sequence === prev.consumer.sequence + 1 || ptsContiguous(prev.end, next.frames.at(0)?.timestamp)
+	);
 }
 
 /** Reads frames from a MoQ track in order, buffering groups and skipping slow ones to meet the latency target. */
@@ -81,6 +116,19 @@ export class Consumer {
 	#latency: Getter<Time.Milli>;
 	#groups: Group[] = [];
 	#active?: number; // the active group sequence number
+	// Presentation end (max PTS + duration) of the group we most recently advanced past, so next()'s
+	// promotion guard can tell a timeline-continuous next group from one sitting after a gap.
+	// Maintained only via #recordPresented; see its comment for the invariant.
+	#presentedEnd?: Time.Micro;
+	// Group of the last frame next() returned, so it can report whether the following result
+	// continues that frame's timeline. Undefined until the first delivery and after a rewind.
+	#deliveredGroup?: number;
+	// Set whenever the consumer throws content away: a slow group skipped to meet the latency
+	// target, a group truncated by a decode error, a reneged straggler, a rewind. Reported (and
+	// cleared) on the first frame delivered from the next group, which is where the missing span
+	// sits. Only the consumer can know this, which is why next() reports it instead of leaving
+	// callers to guess from group numbers.
+	#gap = false;
 	#rewind = new Rewind(); // live edge + active boundary + discontinuity count
 
 	// Wake up the consumer when a new frame is available.
@@ -142,6 +190,7 @@ export class Consumer {
 			const group: Group = {
 				consumer,
 				frames: [],
+				empty: true,
 			};
 
 			// Insert into #groups based on the group sequence number (ascending).
@@ -161,21 +210,29 @@ export class Consumer {
 			for (;;) {
 				const next = await group.consumer.readFrame();
 				if (!next) break;
+				group.empty = false;
 
 				const decoded = this.#format.decode(next.payload);
 
 				for (const sample of decoded) {
+					const marker = this.#format.end?.(sample) !== undefined;
 					const frame: Frame = {
 						payload: sample.payload,
 						timestamp: sample.timestamp,
 						// Protocol invariant: groups always start at a keyframe.
 						// For index 0, we enforce this regardless of what the format reports.
 						// For index > 0, we trust the format's keyframe detection.
-						keyframe: index === 0 ? true : sample.keyframe,
+						keyframe: !marker && index === 0 ? true : sample.keyframe,
+						// Carry the container's per-sample duration through so group.end is the real
+						// presentation end (ts + duration), not just the last frame's ts. This is what
+						// makes the PTS-contiguity check (next.firstPTS <= group.end) work; without it a
+						// contiguous next group looks one frame past the end. Undefined for Legacy (no duration).
+						duration: sample.duration,
 					};
 
-					index++;
+					if (!marker) index++;
 
+					group.start ??= frame.timestamp;
 					group.frames.push(frame);
 
 					if (group.latest === undefined || frame.timestamp > group.latest) {
@@ -189,22 +246,37 @@ export class Consumer {
 
 					this.#updateBuffered();
 
-					if (group.consumer.sequence === this.#active) {
-						this.#notify?.();
-						this.#notify = undefined;
-					} else {
-						// Newer group: resolve it against an active reset (dropping a reneged
-						// straggler), else detect a new rewind, then check latency.
-						if (this.#classifyStale(group)) return;
-						this.#checkReset(group);
+					// Resolve the group against an active reset (dropping a reneged straggler),
+					// else detect a new rewind. Both run for the active sequence too: the cursor
+					// advances past a finished group before its successor arrives, so the group
+					// that rewinds is routinely the active one.
+					if (this.#classifyStale(group)) return;
+					this.#checkReset(group);
+
+					let skipped = false;
+					if (group.consumer.sequence !== this.#active) {
+						// A non-active group can also be too slow to wait for. This runs even when
+						// the group is the delivery head, because that is exactly the stalled case
+						// (#active sits below every buffered group) where the latency budget is
+						// what eventually breaks the stall.
 						this.#checkLatency();
 
 						// A newer group reaching back to where the stalled active group has
 						// already presented means we can advance now instead of waiting.
-						if (this.#tryDurationSkip()) {
-							this.#notify?.();
-							this.#notify = undefined;
-						}
+						skipped = this.#tryDurationSkip();
+					}
+
+					// Wake next() for the current delivery head so its frames surface as they
+					// arrive. Gating only on `=== #active` assumed +1 group numbering: with
+					// non-sequential group ids (large jumps between groups) #active lags one group
+					// behind as a stale `+1` phantom, so the real head never matched and its whole
+					// group was held until completion, then flushed in a burst. The earliest
+					// buffered group is the delivery head regardless of id scheme; next()'s
+					// promotion guard advances #active to it. Works for sequential and
+					// non-sequential ids alike.
+					if (skipped || group.consumer.sequence === this.#active || group === this.#groups[0]) {
+						this.#notify?.();
+						this.#notify = undefined;
 					}
 				}
 			}
@@ -212,12 +284,24 @@ export class Consumer {
 			// Stop reading the group but keep already-decoded frames.
 			// A decode error or stream RESET truncates the tail of the GoP;
 			// frames decoded before the error are still valid and playable.
+			// The tail is gone though, so the next group does not continue this one.
+			this.#gap = true;
 		} finally {
 			group.done = true;
 
 			if (group.consumer.sequence === this.#active) {
-				// Advance to the next group.
-				this.#active += 1;
+				this.#recordPresented(group);
+
+				// Advance to the next buffered group's actual sequence, but ONLY if it continues this
+				// group's timeline. Some encoders number groups non-sequentially with large gaps (not
+				// +1), so a bare `+= 1` would point #active at a nonexistent sequence and stall next()
+				// until #checkLatency skipped it -- every group through the skip path, i.e. constant
+				// stutter. A real PTS gap is different: an intermediate group may still be in transit,
+				// so fall back to +1 there (next()'s promotion guard fixes it up once a continuous
+				// group arrives) and let #checkLatency / #tryDurationSkip skip the gap only once
+				// latency or duration coverage proves it too old.
+				const next = this.#groups[this.#groups.indexOf(group) + 1];
+				this.#active = continues(group, next) ? next.consumer.sequence : group.consumer.sequence + 1;
 			}
 
 			// Recompute buffered ranges now that this group is done,
@@ -233,6 +317,26 @@ export class Consumer {
 		}
 	}
 
+	// Record where a group's content ends as the cursor advances past it. next()'s promotion guard
+	// compares the following group's first PTS against this to tell an unbroken timeline from a real
+	// gap, so EVERY site that moves #active past a group must call this; a site that forgets leaves a
+	// stale end behind and silently blocks the next contiguous group forever. A group with no frames
+	// (empty, or errored before the first one) says nothing about the timeline, so it leaves the last
+	// known end in place rather than wiping it.
+	#recordPresented(group: Group): void {
+		if (group.end !== undefined) this.#presentedEnd = group.end;
+	}
+
+	// Whether delivering from group `sequence` continues the timeline of the last frame returned.
+	// Frames within a group are consecutive by protocol, so only a group boundary can break it, and
+	// there it comes down to whether anything was dropped in between. Deliberately not derived from
+	// group numbers: they need not be sequential, so adjacency neither proves continuity nor catches
+	// a group the latency check truncated on the way past.
+	#continuesDelivery(sequence: number): boolean {
+		if (this.#deliveredGroup === undefined) return false;
+		return sequence === this.#deliveredGroup || !this.#gap;
+	}
+
 	#checkLatency() {
 		if (this.#active === undefined) return;
 
@@ -243,6 +347,8 @@ export class Consumer {
 		// group, the latency span proves the missing content is too old to wait for.
 		while (this.#groups.length >= 2) {
 			const threshold = Moq.Time.Micro.fromMilli(this.#latency.peek());
+			const first = this.#groups[0];
+			if (first.empty && !first.consumer.done) break;
 
 			// Check the difference between the earliest and latest known frames.
 			let min: number | undefined;
@@ -261,16 +367,17 @@ export class Consumer {
 			const latency = max - min;
 			if (latency <= threshold) break;
 
-			const first = this.#groups.shift();
-			if (!first) break;
+			this.#groups.shift();
 			this.#active = this.#groups[0]?.consumer.sequence;
 			console.warn(
 				`skipping slow group: track=${this.#track.name} ${first.consumer.sequence} -> ${this.#active}`,
 			);
 
+			if (first.empty) this.#markDiscontinuity();
 			first.consumer.close();
 			first.frames.length = 0;
 			skipped = true;
+			this.#gap = true;
 		}
 
 		if (skipped) {
@@ -299,6 +406,7 @@ export class Consumer {
 
 		this.#groups.shift();
 		console.warn(`skipping covered group: ${active.consumer.sequence} -> ${next.consumer.sequence}`);
+		this.#recordPresented(active);
 		this.#active = next.consumer.sequence;
 
 		active.consumer.close();
@@ -319,10 +427,14 @@ export class Consumer {
 		const live = this.#rewind.liveEdge;
 		if (live === undefined) return;
 
-		// Only a group newer than the active one can rewind the timeline.
-		if (group.consumer.sequence <= this.#active) return;
+		// Only a group newer than the one that supplied the live edge can rewind the timeline.
+		// The cursor is not the bound: it advances past a finished group before the successor
+		// arrives, so a rewind at the cursor is the common case rather than an impossible one.
+		// Ruling out the live edge's own group is what keeps B-frame reordering inside it
+		// continuous, and it matches the prevMax the Reset below is built from.
+		if (group.consumer.sequence <= live.group) return;
 
-		const start = group.frames.at(0)?.timestamp;
+		const start = group.start;
 		if (start === undefined) return;
 
 		// A rewind is the timestamp going strictly backwards past the live edge. Anything at
@@ -332,12 +444,13 @@ export class Consumer {
 		const reset = new Reset(live.group, group.consumer.sequence, start);
 		this.#rewind.boundary = reset;
 		this.#rewind.discontinuity++;
+		this.#gap = true;
 
 		// Drop buffered groups the boundary can already prove stale; keep ambiguous ones.
 		this.#groups = this.#groups.filter((g) => {
 			const verdict = reset.bySequence(g.consumer.sequence);
-			const first = g.frames.at(0);
-			const stale = verdict ?? (first !== undefined && reset.isStale(g.consumer.sequence, first.timestamp));
+			const start = g.start;
+			const stale = verdict ?? (start !== undefined && reset.isStale(g.consumer.sequence, start));
 			if (stale) {
 				g.consumer.close();
 				g.frames.length = 0;
@@ -352,6 +465,14 @@ export class Consumer {
 		// Resume from the earliest survivor; if none, from the rewound group. Anchor the live
 		// edge at the rewind point (delivered), not group.latest (buffered ahead of playback).
 		this.#active = this.#groups[0]?.consumer.sequence ?? reset.group;
+		// Clear the presented-timeline end. After a rewind the old value is a stale, higher timeline
+		// end; since the promotion guard's contiguity check is upper-bound only (see ptsContiguous), a
+		// new higher-sequence group with a low post-rewind PTS would otherwise look contiguous and be
+		// promoted across the discontinuity. Undefined means "unknown", so the guard waits until the
+		// resumed group's end is recomputed as it delivers.
+		this.#presentedEnd = undefined;
+		// Nothing on the new timeline has been delivered yet, so the next frame continues nothing.
+		this.#deliveredGroup = undefined;
 		this.#rewind.liveEdge = { group: reset.group, timestamp: start };
 		this.#updateBuffered();
 
@@ -366,13 +487,27 @@ export class Consumer {
 		const reset = this.#rewind.boundary;
 		if (!reset) return false;
 
-		const first = group.frames.at(0);
-		if (first === undefined) return false;
-		if (!reset.isStale(group.consumer.sequence, first.timestamp)) return false;
+		const start = group.start;
+		if (start === undefined) return false;
+		if (!reset.isStale(group.consumer.sequence, start)) return false;
 
 		this.#groups = this.#groups.filter((g) => g !== group);
 		group.consumer.close();
 		group.frames.length = 0;
+		this.#gap = true;
+
+		// A reset resumes from the earliest survivor, which may still be ambiguous, so the cursor
+		// can be sitting on the group just dropped. Move it here rather than leaving #runGroup's
+		// finally block to do it: that path would call #recordPresented and adopt this group's
+		// old-epoch end as the presented timeline, which is exactly the stale value the reset
+		// cleared. Survivors below still deliver first, since delivery only needs the head at or
+		// below the cursor.
+		if (group.consumer.sequence === this.#active) {
+			this.#active =
+				this.#groups.find((g) => g.consumer.sequence > group.consumer.sequence)?.consumer.sequence ??
+				group.consumer.sequence + 1;
+		}
+
 		this.#updateBuffered();
 		return true;
 	}
@@ -383,25 +518,67 @@ export class Consumer {
 	// rewind would be missed. Highest sequence first, mirroring the Rust scan: the first rewound
 	// group becomes the boundary, and #checkReset's own guards make the rest no-ops.
 	#checkBufferedReset(): void {
-		if (this.#active === undefined || this.#rewind.liveEdge === undefined) return;
+		const live = this.#rewind.liveEdge;
+		if (this.#active === undefined || live === undefined) return;
 		for (const group of [...this.#groups].reverse()) {
-			if (group.consumer.sequence <= this.#active) break;
+			if (group.consumer.sequence <= live.group) break;
 			this.#checkReset(group);
 		}
 	}
 
 	/**
 	 * Returns the next frame in order along with its group number and the current
-	 * {@link discontinuity} count, awaiting one if needed. A `frame` of undefined signals the
-	 * end of that group; the overall result is undefined once closed. When `discontinuity`
-	 * jumps relative to the previous call, the publisher rewound the timeline: flush any
-	 * downstream decoder or render buffers before playing this frame.
+	 * {@link discontinuity} count, awaiting one if needed. A `frame` of undefined signals either
+	 * the end of that group or, when `end` is present, an exclusive media endpoint carried by a
+	 * legacy marker. The overall result is undefined once closed. When `discontinuity`
+	 * jumps relative to the previous call, the publisher declared a break or rewound the
+	 * timeline: reset codec state and flush downstream render buffers before playing this frame.
+	 *
+	 * `continuous` is true when this result picks up exactly where the previous frame left off, so
+	 * the span between them can be treated as delivered. It is false on the first frame, after a
+	 * rewind, and whenever the consumer threw content away to keep up: a slow group skipped for the
+	 * latency target, a group truncated by a decode error, a reneged straggler. Use it rather than
+	 * comparing group numbers, which are not required to be sequential: adjacency neither proves
+	 * the timeline is unbroken nor catches a group dropped on the way past.
+	 *
+	 * It reports what this consumer dropped plus empty-group discontinuities the publisher declared.
+	 * An unmarked forward timestamp jump still reads as continuous because nothing on the wire says
+	 * the missing span will never arrive.
 	 */
-	async next(): Promise<{ frame: Frame | undefined; group: number; discontinuity: number } | undefined> {
+	async next(): Promise<
+		| {
+				frame: Frame | undefined;
+				group: number;
+				discontinuity: number;
+				continuous: boolean;
+				end?: Time.Micro;
+		  }
+		| undefined
+	> {
 		for (;;) {
 			// A group may have buffered a rewind while the live edge was still behind it; catch it
 			// now that delivery has advanced the edge.
 			this.#checkBufferedReset();
+
+			// If #active points below all buffered groups -- e.g. the finally block's `+ 1`
+			// fallback fired because no later group was buffered yet, and the real (large-gap,
+			// non-sequential) next group has since arrived -- promote #active to the first real
+			// group so delivery resumes instead of stalling on a nonexistent sequence.
+			// Promote #active to the first buffered group when it continues the timeline we left off at,
+			// or when a completed empty group declares a boundary that makes the earlier gap irrelevant.
+			// Otherwise a real gap sits before it and an in-transit group may still arrive, so wait.
+			// #checkLatency skips the gap once the buffered span exceeds the latency budget, and
+			// #tryDurationSkip once the duration covers it.
+			if (this.#active !== undefined && this.#groups.length > 0) {
+				const head = this.#groups[0];
+				if (
+					head.consumer.sequence > this.#active &&
+					((head.empty && head.consumer.done) ||
+						ptsContiguous(this.#presentedEnd, head.frames.at(0)?.timestamp))
+				) {
+					this.#active = head.consumer.sequence;
+				}
+			}
 
 			if (
 				this.#groups.length > 0 &&
@@ -411,6 +588,21 @@ export class Consumer {
 				const frame = this.#groups[0].frames.shift();
 				if (frame) {
 					const seq = this.#groups[0].consumer.sequence;
+					const continuous = this.#continuesDelivery(seq);
+					const end = this.#format.end?.(frame);
+					if (end !== undefined) {
+						this.#updateBuffered();
+						return {
+							frame: undefined,
+							group: seq,
+							discontinuity: this.#rewind.discontinuity,
+							continuous,
+							end,
+						};
+					}
+					if (seq !== this.#deliveredGroup) this.#gap = false;
+					this.#deliveredGroup = seq;
+
 					// Track the live edge (max timestamp + its group) so a later backwards jump
 					// is detectable and the old epoch's tail is anchored.
 					const live = this.#rewind.liveEdge;
@@ -418,7 +610,7 @@ export class Consumer {
 						this.#rewind.liveEdge = { group: seq, timestamp: frame.timestamp };
 					}
 					this.#updateBuffered();
-					return { frame, group: seq, discontinuity: this.#rewind.discontinuity };
+					return { frame, group: seq, discontinuity: this.#rewind.discontinuity, continuous };
 				}
 
 				// Check if the group is done and then remove it.
@@ -428,16 +620,26 @@ export class Consumer {
 				// #active reached this group (e.g. after a latency skip).
 				if (this.#active > this.#groups[0].consumer.sequence || this.#groups[0].done) {
 					if (this.#groups[0].consumer.sequence === this.#active) {
+						// The cursor moves past this group here rather than in #runGroup's finally
+						// block whenever the group finished before it became active, so this is the
+						// site that has to record its presentation end. Advance by +1 and let the
+						// promotion guard above resolve the real successor on the next iteration.
+						this.#recordPresented(this.#groups[0]);
 						this.#active += 1;
 					}
 
 					const group = this.#groups.shift();
 					if (group) {
+						const seq = group.consumer.sequence;
+						if (group.empty) this.#markDiscontinuity();
 						this.#updateBuffered();
 						return {
 							frame: undefined,
-							group: group.consumer.sequence,
+							group: seq,
 							discontinuity: this.#rewind.discontinuity,
+							// A marker carries no content of its own, so this just reports whether
+							// the group it closes was itself reached without a gap.
+							continuous: this.#continuesDelivery(seq),
 						};
 					}
 				}
@@ -469,6 +671,17 @@ export class Consumer {
 		}
 	}
 
+	// An empty group is an ordered codec boundary. Unlike a detected rewind it needs no
+	// stale-group classification, because delivery has already reached the marker in sequence.
+	#markDiscontinuity(): void {
+		this.#rewind.discontinuity++;
+		this.#rewind.liveEdge = undefined;
+		this.#rewind.boundary = undefined;
+		this.#presentedEnd = undefined;
+		this.#deliveredGroup = undefined;
+		this.#gap = true;
+	}
+
 	#updateBuffered(): void {
 		const ranges: BufferedRanges = [];
 
@@ -496,9 +709,9 @@ export class Consumer {
 	}
 
 	/**
-	 * A counter that increments each time the consumer detects a timeline rewind and drops the
-	 * reneged buffer. Also surfaced per-read via {@link next}; downstream consumers flush their
-	 * decoder and render buffers when it changes.
+	 * A counter that increments at each declared discontinuity or detected timeline rewind.
+	 * Also surfaced per-read via {@link next}; downstream consumers reset codec state and flush
+	 * render buffers when it changes.
 	 */
 	get discontinuity(): number {
 		return this.#rewind.discontinuity;

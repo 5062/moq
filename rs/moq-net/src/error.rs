@@ -76,7 +76,8 @@ pub enum Error {
 	#[error("protocol violation")]
 	ProtocolViolation,
 
-	/// The peer's token does not grant the requested path or operation.
+	/// The requested path or operation is not granted, either by the peer's token
+	/// or by the scope of the handle it was requested through.
 	#[error("unauthorized")]
 	Unauthorized,
 
@@ -130,15 +131,22 @@ pub enum Error {
 	#[error("frame timestamp doesn't match track timescale")]
 	TimestampMismatch,
 
-	/// The group was evicted from the cache under memory pressure (see
-	/// [`cache::Pool`](crate::cache::Pool)). Unlike [`Self::Old`], the group was
-	/// still within the publisher's window; it can be re-fetched.
+	/// The group was evicted by its own track to pay eviction debt under memory
+	/// pressure (see [`cache::Pool`](crate::cache::Pool)). Unlike [`Self::Old`],
+	/// the group was still within the publisher's window; it can be re-fetched.
 	#[error("evicted")]
 	Evicted,
 
 	/// A remote error received via a stream/session reset code.
 	#[error("remote error: code={0}")]
 	Remote(u32),
+	/// A whole-frame write was refused because a frame is already open on the group.
+	///
+	/// A [`crate::group::Producer`] streaming a frame with `create_frame` blocks the
+	/// whole-frame writes on every clone of that producer until it finishes, since
+	/// appending around it would reorder the group.
+	#[error("frame already open")]
+	FrameOpen,
 }
 
 impl Error {
@@ -173,6 +181,8 @@ impl Error {
 			Self::TimestampMismatch => 29,
 			Self::Unroutable => 30,
 			Self::Evicted => 31,
+			// 22 was unused in the 0-31 library range.
+			Self::FrameOpen => 22,
 			Self::App(app) => *app as u32 + 64,
 			Self::Remote(code) => *code,
 		}
@@ -180,8 +190,13 @@ impl Error {
 
 	/// Convert a transport error into an [Error], decoding stream reset codes.
 	pub fn from_transport(err: impl web_transport_trait::Error) -> Self {
-		if let Some(code) = err.stream_error() {
-			return Self::Remote(code);
+		match err.stream_error() {
+			// Code 0 is what [`Self::Cancel`] encodes to, and what a plain stream
+			// drop sends: the peer is done with the stream, not failing. Decoding it
+			// back keeps a routine unsubscribe out of the error paths.
+			Some(0) => return Self::Cancel,
+			Some(code) => return Self::Remote(code),
+			None => {}
 		}
 
 		Self::Transport(err.to_string())

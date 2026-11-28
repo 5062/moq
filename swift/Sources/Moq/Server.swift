@@ -4,6 +4,7 @@ import MoqFFI
 public final class Server: Sendable {
     let ffi: MoqServer
 
+    /// Create a server with default settings, ready to configure and `listen()`.
     public init() {
         ffi = MoqServer()
     }
@@ -75,6 +76,16 @@ public final class Request: Sendable {
     /// The URL provided by the client, if any.
     public var url: String? {
         ffi.url()
+    }
+
+    /// The query-free request path, or an empty string for the root/missing path.
+    public var path: String {
+        ffi.path()
+    }
+
+    /// The encoded request query without `?`; it may contain credentials.
+    public var query: String? {
+        ffi.query()
     }
 
     /// The transport type, e.g. `"quic"`, `"iroh"`, or `"websocket"`.

@@ -6,6 +6,8 @@
 #include <util/dstr.h>
 
 #include <atomic>
+#include <climits>
+#include <memory>
 #include <string>
 #include <errno.h>
 #include <time.h>
@@ -18,10 +20,13 @@ extern "C" {
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/samplefmt.h>
 #include "moq.h"
 }
 
 #include "moq-source.h"
+#include "moq-url.h"
 #include "logger.h"
 
 // Map codec string from moq_video_config to FFmpeg codec ID
@@ -60,6 +65,72 @@ static AVCodecID codec_string_to_id(const char *codec, size_t len)
 	return AV_CODEC_ID_NONE;
 }
 
+// Map an audio codec string from moq_audio_config to an FFmpeg codec ID. Catalog codec strings follow the
+// WebCodecs registry: "mp4a.40.2" (AAC-LC), "mp4a.40.5"/"mp4a.40.29" (HE-AAC v1/v2), "opus".
+static AVCodecID audio_codec_string_to_id(const char *codec, size_t len)
+{
+	if (!codec || len == 0)
+		return AV_CODEC_ID_NONE;
+	if ((len == 3 && strncasecmp(codec, "aac", 3) == 0) ||
+	    (len == 9 && (strncasecmp(codec, "mp4a.40.2", 9) == 0 || strncasecmp(codec, "mp4a.40.5", 9) == 0)) ||
+	    (len == 10 && strncasecmp(codec, "mp4a.40.29", 10) == 0))
+		return AV_CODEC_ID_AAC;
+	if (len == 4 && strncasecmp(codec, "opus", 4) == 0)
+		return AV_CODEC_ID_OPUS;
+	return AV_CODEC_ID_NONE;
+}
+
+// Map an FFmpeg sample format to the OBS audio format OBS ingests directly (obs_source_output_audio
+// converts to the mixer format itself).
+static enum audio_format av_sample_fmt_to_obs(enum AVSampleFormat fmt)
+{
+	switch (fmt) {
+	case AV_SAMPLE_FMT_U8:
+		return AUDIO_FORMAT_U8BIT;
+	case AV_SAMPLE_FMT_S16:
+		return AUDIO_FORMAT_16BIT;
+	case AV_SAMPLE_FMT_S32:
+		return AUDIO_FORMAT_32BIT;
+	case AV_SAMPLE_FMT_FLT:
+		return AUDIO_FORMAT_FLOAT;
+	case AV_SAMPLE_FMT_U8P:
+		return AUDIO_FORMAT_U8BIT_PLANAR;
+	case AV_SAMPLE_FMT_S16P:
+		return AUDIO_FORMAT_16BIT_PLANAR;
+	case AV_SAMPLE_FMT_S32P:
+		return AUDIO_FORMAT_32BIT_PLANAR;
+	case AV_SAMPLE_FMT_FLTP:
+		return AUDIO_FORMAT_FLOAT_PLANAR;
+	default:
+		return AUDIO_FORMAT_UNKNOWN;
+	}
+}
+
+static enum speaker_layout audio_layout_to_speakers(const AVChannelLayout *layout)
+{
+	if (layout->order != AV_CHANNEL_ORDER_NATIVE)
+		return SPEAKERS_UNKNOWN;
+
+	switch (layout->u.mask) {
+	case AV_CH_LAYOUT_MONO:
+		return layout->nb_channels == 1 ? SPEAKERS_MONO : SPEAKERS_UNKNOWN;
+	case AV_CH_LAYOUT_STEREO:
+		return layout->nb_channels == 2 ? SPEAKERS_STEREO : SPEAKERS_UNKNOWN;
+	case AV_CH_LAYOUT_2POINT1:
+		return layout->nb_channels == 3 ? SPEAKERS_2POINT1 : SPEAKERS_UNKNOWN;
+	case AV_CH_LAYOUT_4POINT0:
+		return layout->nb_channels == 4 ? SPEAKERS_4POINT0 : SPEAKERS_UNKNOWN;
+	case AV_CH_LAYOUT_4POINT1:
+		return layout->nb_channels == 5 ? SPEAKERS_4POINT1 : SPEAKERS_UNKNOWN;
+	case AV_CH_LAYOUT_5POINT1_BACK:
+		return layout->nb_channels == 6 ? SPEAKERS_5POINT1 : SPEAKERS_UNKNOWN;
+	case AV_CH_LAYOUT_7POINT1:
+		return layout->nb_channels == 8 ? SPEAKERS_7POINT1 : SPEAKERS_UNKNOWN;
+	default:
+		return SPEAKERS_UNKNOWN;
+	}
+}
+
 struct moq_source {
 	obs_source_t *source;
 
@@ -90,6 +161,18 @@ struct moq_source {
 	int32_t consume;
 	int32_t catalog_handle;
 	int32_t video_track;
+	uint64_t catalog_attempt;
+	uint64_t video_attempt;
+	int32_t audio_track;
+	uint64_t audio_attempt;
+
+	// Audio decoder state (audio rendition 0, when the catalog carries one). Frames arrive encoded
+	// (AAC/Opus) with the broadcast's presentation timestamps; decoded to PCM and handed to OBS as async
+	// audio carrying those timestamps, so OBS aligns them with the async video.
+	AVCodecContext *audio_codec_ctx;
+	uint32_t audio_sample_rate;
+	uint32_t audio_channels;
+	uint64_t audio_frames_output;
 
 	// Decoder state
 	AVCodecContext *codec_ctx;
@@ -142,14 +225,56 @@ struct subscription_ref {
 	subscription_ref &operator=(const subscription_ref &) = delete;
 };
 
-// user_data for a single moq_origin_request. The generation must travel with the
-// request rather than live on ctx: a reconnect can issue a new request while an
-// older one still has a delivery in flight, and a single slot on ctx would let
+// user_data for a single moq_origin_consume_announced. The generation must travel
+// with the request rather than live on ctx: a reconnect can issue a new request while
+// an older one still has a delivery in flight, and a single slot on ctx would let
 // that stale delivery read the new generation and pass the staleness check.
 // Allocated before the request exists and freed by its terminal on_broadcast.
 struct broadcast_request {
 	struct moq_source *ctx;
 	uint32_t gen;
+};
+
+// Identifies one subscription even after a reconnect or catalog update replaces
+// the handle stored on moq_source. The caller keeps the state alive until the
+// registration call returns; the terminal callback owns callback_data.
+struct callback_state {
+	struct moq_source *ctx;
+	uint32_t gen;
+	uint64_t attempt;
+	std::atomic<bool> terminal{false};
+
+	callback_state(struct moq_source *ctx, uint32_t gen, uint64_t attempt) : ctx(ctx), gen(gen), attempt(attempt) {}
+};
+
+struct callback_data {
+	std::shared_ptr<callback_state> state;
+};
+
+struct prepared_decoder {
+	AVCodecContext *codec_ctx = nullptr;
+	AVCodecID codec_id = AV_CODEC_ID_NONE;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	std::string codec;
+
+	~prepared_decoder()
+	{
+		if (codec_ctx)
+			avcodec_free_context(&codec_ctx);
+	}
+};
+
+struct prepared_audio_decoder {
+	AVCodecContext *codec_ctx = nullptr;
+	uint32_t sample_rate = 0;
+	uint32_t channels = 0;
+
+	~prepared_audio_decoder()
+	{
+		if (codec_ctx)
+			avcodec_free_context(&codec_ctx);
+	}
 };
 } // namespace
 
@@ -164,13 +289,24 @@ static void on_session_status(void *user_data, int32_t code);
 static void on_broadcast(void *user_data, int32_t broadcast);
 static void on_catalog(void *user_data, int32_t catalog);
 static void on_video_frame(void *user_data, int32_t frame_id);
+static void on_audio_frame(void *user_data, int32_t frame_id);
 
 // Helper functions
 static void moq_source_reconnect(struct moq_source *ctx);
 static void moq_source_disconnect_locked(struct moq_source *ctx);
 static void moq_source_blank_video(struct moq_source *ctx);
-static bool moq_source_init_decoder(struct moq_source *ctx, const struct moq_video_config *config);
+static std::unique_ptr<prepared_decoder> moq_source_prepare_decoder(const struct moq_video_config *config);
+static void moq_source_install_decoder_locked(struct moq_source *ctx, std::unique_ptr<prepared_decoder> decoder);
 static void moq_source_destroy_decoder_locked(struct moq_source *ctx);
+static void moq_source_clear_video_locked(struct moq_source *ctx);
+static void moq_source_subscribe_video(struct moq_source *ctx, int32_t catalog, uint32_t current_gen);
+static std::unique_ptr<prepared_audio_decoder> moq_source_prepare_audio_decoder(const struct moq_audio_config *config);
+static void moq_source_install_audio_decoder_locked(struct moq_source *ctx,
+						    std::unique_ptr<prepared_audio_decoder> decoder);
+static void moq_source_destroy_audio_decoder_locked(struct moq_source *ctx);
+static void moq_source_clear_audio_locked(struct moq_source *ctx);
+static void moq_source_decode_audio_frame(struct moq_source *ctx, int32_t frame_id);
+static void moq_source_subscribe_audio(struct moq_source *ctx, int32_t catalog, uint32_t current_gen);
 static void moq_source_decode_frame(struct moq_source *ctx, int32_t frame_id);
 
 static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
@@ -195,6 +331,14 @@ static void *moq_source_create(obs_data_t *settings, obs_source_t *source)
 	ctx->consume = -1;
 	ctx->catalog_handle = -1;
 	ctx->video_track = -1;
+	ctx->audio_track = -1;
+	ctx->audio_attempt = 0;
+	ctx->audio_codec_ctx = NULL;
+	ctx->audio_sample_rate = 0;
+	ctx->audio_channels = 0;
+	ctx->audio_frames_output = 0;
+	ctx->catalog_attempt = 0;
+	ctx->video_attempt = 0;
 
 	// Initialize decoder state
 	ctx->codec_ctx = NULL;
@@ -276,31 +420,8 @@ static void moq_source_destroy(void *data)
 	bfree(ctx);
 }
 
-// Relay URLs can embed credentials (userinfo) or a query/path token, and OBS
-// logs are frequently shared for support. Reduce a URL to scheme://host[:port]
-// for logging so secrets never reach persistent logs.
-static std::string redact_url(const char *url)
-{
-	if (!url || !*url)
-		return "(null)";
-
-	std::string s(url);
-	size_t scheme = s.find("://");
-	std::string prefix = (scheme == std::string::npos) ? "" : s.substr(0, scheme + 3);
-	size_t rest = (scheme == std::string::npos) ? 0 : scheme + 3;
-
-	// The authority ends at the first '/', '?' or '#'.
-	size_t auth_end = s.find_first_of("/?#", rest);
-	std::string authority = s.substr(rest, auth_end == std::string::npos ? std::string::npos : auth_end - rest);
-
-	// Drop any userinfo (user:pass@). Use the last '@' so an unescaped '@' in a
-	// password can't leave part of it behind.
-	size_t at = authority.rfind('@');
-	if (at != std::string::npos)
-		authority = authority.substr(at + 1);
-
-	return prefix + authority;
-}
+// Relay URLs can embed credentials (userinfo) or a query/path token; MoQRedactUrl
+// strips those for logging (see moq-url.h).
 
 static void moq_source_update(void *data, obs_data_t *settings)
 {
@@ -332,7 +453,7 @@ static void moq_source_update(void *data, obs_data_t *settings)
 
 	// If settings changed and are valid, reconnect
 	if (settings_changed && valid) {
-		LOG_INFO("Settings changed, reconnecting (url=%s, broadcast=%s)", redact_url(url).c_str(),
+		LOG_INFO("Settings changed, reconnecting (url=%s, broadcast=%s)", MoQRedactUrl(url).c_str(),
 			 broadcast ? broadcast : "(null)");
 		moq_source_reconnect(ctx);
 	} else if (settings_changed && !valid) {
@@ -368,12 +489,19 @@ static void moq_source_start_consume(struct moq_source *ctx, uint32_t expected_g
 // MoQ callback implementations
 static void on_session_status(void *user_data, int32_t code)
 {
-	struct moq_source *ctx = (struct moq_source *)user_data;
+	auto *data = static_cast<callback_data *>(user_data);
+	auto state = data->state;
+	struct moq_source *ctx = state->ctx;
 
 	// Hold this session subscription's reference for the callback's lifetime. A
 	// terminal status (<= 0) means the session task has ended and will not touch
 	// ctx again, so the reference is released when `ref` goes out of scope.
 	subscription_ref ref(ctx, code <= 0);
+	std::unique_ptr<callback_data> owned;
+	if (code <= 0) {
+		state->terminal = true;
+		owned.reset(data);
+	}
 
 	pthread_mutex_lock(&ctx->mutex);
 	if (ctx->shutting_down.load()) {
@@ -382,12 +510,19 @@ static void on_session_status(void *user_data, int32_t code)
 		pthread_mutex_unlock(&ctx->mutex);
 		return;
 	}
-	if (ctx->session < 0) {
+	if (ctx->generation != state->gen) {
+		LOG_DEBUG("Ignoring stale session status callback");
+		pthread_mutex_unlock(&ctx->mutex);
+		return;
+	}
+	uint32_t current_gen = state->gen;
+	if (code <= 0)
+		ctx->session = -1;
+	else if (ctx->origin < 0) {
 		LOG_DEBUG("Ignoring session status callback - already disconnected");
 		pthread_mutex_unlock(&ctx->mutex);
 		return;
 	}
-	uint32_t current_gen = ctx->generation;
 
 	// libmoq status codes (>= 0.3.0):
 	//   > 0 : (re)connected, carrying the connection epoch (1 = first connect,
@@ -424,18 +559,30 @@ static void on_session_status(void *user_data, int32_t code)
 
 static void on_catalog(void *user_data, int32_t catalog)
 {
-	struct moq_source *ctx = (struct moq_source *)user_data;
+	auto *data = static_cast<callback_data *>(user_data);
+	auto state = data->state;
+	struct moq_source *ctx = state->ctx;
 
 	// Hold the catalog subscription's reference for the callback's lifetime;
 	// release it when this is the terminal callback (catalog <= 0).
 	subscription_ref ref(ctx, catalog <= 0);
+	std::unique_ptr<callback_data> owned;
+	if (catalog <= 0) {
+		state->terminal = true;
+		owned.reset(data);
+	}
 
 	if (catalog <= 0) {
+		pthread_mutex_lock(&ctx->mutex);
+		bool current = ctx->generation == state->gen && ctx->catalog_attempt == state->attempt;
+		if (current)
+			ctx->catalog_handle = -1;
+		pthread_mutex_unlock(&ctx->mutex);
 		if (catalog < 0) {
 			LOG_ERROR("Catalog subscription error: %d", catalog);
-			// Surface the failure (e.g. invalid broadcast) by blanking, as the
-			// old catalog-fetch-failed path did - but not during our own teardown.
-			if (!ctx->shutting_down.load())
+			// Surface a current subscription failure, but not a stale callback or
+			// our own teardown.
+			if (current && !ctx->shutting_down.load())
 				moq_source_blank_video(ctx);
 		} else {
 			LOG_DEBUG("Catalog subscription closed cleanly");
@@ -449,45 +596,73 @@ static void on_catalog(void *user_data, int32_t catalog)
 	// subscription handle stored in ctx->catalog_handle). It must be freed with
 	// moq_consume_catalog_free on every path below - never closed.
 	pthread_mutex_lock(&ctx->mutex);
-	bool stale = ctx->shutting_down.load() || ctx->consume < 0;
-	uint32_t current_gen = ctx->generation;
+	bool stale = ctx->shutting_down.load() || ctx->generation != state->gen ||
+		     ctx->catalog_attempt != state->attempt || ctx->consume < 0;
+	uint32_t current_gen = state->gen;
 	pthread_mutex_unlock(&ctx->mutex);
 	if (stale) {
 		// Disconnected or shutting down; ignore this snapshot.
 		moq_consume_catalog_free(catalog);
 		return;
 	}
+	// Audio and video are independent catalog sections. Attempt both from this
+	// snapshot before freeing it, even when either rendition is absent or
+	// unsupported.
+	moq_source_subscribe_video(ctx, catalog, current_gen);
+	moq_source_subscribe_audio(ctx, catalog, current_gen);
+	moq_consume_catalog_free(catalog);
+}
 
-	// Get video configuration from the snapshot.
+static void moq_source_subscribe_video(struct moq_source *ctx, int32_t catalog, uint32_t current_gen)
+{
 	struct moq_video_config video_config;
 	if (moq_consume_video_config(catalog, 0, &video_config) < 0) {
-		LOG_ERROR("Failed to get video config");
-		moq_consume_catalog_free(catalog);
+		LOG_INFO("Catalog has no video rendition; audio only");
+		pthread_mutex_lock(&ctx->mutex);
+		bool clear = ctx->generation == current_gen && !ctx->shutting_down.load() && ctx->consume >= 0;
+		if (clear)
+			moq_source_clear_video_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		if (clear)
+			moq_source_blank_video(ctx);
 		return;
 	}
 
-	// Initialize decoder with the video config (takes mutex internally, and
-	// copies the codec/description out of the snapshot).
-	if (!moq_source_init_decoder(ctx, &video_config)) {
+	// Build the decoder without replacing the current one. The snapshot owns the
+	// config pointers, so preparation also copies everything the decoder needs.
+	auto decoder = moq_source_prepare_decoder(&video_config);
+	if (!decoder) {
 		LOG_ERROR("Failed to initialize decoder");
-		moq_consume_catalog_free(catalog);
+		pthread_mutex_lock(&ctx->mutex);
+		bool clear = ctx->generation == current_gen && !ctx->shutting_down.load() && ctx->consume >= 0;
+		if (clear)
+			moq_source_clear_video_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		if (clear)
+			moq_source_blank_video(ctx);
 		return;
 	}
-
 	// Pre-account for the video track subscription before handing ctx to libmoq,
-	// so its reference is in place the instant the subscription exists. Undone
-	// below only if creation fails.
+	// so its reference is in place the instant the subscription exists. Reserve
+	// the next attempt without making it current until creation succeeds, so a
+	// rejected replacement does not invalidate the existing track.
 	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->generation != current_gen || ctx->shutting_down.load() || ctx->consume < 0) {
+		pthread_mutex_unlock(&ctx->mutex);
+		return;
+	}
+	uint64_t video_attempt = ctx->video_attempt + 1;
 	ctx->refs++;
 	pthread_mutex_unlock(&ctx->mutex);
+	auto video_state = std::make_shared<callback_state>(ctx, current_gen, video_attempt);
+	auto *video_data = new callback_data{video_state};
 
 	// Subscribe to the video track (index 0). This takes the catalog snapshot,
-	// not the consume handle, and does not retain it - so free the snapshot
-	// immediately after.
-	int32_t track = moq_consume_video(catalog, 0, 0, on_video_frame, ctx);
-	moq_consume_catalog_free(catalog);
+	// not the consume handle, and does not retain it.
+	int32_t track = moq_consume_video(catalog, 0, 0, on_video_frame, video_data);
 	if (track < 0) {
 		LOG_ERROR("Failed to subscribe to video track: %d", track);
+		delete video_data;
 		pthread_mutex_lock(&ctx->mutex);
 		// No subscription was created, so no terminal will fire; undo the ref.
 		if (--ctx->refs == 0)
@@ -500,11 +675,14 @@ static void on_catalog(void *user_data, int32_t catalog)
 	// on_video_frame (<= 0) that releases the reference added above - even on the
 	// cleanup path below.
 	pthread_mutex_lock(&ctx->mutex);
-	if (ctx->generation == current_gen && !ctx->shutting_down.load()) {
+	if (ctx->generation == current_gen && ctx->video_attempt + 1 == video_attempt && !ctx->shutting_down.load() &&
+	    !video_state->terminal.load()) {
 		// A catalog update can arrive while a track is already subscribed; close
 		// the previous one so its terminal callback releases its reference (else
 		// it would linger until teardown's bounded wait).
 		int32_t old_track = ctx->video_track;
+		moq_source_install_decoder_locked(ctx, std::move(decoder));
+		ctx->video_attempt = video_attempt;
 		ctx->video_track = track;
 		pthread_mutex_unlock(&ctx->mutex);
 		if (old_track >= 0)
@@ -514,18 +692,30 @@ static void on_catalog(void *user_data, int32_t catalog)
 		// Stale or shutting down: close the track we just created; its terminal
 		// callback releases the reference added above.
 		pthread_mutex_unlock(&ctx->mutex);
-		moq_consume_video_close(track);
+		if (!video_state->terminal.load())
+			moq_consume_video_close(track);
 	}
 }
 
 static void on_video_frame(void *user_data, int32_t frame_id)
 {
-	struct moq_source *ctx = (struct moq_source *)user_data;
+	auto *data = static_cast<callback_data *>(user_data);
+	auto state = data->state;
+	struct moq_source *ctx = state->ctx;
 
 	// Hold the video track subscription's reference for the callback's lifetime
 	// (which includes the FFmpeg decode in moq_source_decode_frame); release it
 	// on the terminal callback (frame_id <= 0).
 	subscription_ref ref(ctx, frame_id <= 0);
+	std::unique_ptr<callback_data> owned;
+	if (frame_id <= 0) {
+		state->terminal = true;
+		owned.reset(data);
+		pthread_mutex_lock(&ctx->mutex);
+		if (ctx->generation == state->gen && ctx->video_attempt == state->attempt)
+			ctx->video_track = -1;
+		pthread_mutex_unlock(&ctx->mutex);
+	}
 
 	if (frame_id <= 0) {
 		if (frame_id < 0)
@@ -536,7 +726,8 @@ static void on_video_frame(void *user_data, int32_t frame_id)
 	}
 
 	pthread_mutex_lock(&ctx->mutex);
-	if (ctx->shutting_down.load() || ctx->consume < 0) {
+	if (ctx->shutting_down.load() || ctx->generation != state->gen || ctx->video_attempt != state->attempt ||
+	    ctx->consume < 0) {
 		// Shutting down or disconnected: drop the frame.
 		pthread_mutex_unlock(&ctx->mutex);
 		moq_consume_frame_free(frame_id);
@@ -545,6 +736,110 @@ static void on_video_frame(void *user_data, int32_t frame_id)
 	pthread_mutex_unlock(&ctx->mutex);
 
 	moq_source_decode_frame(ctx, frame_id);
+}
+
+// Subscribe to audio rendition `index` of a catalog snapshot (the caller still owns the snapshot) and
+// install the matching decoder. Mirrors the video path: pre-account the subscription's lifetime reference
+// and reserve the next attempt, subscribe with a callback_state carrying (generation, attempt), then make it
+// current under the mutex only on success. A broadcast with no audio rendition stays video-only (not an error).
+static void moq_source_subscribe_audio(struct moq_source *ctx, int32_t catalog, uint32_t current_gen)
+{
+	struct moq_audio_config audio_config;
+	if (moq_consume_audio_config(catalog, 0, &audio_config) < 0) {
+		LOG_INFO("Catalog has no audio rendition; video only");
+		pthread_mutex_lock(&ctx->mutex);
+		if (ctx->generation == current_gen && !ctx->shutting_down.load() && ctx->consume >= 0)
+			moq_source_clear_audio_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		return;
+	}
+	auto decoder = moq_source_prepare_audio_decoder(&audio_config);
+	if (!decoder) {
+		LOG_ERROR("Failed to initialize audio decoder; stopping audio");
+		pthread_mutex_lock(&ctx->mutex);
+		if (ctx->generation == current_gen && !ctx->shutting_down.load() && ctx->consume >= 0)
+			moq_source_clear_audio_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		return;
+	}
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->generation != current_gen || ctx->shutting_down.load() || ctx->consume < 0) {
+		pthread_mutex_unlock(&ctx->mutex);
+		return;
+	}
+	uint64_t audio_attempt = ctx->audio_attempt + 1;
+	ctx->refs++;
+	pthread_mutex_unlock(&ctx->mutex);
+	auto audio_state = std::make_shared<callback_state>(ctx, current_gen, audio_attempt);
+	auto *audio_data = new callback_data{audio_state};
+
+	int32_t track = moq_consume_audio(catalog, 0, 0, on_audio_frame, audio_data);
+	if (track < 0) {
+		LOG_ERROR("Failed to subscribe to audio track: %d", track);
+		delete audio_data;
+		pthread_mutex_lock(&ctx->mutex);
+		if (--ctx->refs == 0)
+			pthread_cond_broadcast(&ctx->refs_zero);
+		pthread_mutex_unlock(&ctx->mutex);
+		return;
+	}
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->generation == current_gen && ctx->audio_attempt + 1 == audio_attempt && !ctx->shutting_down.load() &&
+	    !audio_state->terminal.load()) {
+		int32_t old_track = ctx->audio_track;
+		uint32_t sample_rate = decoder->sample_rate;
+		uint32_t channels = decoder->channels;
+		moq_source_install_audio_decoder_locked(ctx, std::move(decoder));
+		ctx->audio_attempt = audio_attempt;
+		ctx->audio_track = track;
+		pthread_mutex_unlock(&ctx->mutex);
+		if (old_track >= 0)
+			moq_consume_audio_close(old_track);
+		LOG_INFO("Subscribed to audio track successfully (%u Hz, %u ch)", sample_rate, channels);
+	} else {
+		pthread_mutex_unlock(&ctx->mutex);
+		if (!audio_state->terminal.load())
+			moq_consume_audio_close(track);
+	}
+}
+
+static void on_audio_frame(void *user_data, int32_t frame_id)
+{
+	auto *data = static_cast<callback_data *>(user_data);
+	auto state = data->state;
+	struct moq_source *ctx = state->ctx;
+
+	// Same lifetime contract as the video track: hold the subscription's reference for the callback,
+	// release it on the terminal callback (frame_id <= 0).
+	subscription_ref ref(ctx, frame_id <= 0);
+	std::unique_ptr<callback_data> owned;
+	if (frame_id <= 0) {
+		state->terminal = true;
+		owned.reset(data);
+		pthread_mutex_lock(&ctx->mutex);
+		if (ctx->generation == state->gen && ctx->audio_attempt == state->attempt)
+			ctx->audio_track = -1;
+		pthread_mutex_unlock(&ctx->mutex);
+	}
+
+	if (frame_id <= 0) {
+		if (frame_id < 0)
+			LOG_ERROR("Audio track error: %d", frame_id);
+		else
+			LOG_DEBUG("Audio track closed cleanly");
+		return;
+	}
+
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->shutting_down.load() || ctx->generation != state->gen || ctx->audio_attempt != state->attempt ||
+	    ctx->consume < 0) {
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	pthread_mutex_unlock(&ctx->mutex);
+
+	moq_source_decode_audio_frame(ctx, frame_id);
 }
 
 // Helper function implementations
@@ -600,12 +895,15 @@ static void moq_source_reconnect(struct moq_source *ctx)
 		pthread_mutex_unlock(&ctx->mutex);
 		return;
 	}
+	auto state = std::make_shared<callback_state>(ctx, new_gen, 0);
+	auto *data = new callback_data{state};
 
 	// Pre-account for the session subscription before handing ctx to libmoq: the
 	// connection can fail and fire its terminal on_session_status from the
 	// runtime thread immediately, and that must not decrement the reference
 	// before we have added it.
 	pthread_mutex_lock(&ctx->mutex);
+	ctx->origin = new_origin;
 	ctx->refs++;
 	pthread_mutex_unlock(&ctx->mutex);
 
@@ -613,13 +911,17 @@ static void moq_source_reconnect(struct moq_source *ctx)
 	int32_t new_session = moq_session_connect(url_copy, strlen(url_copy),
 						  0,          // origin_publish
 						  new_origin, // origin_consume
-						  on_session_status, ctx);
+						  on_session_status, data);
 	bfree(url_copy);
 
 	if (new_session < 0) {
 		LOG_ERROR("Failed to connect to MoQ server: %d", new_session);
-		moq_origin_close(new_origin);
+		delete data;
 		pthread_mutex_lock(&ctx->mutex);
+		if (ctx->origin == new_origin) {
+			moq_origin_close(new_origin);
+			ctx->origin = -1;
+		}
 		// No session subscription was created, so no terminal will fire; undo
 		// the reference we pre-added above.
 		if (--ctx->refs == 0)
@@ -631,17 +933,22 @@ static void moq_source_reconnect(struct moq_source *ctx)
 
 	// Now update ctx with the new handles, checking if generation changed
 	pthread_mutex_lock(&ctx->mutex);
-	if (ctx->generation != new_gen) {
-		// Another reconnect happened while we were creating origin/session
-		// Clean up our newly created resources
+	if (ctx->generation != new_gen || ctx->origin != new_origin || ctx->shutting_down.load() ||
+	    state->terminal.load()) {
+		// The attempt ended or was superseded while the handles were being
+		// created. Clean up anything its callback did not already retire.
 		ctx->reconnect_in_progress = false;
+		bool close_origin = ctx->origin == new_origin;
+		if (close_origin)
+			ctx->origin = -1;
 		pthread_mutex_unlock(&ctx->mutex);
-		LOG_INFO("Generation changed during reconnect setup, cleaning up stale resources");
-		moq_session_close(new_session);
-		moq_origin_close(new_origin);
+		LOG_INFO("Session became stale during reconnect setup, cleaning up resources");
+		if (!state->terminal.load())
+			moq_session_close(new_session);
+		if (close_origin)
+			moq_origin_close(new_origin);
 		return;
 	}
-	ctx->origin = new_origin;
 	ctx->session = new_session;
 	ctx->reconnect_in_progress = false;
 	LOG_INFO("Connecting to MoQ server (generation %u)", new_gen);
@@ -698,11 +1005,14 @@ static void moq_source_start_consume(struct moq_source *ctx, uint32_t expected_g
 	req->ctx = ctx;
 	req->gen = expected_gen;
 
-	// Resolve the broadcast by path against what is announced now plus any
-	// dynamic fallback, failing if neither can serve it. libmoq copies the path,
+	// Wait for the broadcast to be announced. This runs off the session-connected
+	// callback, and announcements arrive over the session after it connects, so
+	// resolving against only what is announced *now* (moq_origin_request) would race
+	// them and blank the source for a broadcast that is live. libmoq copies the path,
 	// so it need not outlive this call, and delivers the broadcast handle
 	// asynchronously to on_broadcast.
-	int32_t request = moq_origin_request(origin, broadcast_copy, strlen(broadcast_copy), on_broadcast, req);
+	int32_t request =
+		moq_origin_consume_announced(origin, broadcast_copy, strlen(broadcast_copy), on_broadcast, req);
 	if (request < 0) {
 		LOG_ERROR("Failed to request broadcast '%s': %d", broadcast_copy, request);
 		bfree(broadcast_copy);
@@ -730,15 +1040,15 @@ static void moq_source_start_consume(struct moq_source *ctx, uint32_t expected_g
 	} else {
 		// Stale or shutting down: close it; its terminal releases the reference.
 		pthread_mutex_unlock(&ctx->mutex);
-		moq_origin_request_close(request);
+		moq_origin_consume_announced_close(request);
 	}
 }
 
-// Receives the broadcast resolved by moq_origin_request: a positive handle once
-// served, then exactly once more with a terminal code (0 = finished, including
-// after moq_origin_request_close; < 0 = could not be served). The terminal is the
-// last touch of user_data, so it both frees the request context and releases the
-// request's lifetime reference via subscription_ref.
+// Receives the announced broadcast: a positive handle once announced, then exactly
+// once more with a terminal code (0 = finished, including after
+// moq_origin_consume_announced_close; < 0 = error). The terminal is the last touch
+// of user_data, so it both frees the request context and releases the request's
+// lifetime reference via subscription_ref.
 static void on_broadcast(void *user_data, int32_t broadcast)
 {
 	struct broadcast_request *req = (struct broadcast_request *)user_data;
@@ -790,13 +1100,17 @@ static void on_broadcast(void *user_data, int32_t broadcast)
 	// Pre-account for the catalog subscription before handing ctx to libmoq, so
 	// its reference is in place the instant the subscription exists (see the
 	// note on subscription_ref). Undone below only if creation fails.
+	uint64_t catalog_attempt = ++ctx->catalog_attempt;
 	ctx->refs++;
 	pthread_mutex_unlock(&ctx->mutex);
+	auto state = std::make_shared<callback_state>(ctx, expected_gen, catalog_attempt);
+	auto *data = new callback_data{state};
 
 	// Subscribe to catalog updates
-	int32_t catalog_handle = moq_consume_catalog(broadcast, on_catalog, ctx);
+	int32_t catalog_handle = moq_consume_catalog(broadcast, on_catalog, data);
 	if (catalog_handle < 0) {
 		LOG_ERROR("Failed to subscribe to catalog: %d", catalog_handle);
+		delete data;
 		pthread_mutex_lock(&ctx->mutex);
 		// No subscription was created, so no terminal will fire; undo the ref.
 		if (--ctx->refs == 0)
@@ -813,14 +1127,16 @@ static void on_broadcast(void *user_data, int32_t broadcast)
 	// (This is the real subscription handle, distinct from the catalog snapshot
 	// ids delivered to on_catalog.)
 	pthread_mutex_lock(&ctx->mutex);
-	if (ctx->generation == expected_gen && !ctx->shutting_down.load()) {
+	if (ctx->generation == expected_gen && ctx->catalog_attempt == catalog_attempt && !ctx->shutting_down.load() &&
+	    !state->terminal.load()) {
 		ctx->catalog_handle = catalog_handle;
 		LOG_INFO("Consuming broadcast: %s", ctx->broadcast);
 		pthread_mutex_unlock(&ctx->mutex);
 	} else {
 		// Stale or shutting down: close it; its terminal releases the reference.
 		pthread_mutex_unlock(&ctx->mutex);
-		moq_consume_catalog_close(catalog_handle);
+		if (!state->terminal.load())
+			moq_consume_catalog_close(catalog_handle);
 	}
 }
 
@@ -831,22 +1147,37 @@ static void on_broadcast(void *user_data, int32_t broadcast)
 // never synchronously from within close(). That is what lets us close under the
 // mutex here without the terminal callback's subscription_ref re-entering the
 // mutex on this same thread (which would self-deadlock).
-static void moq_source_disconnect_locked(struct moq_source *ctx)
+static void moq_source_clear_video_locked(struct moq_source *ctx)
 {
+	ctx->video_attempt++;
 	if (ctx->video_track >= 0) {
 		moq_consume_video_close(ctx->video_track);
 		ctx->video_track = -1;
 	}
+	moq_source_destroy_decoder_locked(ctx);
+	ctx->got_keyframe = false;
+	ctx->frames_waiting_for_keyframe = 0;
+	ctx->consecutive_decode_errors = 0;
+}
+
+static void moq_source_disconnect_locked(struct moq_source *ctx)
+{
+	// Invalidate callbacks before closing their handles. A late terminal from an
+	// older subscription must not retire the replacement's handle.
+	ctx->catalog_attempt++;
+	moq_source_clear_video_locked(ctx);
+	moq_source_clear_audio_locked(ctx);
 
 	if (ctx->catalog_handle >= 0) {
 		moq_consume_catalog_close(ctx->catalog_handle);
 		ctx->catalog_handle = -1;
 	}
 
-	// An unresolved request still owes a terminal on_broadcast; closing it makes
-	// that fire (with 0) instead of leaving it pending until the source dies.
+	// An unresolved wait still owes a terminal on_broadcast; closing it makes that
+	// fire (with 0) instead of leaving it pending until the source dies. This is the
+	// path that ends a wait for a broadcast that is never announced.
 	if (ctx->request >= 0) {
-		moq_origin_request_close(ctx->request);
+		moq_origin_consume_announced_close(ctx->request);
 		ctx->request = -1;
 	}
 
@@ -864,11 +1195,6 @@ static void moq_source_disconnect_locked(struct moq_source *ctx)
 		moq_origin_close(ctx->origin);
 		ctx->origin = -1;
 	}
-
-	moq_source_destroy_decoder_locked(ctx);
-	ctx->got_keyframe = false;
-	ctx->frames_waiting_for_keyframe = 0;
-	ctx->consecutive_decode_errors = 0;
 }
 
 // Blanks the video preview by outputting a NULL frame
@@ -879,7 +1205,7 @@ static void moq_source_blank_video(struct moq_source *ctx)
 	LOG_DEBUG("Video preview blanked");
 }
 
-static bool moq_source_init_decoder(struct moq_source *ctx, const struct moq_video_config *config)
+static std::unique_ptr<prepared_decoder> moq_source_prepare_decoder(const struct moq_video_config *config)
 {
 	// Map codec string to FFmpeg codec ID dynamically
 	AVCodecID codec_id = codec_string_to_id(config->codec, config->codec_len);
@@ -891,87 +1217,80 @@ static bool moq_source_init_decoder(struct moq_source *ctx, const struct moq_vid
 			memcpy(codec_str, config->codec, copy_len);
 		}
 		LOG_ERROR("Unknown or unsupported codec: '%s'", codec_str);
-		return false;
+		return nullptr;
 	}
 
 	// Find decoder for the codec
 	const AVCodec *codec = avcodec_find_decoder(codec_id);
 	if (!codec) {
 		LOG_ERROR("Decoder not found for codec ID: %d", codec_id);
-		return false;
+		return nullptr;
 	}
 
-	// Create codec context (can be done outside mutex)
-	AVCodecContext *new_codec_ctx = avcodec_alloc_context3(codec);
-	if (!new_codec_ctx) {
+	auto decoder = std::make_unique<prepared_decoder>();
+	decoder->codec_id = codec_id;
+	decoder->codec.assign(config->codec, config->codec_len);
+	decoder->codec_ctx = avcodec_alloc_context3(codec);
+	if (!decoder->codec_ctx) {
 		LOG_ERROR("Failed to allocate codec context");
-		return false;
+		return nullptr;
 	}
 
 	// Get dimensions from config - required for buffer allocation
-	uint32_t width = 0;
-	uint32_t height = 0;
-
 	if (config->coded_width && *config->coded_width > 0) {
-		new_codec_ctx->width = *config->coded_width;
-		width = *config->coded_width;
+		decoder->codec_ctx->width = *config->coded_width;
+		decoder->width = *config->coded_width;
 	}
 	if (config->coded_height && *config->coded_height > 0) {
-		new_codec_ctx->height = *config->coded_height;
-		height = *config->coded_height;
+		decoder->codec_ctx->height = *config->coded_height;
+		decoder->height = *config->coded_height;
 	}
 
 	// Use codec description as extradata (contains SPS/PPS for H.264, VPS/SPS/PPS for HEVC, etc.)
 	if (config->description && config->description_len > 0) {
-		new_codec_ctx->extradata =
+		decoder->codec_ctx->extradata =
 			(uint8_t *)av_mallocz(config->description_len + AV_INPUT_BUFFER_PADDING_SIZE);
-		if (new_codec_ctx->extradata) {
-			memcpy(new_codec_ctx->extradata, config->description, config->description_len);
-			new_codec_ctx->extradata_size = static_cast<int>(config->description_len);
+		if (decoder->codec_ctx->extradata) {
+			memcpy(decoder->codec_ctx->extradata, config->description, config->description_len);
+			decoder->codec_ctx->extradata_size = static_cast<int>(config->description_len);
 		}
 	}
 
 	// Open codec
-	if (avcodec_open2(new_codec_ctx, codec, NULL) < 0) {
+	if (avcodec_open2(decoder->codec_ctx, codec, NULL) < 0) {
 		LOG_ERROR("Failed to open codec");
-		avcodec_free_context(&new_codec_ctx);
-		return false;
+		return nullptr;
 	}
 
 	// If dimensions weren't in config, try to get them from the opened codec context
 	// (may have been parsed from extradata)
-	if (width == 0 && new_codec_ctx->width > 0) {
-		width = new_codec_ctx->width;
+	if (decoder->width == 0 && decoder->codec_ctx->width > 0) {
+		decoder->width = decoder->codec_ctx->width;
 	}
-	if (height == 0 && new_codec_ctx->height > 0) {
-		height = new_codec_ctx->height;
+	if (decoder->height == 0 && decoder->codec_ctx->height > 0) {
+		decoder->height = decoder->codec_ctx->height;
 	}
 
-	// Now take the mutex and swap in the new decoder state
-	pthread_mutex_lock(&ctx->mutex);
+	return decoder;
+}
 
-	// Destroy old decoder state
-	if (ctx->sws_ctx) {
-		sws_freeContext(ctx->sws_ctx);
-	}
-	if (ctx->codec_ctx) {
-		avcodec_free_context(&ctx->codec_ctx);
-	}
-	if (ctx->frame_buffer) {
-		bfree(ctx->frame_buffer);
-	}
+// NOTE: Caller must hold ctx->mutex when calling this function.
+static void moq_source_install_decoder_locked(struct moq_source *ctx, std::unique_ptr<prepared_decoder> decoder)
+{
+	moq_source_destroy_decoder_locked(ctx);
 
 	// Install new decoder state
 	// Note: sws_ctx, frame_buffer, and frame dimensions will be initialized
 	// dynamically on first decoded frame when we know the actual pixel format
-	ctx->codec_ctx = new_codec_ctx;
-	ctx->current_codec_id = codec_id;
+	ctx->codec_ctx = decoder->codec_ctx;
+	decoder->codec_ctx = nullptr;
+	ctx->current_codec_id = decoder->codec_id;
 	ctx->current_pix_fmt = AV_PIX_FMT_NONE; // Will be set on first frame
 	ctx->sws_ctx = NULL;                    // Will be created on first frame with actual pixel format
 	ctx->frame_buffer = NULL;               // Will be allocated on first frame with actual dimensions
-	ctx->frame.width = width;
-	ctx->frame.height = height;
-	ctx->frame.linesize[0] = width * 4;
+	ctx->frame.width = decoder->width;
+	ctx->frame.height = decoder->height;
+	ctx->frame.linesize[0] = decoder->width * 4;
 	ctx->frame.data[0] = NULL;
 	ctx->frame.format = VIDEO_FORMAT_RGBA;
 	ctx->frame.timestamp = 0;
@@ -979,17 +1298,8 @@ static bool moq_source_init_decoder(struct moq_source *ctx, const struct moq_vid
 	ctx->frames_waiting_for_keyframe = 0;
 	ctx->consecutive_decode_errors = 0;
 
-	pthread_mutex_unlock(&ctx->mutex);
-
-	// Log codec name for debugging
-	char codec_str[64] = {0};
-	size_t copy_len = config->codec_len < sizeof(codec_str) - 1 ? config->codec_len : sizeof(codec_str) - 1;
-	if (config->codec && copy_len > 0) {
-		memcpy(codec_str, config->codec, copy_len);
-	}
-	LOG_INFO("Decoder initialized: codec=%s, dimensions=%ux%u (may be refined on first frame)", codec_str, width,
-		 height);
-	return true;
+	LOG_INFO("Decoder initialized: codec=%s, dimensions=%ux%u (may be refined on first frame)",
+		 decoder->codec.c_str(), decoder->width, decoder->height);
 }
 
 // NOTE: Caller must hold ctx->mutex when calling this function
@@ -1255,13 +1565,184 @@ static void moq_source_decode_frame(struct moq_source *ctx, int32_t frame_id)
 	moq_consume_frame_free(frame_id);
 }
 
+// ---- Audio -------------------------------------------------------------------
+static std::unique_ptr<prepared_audio_decoder> moq_source_prepare_audio_decoder(const struct moq_audio_config *config)
+{
+	AVCodecID codec_id = audio_codec_string_to_id(config->codec, config->codec_len);
+	if (codec_id == AV_CODEC_ID_NONE) {
+		char codec_str[64] = {0};
+		size_t n = config->codec_len < sizeof(codec_str) - 1 ? config->codec_len : sizeof(codec_str) - 1;
+		if (config->codec && n > 0)
+			memcpy(codec_str, config->codec, n);
+		LOG_ERROR("Unknown or unsupported audio codec: '%s'", codec_str);
+		return nullptr;
+	}
+	const AVCodec *codec = avcodec_find_decoder(codec_id);
+	if (!codec) {
+		LOG_ERROR("Audio decoder not found for codec ID: %d", codec_id);
+		return nullptr;
+	}
+	auto decoder = std::make_unique<prepared_audio_decoder>();
+	decoder->codec_ctx = avcodec_alloc_context3(codec);
+	if (!decoder->codec_ctx) {
+		LOG_ERROR("Failed to allocate audio codec context");
+		return nullptr;
+	}
+	decoder->sample_rate = config->sample_rate;
+	decoder->channels = config->channel_count;
+	decoder->codec_ctx->sample_rate = static_cast<int>(config->sample_rate);
+	av_channel_layout_default(&decoder->codec_ctx->ch_layout, static_cast<int>(config->channel_count));
+	decoder->codec_ctx->pkt_timebase = AVRational{1, 1000000}; // libmoq frame timestamps are microseconds
+	if (config->description && config->description_len > 0) {
+		decoder->codec_ctx->extradata =
+			(uint8_t *)av_mallocz(config->description_len + AV_INPUT_BUFFER_PADDING_SIZE);
+		if (decoder->codec_ctx->extradata) {
+			memcpy(decoder->codec_ctx->extradata, config->description, config->description_len);
+			decoder->codec_ctx->extradata_size = static_cast<int>(config->description_len);
+		}
+	}
+	if (avcodec_open2(decoder->codec_ctx, codec, NULL) < 0) {
+		LOG_ERROR("Failed to open audio codec");
+		return nullptr;
+	}
+	return decoder;
+}
+
+// NOTE: caller holds ctx->mutex.
+static void moq_source_install_audio_decoder_locked(struct moq_source *ctx,
+						    std::unique_ptr<prepared_audio_decoder> decoder)
+{
+	moq_source_destroy_audio_decoder_locked(ctx);
+	ctx->audio_codec_ctx = decoder->codec_ctx;
+	decoder->codec_ctx = nullptr;
+	ctx->audio_sample_rate = decoder->sample_rate;
+	ctx->audio_channels = decoder->channels;
+	ctx->audio_frames_output = 0;
+}
+
+// NOTE: caller holds ctx->mutex.
+static void moq_source_destroy_audio_decoder_locked(struct moq_source *ctx)
+{
+	if (ctx->audio_codec_ctx)
+		avcodec_free_context(&ctx->audio_codec_ctx);
+	ctx->audio_sample_rate = 0;
+	ctx->audio_channels = 0;
+}
+
+// NOTE: caller holds ctx->mutex.
+static void moq_source_clear_audio_locked(struct moq_source *ctx)
+{
+	ctx->audio_attempt++;
+	if (ctx->audio_track >= 0) {
+		moq_consume_audio_close(ctx->audio_track);
+		ctx->audio_track = -1;
+	}
+	moq_source_destroy_audio_decoder_locked(ctx);
+}
+
+static void moq_source_decode_audio_frame(struct moq_source *ctx, int32_t frame_id)
+{
+	if (ctx->shutting_down.load()) {
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	pthread_mutex_lock(&ctx->mutex);
+	if (ctx->shutting_down.load() || !ctx->audio_codec_ctx) {
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	struct moq_frame frame_data;
+	if (moq_consume_frame(frame_id, &frame_data) < 0) {
+		LOG_ERROR("Failed to get audio frame data");
+		moq_source_clear_audio_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	if (frame_data.payload_size > INT_MAX) {
+		LOG_ERROR("Audio frame is too large to decode: %zu bytes", frame_data.payload_size);
+		moq_source_clear_audio_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	AVPacket *packet = av_packet_alloc();
+	if (!packet || av_new_packet(packet, static_cast<int>(frame_data.payload_size)) < 0) {
+		LOG_ERROR("Failed to allocate audio packet");
+		av_packet_free(&packet);
+		moq_source_clear_audio_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	if (frame_data.payload_size > 0)
+		memcpy(packet->data, frame_data.payload, frame_data.payload_size);
+	packet->pts = static_cast<int64_t>(frame_data.timestamp_us);
+	packet->dts = packet->pts;
+	int ret = avcodec_send_packet(ctx->audio_codec_ctx, packet);
+	av_packet_free(&packet);
+	if (ret < 0) {
+		LOG_ERROR("Failed to send audio packet to decoder: %d", ret);
+		moq_source_clear_audio_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	AVFrame *frame = av_frame_alloc();
+	if (!frame) {
+		LOG_ERROR("Failed to allocate decoded audio frame");
+		moq_source_clear_audio_locked(ctx);
+		pthread_mutex_unlock(&ctx->mutex);
+		moq_consume_frame_free(frame_id);
+		return;
+	}
+	while ((ret = avcodec_receive_frame(ctx->audio_codec_ctx, frame)) == 0) {
+		enum audio_format fmt = av_sample_fmt_to_obs(static_cast<enum AVSampleFormat>(frame->format));
+		int channels = frame->ch_layout.nb_channels;
+		enum speaker_layout speakers = audio_layout_to_speakers(&frame->ch_layout);
+		if (fmt == AUDIO_FORMAT_UNKNOWN || speakers == SPEAKERS_UNKNOWN || frame->sample_rate <= 0 ||
+		    frame->nb_samples <= 0) {
+			LOG_ERROR("Unsupported decoded audio layout: fmt=%d channels=%d rate=%d", frame->format,
+				  channels, frame->sample_rate);
+			av_frame_unref(frame);
+			moq_source_clear_audio_locked(ctx);
+			break;
+		}
+		struct obs_source_audio audio = {};
+		int planes = av_sample_fmt_is_planar(static_cast<enum AVSampleFormat>(frame->format)) ? channels : 1;
+		for (int i = 0; i < planes && i < MAX_AV_PLANES; i++)
+			audio.data[i] = frame->data[i];
+		audio.frames = static_cast<uint32_t>(frame->nb_samples);
+		audio.speakers = speakers;
+		audio.format = fmt;
+		audio.samples_per_sec = static_cast<uint32_t>(frame->sample_rate);
+		int64_t pts_us = frame->pts != AV_NOPTS_VALUE ? frame->pts
+							      : static_cast<int64_t>(frame_data.timestamp_us);
+		audio.timestamp = static_cast<uint64_t>(pts_us) * 1000ULL; // OBS expects nanoseconds
+		obs_source_output_audio(ctx->source, &audio);
+		ctx->audio_frames_output++;
+		if (ctx->audio_frames_output == 1)
+			LOG_INFO("First audio frame output: %d samples, %d Hz, %d ch, fmt=%d", frame->nb_samples,
+				 frame->sample_rate, channels, frame->format);
+		av_frame_unref(frame);
+	}
+	if (ret != 0 && ret != AVERROR(EAGAIN)) {
+		LOG_ERROR("Failed to receive decoded audio frame: %d", ret);
+		moq_source_clear_audio_locked(ctx);
+	}
+	av_frame_free(&frame);
+	pthread_mutex_unlock(&ctx->mutex);
+	moq_consume_frame_free(frame_id);
+}
+
 // Registration function
 void register_moq_source()
 {
 	struct obs_source_info info = {};
 	info.id = "moq_source";
 	info.type = OBS_SOURCE_TYPE_INPUT;
-	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_DO_NOT_DUPLICATE;
+	info.output_flags = OBS_SOURCE_ASYNC_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_DO_NOT_DUPLICATE;
 	info.get_name = [](void *) -> const char * {
 		return "Moq Source (MoQ)";
 	};

@@ -10,9 +10,8 @@
 //! The stream is closed with [Error] when all writers or readers are dropped.
 use crate::cache;
 use crate::frame::{self, Frame, FrameBuf};
-use crate::{Timescale, track};
+use crate::{Timescale, stats, track};
 use std::collections::VecDeque;
-use std::mem::MaybeUninit;
 use std::sync::Arc;
 #[cfg(feature = "trace")]
 use std::sync::OnceLock;
@@ -25,7 +24,27 @@ use crate::{Error, IntoBytes, Result, Timestamp};
 /// Doubles as the per-frame size cap: a single frame can be at most this large (a
 /// larger declared size is refused before allocating), so one maximum-size frame can
 /// fill a group's cache.
-const MAX_GROUP_CACHE: u64 = 32 * 1024 * 1024; // 32 MB
+pub const MAX_CACHE_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
+
+/// Slots `VecDeque` rounds a group's first frame up to.
+///
+/// A `RawVec` detail rather than a knob, so it is asserted rather than trusted: std
+/// handing out more would silently undercharge every cached group.
+const FRAME_SLOTS: usize = 4;
+
+/// Heap one cached group costs beyond its frame payloads, excluding the track-side
+/// bookkeeping in [`track::CACHE_OVERHEAD`].
+///
+/// A group is one kio channel (allocated whether or not anything ever parks on it), the
+/// `Arc<Alive>` its producer clones share, and the frame slots the first write rounds up
+/// to. Half of [`cache::ENTRY_OVERHEAD`]; see it for why this is derived rather than
+/// measured.
+pub(crate) const CACHE_OVERHEAD: u64 = (kio::Producer::<GroupState>::HEAP
+	// `Alive` behind an `Arc`'s two reference counts, which it is pointer-aligned to sit
+	// straight after.
+	+ 2 * size_of::<usize>()
+	+ size_of::<Alive>()
+	+ FRAME_SLOTS * size_of::<Frame>()) as u64;
 
 /// The process-unique logical group of a group, shared by every handle to it.
 ///
@@ -55,7 +74,7 @@ impl Info {
 	/// tests that don't exercise timestamps.
 	#[cfg(test)]
 	pub(crate) fn produce(self) -> Producer {
-		Producer::new(self, track::Info::default())
+		Producer::new(self, track::Info::default(), Default::default())
 	}
 }
 
@@ -113,12 +132,13 @@ pub(crate) struct GroupState {
 	// The total size (in bytes) of all cached frames plus any in-flight frame.
 	pub(crate) cache: u64,
 
-	// This group's registration in the track's cache pool; mirrors `cache` so the
-	// pool can evict the least-recently-read groups under memory pressure.
+	// Mirrors `cache` into the track's shared cache pool, so the group's bytes count
+	// against the byte budget tracks evict toward.
 	charge: cache::Charge,
 
-	// Whether the group has been finalized (no more frames).
-	pub(crate) fin: bool,
+	// Once finalized, the total number of frames the group will ever contain. Recorded
+	// at finish so the count outlives an abort that clears the cache.
+	pub(crate) fin: Option<usize>,
 
 	// The error that caused the group to be aborted, if any.
 	pub(crate) abort: Option<Error>,
@@ -139,7 +159,9 @@ impl GroupState {
 		}
 		let local = index - self.offset;
 		if let Some(f) = self.frames.get(local) {
-			self.charge.touch();
+			// A frame read is a cache access: stamp it so expiry and the eviction
+			// walk spare a group a consumer is actively draining.
+			self.charge.refresh();
 			let info = frame::Info {
 				size: f.payload.len() as u64,
 				timestamp: f.timestamp,
@@ -149,23 +171,15 @@ impl GroupState {
 		if local == self.frames.len()
 			&& let Some(p) = &self.partial
 		{
-			self.charge.touch();
+			self.charge.refresh();
 			let info = frame::Info {
 				size: p.buf.capacity() as u64,
 				timestamp: p.timestamp,
 			};
 			return Poll::Ready(Ok(Some((info, frame::Source::Partial(p.buf.clone())))));
 		}
-		// `abort` is checked before `fin`: an evicted group is both finished and
-		// aborted with its frames cleared, and the reader must see the abort rather
-		// than a clean end-of-group at the wrong index.
-		if let Some(err) = &self.abort {
-			return Poll::Ready(Err(err.clone()));
-		}
-		if self.fin {
-			return Poll::Ready(Ok(None));
-		}
-		Poll::Pending
+		ready!(self.poll_terminal(index))?;
+		Poll::Ready(Ok(None))
 	}
 
 	/// Record that the frame at absolute `index` became readable at `ready_ns`.
@@ -191,21 +205,33 @@ impl GroupState {
 		None
 	}
 
-	fn poll_finished(&self) -> Poll<Result<u64>> {
-		if let Some(err) = &self.abort {
-			// Checked before `fin`: an evicted group is both finished and aborted,
-			// and its cleared frames would report a bogus count.
-			Poll::Ready(Err(err.clone()))
-		} else if self.fin {
-			Poll::Ready(Ok((self.offset + self.frames.len()) as u64))
-		} else {
-			Poll::Pending
+	/// Resolve the group's terminal state for a reader positioned at `index`.
+	///
+	/// A finished group is still aborted once its frames are released to free memory
+	/// (aged out of the track's latency window, or evicted by the cache pool). A reader
+	/// that already consumed every frame is missing nothing, so it gets the clean end of
+	/// group; one that fell short sees the abort rather than a silently truncated stream.
+	fn poll_terminal(&self, index: usize) -> Poll<Result<()>> {
+		match (self.fin, &self.abort) {
+			(Some(total), Some(err)) if index < total => Poll::Ready(Err(err.clone())),
+			(Some(_), _) => Poll::Ready(Ok(())),
+			(None, Some(err)) => Poll::Ready(Err(err.clone())),
+			(None, None) => Poll::Pending,
 		}
+	}
+
+	/// Resolve whether a reader at `index` can still make progress, answering the same
+	/// question as a read without consuming anything.
+	fn poll_end(&self, index: usize) -> Poll<Result<()>> {
+		if index < self.offset {
+			return Poll::Ready(Err(Error::Lagged));
+		}
+		self.poll_terminal(index)
 	}
 
 	/// Evict completed frames from the front until within the byte budget.
 	fn evict(&mut self) {
-		while self.cache > MAX_GROUP_CACHE {
+		while self.cache > MAX_CACHE_BYTES {
 			let Some(frame) = self.frames.pop_front() else {
 				break;
 			};
@@ -235,20 +261,6 @@ fn modify(state: &kio::Producer<GroupState>) -> Result<kio::Mut<'_, GroupState>>
 	state.write().map_err(|r| r.abort.clone().unwrap_or(Error::Dropped))
 }
 
-/// The pool's eviction hook: abort the group with [`Error::Evicted`], freeing its
-/// frames immediately. A no-op once the group is already aborted or fully dropped.
-fn evict(weak: &kio::ProducerWeak<GroupState>) {
-	// Upgrade to write; a closed (finished or fully dropped) group has nothing to free.
-	let Some(producer) = weak.produce() else { return };
-	let Ok(mut state) = producer.write() else { return };
-	if state.abort.is_some() {
-		return;
-	}
-	state.abort = Some(Error::Evicted);
-	state.release();
-	state.close();
-}
-
 /// Writes frames to a group in order.
 ///
 /// Each group is delivered independently over a QUIC stream.
@@ -262,7 +274,7 @@ pub struct Producer {
 	// inherited by each frame (see [`Self::create_frame`]).
 	info: Info,
 
-	// The parent track's info, inherited rather than passed piecemeal. Its
+	// The parent track's properties, inherited rather than passed piecemeal. Its
 	// `timescale` is used by [`Self::create_frame`] to normalize every frame's
 	// timestamp into the track scale before it enters the stream. Threaded down by
 	// value from [`track::Producer::create_group`] / `append_group`.
@@ -271,6 +283,61 @@ pub struct Producer {
 	// Logical group shared with every consumer of this group.
 	#[cfg(feature = "trace")]
 	logical_group: LogicalGroup,
+	// The parent track's account against the shared cache pool. Held here as well as
+	// in the group's `cache::Charge` so a frame write can settle the track's eviction
+	// debt with the group lock released.
+	cache: Arc<cache::Track>,
+
+	// Ingress payload meter, set by a tagged [`track::Producer`] via
+	// [`Self::with_meter`]. Empty (no-op) for an untagged group.
+	stats: stats::Meter,
+
+	// Shared by every clone: its `Drop` is the abrupt-teardown, running exactly once
+	// when the last of them goes.
+	alive: Arc<Alive>,
+}
+
+/// Ends the group when the last [`Producer`] clone drops, including the clone the
+/// parent track holds in its cache.
+///
+/// A refcount rather than a "am I the last one?" check inside `Drop`: that answer is
+/// a snapshot, and acting on it is exactly what can invalidate it. Holding a producer
+/// of its own also keeps the state writable until the teardown has run, whatever order
+/// the last owner's fields drop in.
+struct Alive {
+	info: Info,
+	state: kio::Producer<GroupState>,
+}
+
+impl Drop for Alive {
+	fn drop(&mut self) {
+		// See track::Alive: the last producer dropping without a clean finish releases
+		// the cached frames so a stale consumer can't pin their buffers forever. A
+		// finished group keeps its cache so consumers can drain.
+		//
+		// Check Ok and Err: Ok is unreachable after a deliberate close.
+		match self.state.write() {
+			Ok(mut state) => {
+				if state.fin.is_some() || state.abort.is_some() {
+					return;
+				}
+				tracing::warn!(
+					sequence = self.info.sequence,
+					"group::Producer dropped without finish() or abort()"
+				);
+				state.release();
+			}
+			Err(state) => {
+				if state.fin.is_some() || state.abort.is_some() {
+					return;
+				}
+				tracing::warn!(
+					sequence = self.info.sequence,
+					"group::Producer dropped without finish() or abort()"
+				);
+			}
+		}
+	}
 }
 
 impl std::ops::Deref for Producer {
@@ -282,28 +349,41 @@ impl std::ops::Deref for Producer {
 }
 
 impl Producer {
-	/// Create a group producer bound to its parent track's [`track::Info`].
+	/// Create a group producer bound to its parent track's [`track::Info`] and cache
+	/// account.
 	///
 	/// Crate-private: groups are only constructed via [`track::Producer`], which
-	/// threads its [`track::Info`] down so properties like the timescale are inherited
-	/// rather than passed in. Every frame added to this group is normalized to the
-	/// track's timescale by [`Self::create_frame`].
+	/// threads both down so properties like the timescale are inherited rather than
+	/// passed in. Every frame added to this group is normalized to the track's
+	/// timescale by [`Self::create_frame`].
 	///
-	/// Registers the group in the shared cache pool reached through the track's
-	/// broadcast (`track.broadcast.origin.pool`), so its cached bytes count against
-	/// the budget and it can be evicted under memory pressure.
-	pub(crate) fn new(info: Info, track: track::Info) -> Self {
+	/// Charges the group into `cache`, so its cached bytes count against the budget the
+	/// track evicts toward under memory pressure.
+	pub(crate) fn new(info: Info, track: track::Info, cache: Arc<cache::Track>) -> Self {
 		let state = kio::Producer::<GroupState>::default();
-		let weak = state.weak();
-		let charge = track.broadcast.origin.pool.register(Box::new(move || evict(&weak)));
-		state.write().ok().expect("a new group is open").charge = charge;
+		state.write().ok().expect("a new group is open").charge = cache.charge();
+		let alive = Arc::new(Alive {
+			info,
+			state: state.clone(),
+		});
 		Self {
 			info,
 			state,
 			track,
 			#[cfg(feature = "trace")]
 			logical_group: LogicalGroup::default(),
+			cache,
+			stats: stats::Meter::default(),
+			alive,
 		}
+	}
+
+	/// Attach an ingress payload meter, counting this as one delivered group.
+	/// Called by a tagged [`track::Producer`] when it creates the group.
+	pub(crate) fn with_meter(mut self, meter: stats::Meter) -> Self {
+		meter.group();
+		self.stats = meter;
+		self
 	}
 
 	/// The group header.
@@ -343,25 +423,97 @@ impl Producer {
 			.convert(self.track.timescale)
 			.map_err(|_| Error::TimestampMismatch)?;
 		let payload = data.into_bytes();
-		if payload.len() as u64 > MAX_GROUP_CACHE {
+		if payload.len() as u64 > MAX_CACHE_BYTES {
 			return Err(Error::FrameTooLarge);
 		}
 
-		let mut state = modify(&self.state)?;
-		if state.fin {
-			return Err(Error::Closed);
-		}
-		debug_assert!(state.partial.is_none(), "a frame is already open");
+		let mut state = self.writable()?;
 		let size = payload.len() as u64;
 		state.cache += size;
 		state.charge.add(size);
 		state.frames.push_back(Frame { timestamp, payload });
 		state.evict();
-
-		// The pool evicts other groups' state, so trigger it only after releasing our
-		// lock. Reached via the parent chain; a no-op when the pool is unbounded.
 		drop(state);
-		self.track.broadcast.origin.pool.evict();
+
+		// With the group lock released (lock order is track then group), settle
+		// eviction debt if enough has been written since the track last paid.
+		self.cache.settle();
+
+		// Ingress payload: one whole frame written.
+		self.stats.frames(1);
+		self.stats.bytes(size);
+		Ok(())
+	}
+
+	/// Take the group state for a write, refusing one that can no longer accept frames.
+	///
+	/// A group with an open frame rejects rather than appends: `create_frame` borrows
+	/// its producer exclusively, but `Producer` is `Clone`, so a second handle can
+	/// reach this while the first is still streaming. Appending around the open frame
+	/// would hand readers the batch before the frame that was opened first.
+	fn writable(&self) -> Result<kio::Mut<'_, GroupState>> {
+		let state = modify(&self.state)?;
+		if state.fin.is_some() {
+			return Err(Error::Closed);
+		}
+		if state.partial.is_some() {
+			return Err(Error::FrameOpen);
+		}
+		Ok(state)
+	}
+
+	/// Write a whole batch of frames at once, draining `frames`.
+	///
+	/// One lock covers the batch, so an ingest with several frames in hand pays the
+	/// group mutex and the track's eviction settle once rather than per frame. Build
+	/// the batch with [`frame::Buffer::push`].
+	///
+	/// The batch is validated before anything is written, so a rejected frame leaves
+	/// both the group and the buffer exactly as they were, ready to retry or redirect.
+	/// Returns [`Error::FrameOpen`] if another handle is streaming a frame into this
+	/// group, since appending around it would reorder the group.
+	pub fn write_frames<const N: usize>(&mut self, frames: &mut frame::Buffer<N>) -> Result<()> {
+		// Check the whole batch up front, without touching it: a rejected batch stays
+		// exactly as the caller built it, so it can be retried or sent elsewhere.
+		// Timestamp conversion is lossy across scales that don't divide evenly, so
+		// converting in place here would silently shift presentation times on retry.
+		for frame in frames.filled() {
+			frame
+				.timestamp
+				.convert(self.track.timescale)
+				.map_err(|_| Error::TimestampMismatch)?;
+			if frame.payload.len() as u64 > MAX_CACHE_BYTES {
+				return Err(Error::FrameTooLarge);
+			}
+		}
+
+		let count = frames.len() as u64;
+		let mut bytes = 0;
+
+		let mut state = self.writable()?;
+		// Past every fallible check: converting again can't fail, and the batch is
+		// ours from here.
+		for mut frame in frames.drain() {
+			frame.timestamp = frame
+				.timestamp
+				.convert(self.track.timescale)
+				.expect("timestamp scale checked above");
+			let size = frame.payload.len() as u64;
+			bytes += size;
+			state.cache += size;
+			state.charge.add(size);
+			state.frames.push_back(frame);
+		}
+		state.evict();
+		drop(state);
+
+		// With the group lock released (lock order is track then group), settle
+		// eviction debt if enough has been written since the track last paid.
+		self.cache.settle();
+
+		// Ingress payload: the whole batch, counted once.
+		self.stats.frames(count);
+		self.stats.bytes(bytes);
 		Ok(())
 	}
 
@@ -378,16 +530,12 @@ impl Producer {
 			.timestamp
 			.convert(self.track.timescale)
 			.map_err(|_| Error::TimestampMismatch)?;
-		if frame.size > MAX_GROUP_CACHE {
+		if frame.size > MAX_CACHE_BYTES {
 			return Err(Error::FrameTooLarge);
 		}
 		let buf = FrameBuf::new(frame.size as usize);
 
-		let mut state = modify(&self.state)?;
-		if state.fin {
-			return Err(Error::Closed);
-		}
-		debug_assert!(state.partial.is_none(), "a frame is already open");
+		let mut state = self.writable()?;
 		state.cache += frame.size;
 		state.charge.add(frame.size);
 		state.partial = Some(Partial {
@@ -402,23 +550,35 @@ impl Producer {
 			state.record_ready(index, crate::trace::now_ns());
 		}
 		state.evict();
-
-		// The pool evicts other groups' state, so trigger it only after releasing our
-		// lock. Reached via the parent chain; a no-op when the pool is unbounded.
 		drop(state);
-		self.track.broadcast.origin.pool.evict();
+
+		// With the group lock released (lock order is track then group), settle
+		// eviction debt if enough has been written since the track last paid.
+		self.cache.settle();
+
+		// Ingress payload: one frame opened; its bytes are counted per chunk as the
+		// frame::Producer writes them.
+		self.stats.frames(1);
+		let meter = self.stats.clone();
 
 		let info = frame::Info {
 			size: frame.size,
 			timestamp,
 		};
-		Ok(frame::Producer::new(self, buf, info))
+		Ok(frame::Producer::new(self, buf, info).with_meter(meter))
 	}
 
 	/// Wake consumers parked on the group channel (called after a partial write).
 	pub(crate) fn frame_notify(&self) {
-		// Taking the write lock and dropping it triggers kio's notify.
-		let _ = self.state.write();
+		// The chunk that was just written is a write access: restart the retention
+		// clock so a straggler group streaming a large frame isn't expired
+		// mid-write (its bytes were already charged when the frame was created).
+		// `record_write` takes `&mut`, which marks the guard modified: kio only
+		// notifies on a mutably-accessed guard's release, and that notify is what
+		// delivers the chunk to parked readers.
+		if let Ok(mut state) = self.state.write() {
+			state.charge.record_write();
+		}
 	}
 
 	/// Commit the in-flight frame as a completed frame (called by [`frame::Producer::finish`]).
@@ -434,7 +594,7 @@ impl Producer {
 	/// Fail the group because an in-flight frame couldn't complete (called by
 	/// [`frame::Producer::abort`] / its drop).
 	pub(crate) fn frame_abort(&mut self, err: Error) {
-		let _ = self.abort(err);
+		let _ = self.clone().abort(err);
 	}
 
 	/// Return the number of frames written so far (completed plus any in-flight).
@@ -444,18 +604,28 @@ impl Producer {
 	}
 
 	/// Mark the group as complete; no more frames will be written.
+	///
+	/// Borrows rather than consumes, so a later failure can still be reported through
+	/// [`abort`](Self::abort). The handle also keeps the cached frames readable.
 	pub fn finish(&mut self) -> Result<()> {
 		let mut state = modify(&self.state)?;
-		state.fin = true;
+		// The recorded count is what tells readers the group ended, so an open frame
+		// would be left out of it and read as a clean end rather than a frame still
+		// coming. Another clone can reach this while the frame's producer holds the
+		// handle, so refuse rather than strand it. Use `abort` to end a group early.
+		if state.partial.is_some() {
+			return Err(Error::FrameOpen);
+		}
+		state.fin = Some(state.offset + state.frames.len());
 		Ok(())
 	}
 
 	/// Abort the group with the given error.
 	///
-	/// No updates can be made after this point. Drops the cached frames so a stale
-	/// [`Consumer`] can't pin their buffers in memory forever; consumers that haven't
-	/// drained yet surface the abort error instead of the leftover cache.
-	pub fn abort(&mut self, err: Error) -> Result<()> {
+	/// Consumes the handle. Drops the cached frames so a stale [`Consumer`] can't pin
+	/// their buffers in memory forever; consumers that haven't drained yet surface the
+	/// abort error instead of the leftover cache.
+	pub fn abort(self, err: Error) -> Result<()> {
 		let mut guard = modify(&self.state)?;
 		guard.abort = Some(err);
 		guard.release();
@@ -469,10 +639,33 @@ impl Producer {
 		self.state.read().abort.is_some()
 	}
 
-	/// This group's cache pool registration, used by the track to pin the latest
-	/// group. `None` when the pool is detached (the unbounded default).
-	pub(crate) fn cache_entry(&self) -> Option<Arc<cache::Entry>> {
-		self.state.read().charge.entry()
+	/// The group's full cached footprint (payload plus fixed overhead), used by the
+	/// track to size this group as an eviction victim.
+	pub(crate) fn cache_size(&self) -> u64 {
+		self.state.read().charge.size()
+	}
+
+	/// Tick of the group's last cache access, driving eviction protection and age
+	/// expiry (see [`cache::Pool::average`]).
+	pub(crate) fn cache_accessed(&self) -> u64 {
+		self.state.read().charge.accessed()
+	}
+
+	/// Enter the group into the evictable population: demoted from the live edge,
+	/// or inserted behind it. Idempotent; a no-op once the group is closed.
+	pub(crate) fn cache_demote(&self) {
+		if let Ok(mut state) = self.state.write() {
+			state.charge.demote();
+		}
+	}
+
+	/// Record a cache access (delivery to a subscriber, a FETCH hit, or a fetched
+	/// backfill's birth), protecting the group from eviction and restarting its
+	/// expiry clock. Stamps through a read guard, whose release never notifies, so
+	/// delivery can't wake every consumer parked on the group. Harmless on a
+	/// closed group: its charge is already cleared.
+	pub(crate) fn cache_refresh(&self) {
+		self.state.read().charge.refresh();
 	}
 
 	/// Create a new consumer for the group.
@@ -484,7 +677,9 @@ impl Producer {
 			#[cfg(feature = "trace")]
 			logical_group: self.logical_group.clone(),
 			index: 0,
-			prefetch: Prefetch::default(),
+			// Untagged: a tagged track attaches the egress meter via `with_meter`
+			// when it hands the consumer to a subscriber/fetch.
+			stats: stats::Meter::default(),
 		}
 	}
 
@@ -517,87 +712,9 @@ impl Clone for Producer {
 			track: self.track.clone(),
 			#[cfg(feature = "trace")]
 			logical_group: self.logical_group.clone(),
-		}
-	}
-}
-
-impl Drop for Producer {
-	fn drop(&mut self) {
-		// See track::Producer::drop: the last producer dropping without a clean finish
-		// releases the cached frames so a stale consumer can't pin their buffers forever.
-		// A finished group keeps its cache so consumers can drain.
-		if !self.state.is_last() {
-			return;
-		}
-		if let Ok(mut state) = modify(&self.state)
-			&& !state.fin
-		{
-			// Dropped without finish() or abort(), so consumers will see
-			// Error::Dropped mid-group. Deliberate ends go through finish()/abort().
-			tracing::warn!(
-				sequence = self.info.sequence,
-				"group::Producer dropped without finish() or abort()"
-			);
-			state.release();
-		}
-	}
-}
-
-/// A small inline batch of completed frames, drained from the shared group state
-/// under one lock and then handed out without re-locking.
-///
-/// Each [`Consumer::read_frame`] otherwise takes the group mutex and allocates a
-/// waker just to clone one `Bytes`; draining a batch amortizes both across `CAP`
-/// frames. Storage is inline and uninitialized (no heap), so a consumer that never
-/// reads whole frames, or drains through a higher-level buffer, pays nothing.
-struct Prefetch {
-	// Initialized, not-yet-taken frames are `frames[pos..len]`; the rest are uninitialized.
-	frames: [MaybeUninit<Frame>; Self::CAP],
-	pos: usize,
-	len: usize,
-}
-
-impl Prefetch {
-	const CAP: usize = 8;
-
-	/// Take the next buffered frame, or `None` if the batch is drained.
-	fn pop(&mut self) -> Option<Frame> {
-		if self.pos == self.len {
-			return None;
-		}
-		// SAFETY: `pos < len`, so this slot was written by `fill` and not yet taken.
-		let frame = unsafe { self.frames[self.pos].assume_init_read() };
-		self.pos += 1;
-		Some(frame)
-	}
-
-	/// Refill with up to `CAP` frames. Must be drained first (`pop` returned `None`).
-	fn fill(&mut self, frames: impl Iterator<Item = Frame>) {
-		debug_assert_eq!(self.pos, self.len, "fill on a non-empty batch would leak frames");
-		self.pos = 0;
-		self.len = 0;
-		for frame in frames.take(Self::CAP) {
-			self.frames[self.len].write(frame);
-			self.len += 1;
-		}
-	}
-}
-
-impl Default for Prefetch {
-	fn default() -> Self {
-		Self {
-			frames: [const { MaybeUninit::uninit() }; Self::CAP],
-			pos: 0,
-			len: 0,
-		}
-	}
-}
-
-impl Drop for Prefetch {
-	fn drop(&mut self) {
-		for slot in &mut self.frames[self.pos..self.len] {
-			// SAFETY: slots in `pos..len` are initialized and were never taken.
-			unsafe { slot.assume_init_drop() };
+			cache: self.cache.clone(),
+			stats: self.stats.clone(),
+			alive: self.alive.clone(),
 		}
 	}
 }
@@ -622,14 +739,14 @@ pub struct Consumer {
 	// NOTE: Cloned readers inherit this offset, but then run in parallel.
 	index: usize,
 
-	// A batch of completed frames drained ahead under one lock (whole-frame reads only).
-	prefetch: Prefetch,
+	// Egress payload meter, set by a tagged track via [`Self::with_meter`]. Empty
+	// (no-op) for an untagged group.
+	stats: stats::Meter,
 }
 
 impl Clone for Consumer {
 	fn clone(&self) -> Self {
-		// A clone shares the channel and inherits `index`, but starts with an empty
-		// prefetch: it re-reads its batch from the shared state, in parallel.
+		// A clone shares the channel and inherits `index`, but then runs in parallel.
 		Self {
 			state: self.state.clone(),
 			info: self.info,
@@ -637,7 +754,9 @@ impl Clone for Consumer {
 			#[cfg(feature = "trace")]
 			logical_group: self.logical_group.clone(),
 			index: self.index,
-			prefetch: Prefetch::default(),
+			// Inherit the meter without re-counting the group: the original already
+			// counted it when the track handed it out.
+			stats: self.stats.clone(),
 		}
 	}
 }
@@ -665,15 +784,77 @@ impl Consumer {
 		None
 	}
 
+	/// Attach an egress payload meter, counting this as one delivered group.
+	/// Called by a tagged track when it hands the consumer to a subscriber or fetch.
+	pub(crate) fn with_meter(mut self, meter: stats::Meter) -> Self {
+		meter.group();
+		self.stats = meter;
+		self
+	}
+
+	/// Whether the group has been aborted (including pool eviction); the abort
+	/// dropped the cached frames, so a held consumer has nothing left to read.
+	pub(crate) fn is_aborted(&self) -> bool {
+		self.state.read().abort.is_some()
+	}
+
+	/// Mark the group as still being read, so a slow drain doesn't expire it.
+	///
+	/// [`Self::read_frames`] stamps the group's cache access once per batch, which
+	/// bounds frames rather than elapsed time. A reader that takes longer than the
+	/// track's `latency_max` to work through one batch (a publisher writing to a
+	/// flow-controlled peer, say) calls this between frames, or the rest of the group
+	/// is expired out from under it mid-serve. [`Self::read_frame`] stamps on every
+	/// call and needs no help.
+	///
+	/// Cheap and idempotent within a coarse clock tick, so calling it per frame is
+	/// fine.
+	pub fn keep_alive(&self) {
+		self.state.read().charge.refresh();
+	}
+
+	/// Record a cache access from the consumer side: a parked group re-offered to
+	/// its subscriber. Same stamp as [`Producer::cache_refresh`].
+	pub(crate) fn cache_refresh(&self) {
+		self.keep_alive();
+	}
+
+	/// Park `waiter` until the group closes (finish, abort, or eviction). Spliced
+	/// subscribers register on parked groups so an eviction wakes them; a group
+	/// that already closed cleanly can never abort, so no waiter is needed.
+	pub(crate) fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<()> {
+		self.state.poll_closed(waiter)
+	}
+
 	/// The parent track's timescale.
 	pub fn timescale(&self) -> Timescale {
 		self.track.timescale
 	}
 
+	/// The number of frames written so far (completed plus any in-flight), independent of
+	/// how many this consumer has read. The final total once the group is finished.
+	pub fn frame_count(&self) -> usize {
+		let state = self.state.read();
+		state
+			.fin
+			.unwrap_or(state.offset + state.frames.len() + state.partial.is_some() as usize)
+	}
+
+	/// Advance the read cursor to `sequence`, skipping every frame below it.
+	///
+	/// Skipped frames are never returned, and an eviction confined to them is not a gap:
+	/// reads resume at the cursor instead of failing with [`Error::Lagged`]. An eviction at
+	/// or above the cursor still fails, because the caller asked for that frame. The cursor
+	/// only moves forward; a `sequence` at or below it is a no-op.
+	pub fn skip_to(&mut self, sequence: u64) {
+		let sequence = usize::try_from(sequence).unwrap_or(usize::MAX);
+		self.index = self.index.max(sequence);
+	}
+
 	// A helper to automatically apply Dropped if the state is closed without an error.
 	fn poll<F, R>(&self, waiter: &kio::Waiter, f: F) -> Poll<Result<R>>
 	where
-		F: Fn(&kio::Ref<'_, GroupState>) -> Poll<Result<R>>,
+		F: FnMut(&kio::Ref<'_, GroupState>) -> Poll<Result<R>>,
 	{
 		Poll::Ready(match ready!(self.state.poll(waiter, f)) {
 			Ok(res) => res,
@@ -694,7 +875,9 @@ impl Consumer {
 		let Some((info, source, _)) = ready!(self.poll_next_frame_source(waiter)?) else {
 			return Poll::Ready(Ok(None));
 		};
-		Poll::Ready(Ok(Some(frame::Consumer::new(self.state.clone(), info, source))))
+		Poll::Ready(Ok(Some(
+			frame::Consumer::new(self.state.clone(), info, source).with_meter(self.stats.clone()),
+		)))
 	}
 
 	/// Poll for the next frame and start an outbound trace of it.
@@ -721,7 +904,7 @@ impl Consumer {
 			None => crate::trace::ObjectTrace::disabled(),
 		};
 		// The copy waited from the instant ingress made the frame readable until now,
-		// where its clone starts. A prefetched frame carries no readable instant.
+		// where its clone starts.
 		let clone = match ready_ns.filter(|_| object.records_phases()) {
 			Some(ready_ns) => {
 				let now = crate::trace::now_ns();
@@ -730,7 +913,7 @@ impl Consumer {
 			}
 			None => object.phase(crate::trace::ObjectPhase::Clone),
 		};
-		let frame = frame::Consumer::new(self.state.clone(), info, source);
+		let frame = frame::Consumer::new(self.state.clone(), info, source).with_meter(self.stats.clone());
 		clone.finish(crate::trace::ObjectOutcome::Success);
 		Poll::Ready(Ok(Some((frame, object))))
 	}
@@ -742,16 +925,6 @@ impl Consumer {
 		&mut self,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<(frame::Info, frame::Source, Option<u64>)>>> {
-		// Hand out any frames a prior read_frame prefetched before touching the tail.
-		if let Some(frame) = self.prefetch.pop() {
-			self.index += 1;
-			let info = frame::Info {
-				size: frame.payload.len() as u64,
-				timestamp: frame.timestamp,
-			};
-			return Poll::Ready(Ok(Some((info, frame::Source::Complete(frame.payload), None))));
-		}
-
 		let index = self.index;
 		let Some(source) = ready!(self.poll(waiter, |state| {
 			state
@@ -762,76 +935,126 @@ impl Consumer {
 		};
 
 		self.index += 1;
+		self.stats.frames(1);
 		Poll::Ready(Ok(Some(source)))
 	}
 
 	/// Read the next frame (timestamp and payload) all at once, without blocking.
+	///
+	/// Use [`Self::read_frames`] to pull a whole batch under one lock; a group of small
+	/// frames drains several times faster that way.
 	pub fn poll_read_frame(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<frame::Frame>>> {
-		// Fast path: serve from the prefetched batch without locking or allocating a waker.
-		if let Some(frame) = self.prefetch.pop() {
-			self.index += 1;
-			return Poll::Ready(Ok(Some(frame)));
-		}
-
-		// The batch is drained: refill it under a single lock, registering the waiter if
-		// nothing is ready. Borrow the two fields disjointly so the closure can fill.
 		let index = self.index;
-		let prefetch = &mut self.prefetch;
-		let res = self.state.poll(waiter, |state| {
+		let frame = ready!(self.poll(waiter, |state| {
 			if index < state.offset {
 				return Poll::Ready(Err(Error::Lagged));
 			}
-			// `local` can run past the buffered count when frames were cleared or evicted out
-			// from under us (abort, unfinished drop, an eviction gap); clamp so `range` never
-			// panics on an out-of-bounds start. `fill` always resets the batch, so an empty
-			// range leaves `len == 0` and the terminal checks below resolve abort/fin/pending.
-			let local = (index - state.offset).min(state.frames.len());
-			prefetch.fill(state.frames.range(local..).cloned());
-			if prefetch.len > 0 {
-				// Mark the group recently read so the cache pool keeps it over staler
-				// groups. Touching once per batch fill is enough; the drained pops that
-				// follow serve from the prefetch without re-locking.
-				state.charge.touch();
-				return Poll::Ready(Ok(()));
+			if let Some(frame) = state.frames.get(index - state.offset) {
+				// A frame read is a cache access: stamp it so expiry and the eviction
+				// walk spare a group a consumer is actively draining.
+				state.charge.refresh();
+				return Poll::Ready(Ok(Some(frame.clone())));
 			}
 			// Nothing completed at `index`: an in-flight tail waits, otherwise resolve
 			// the terminal state (whole-frame reads never stream the partial).
-			if let Some(err) = &state.abort {
-				return Poll::Ready(Err(err.clone()));
-			}
-			if state.fin {
-				return Poll::Ready(Ok(()));
-			}
-			Poll::Pending
-		});
+			state.poll_terminal(index).map_ok(|()| None)
+		})?);
 
-		match ready!(res) {
-			Ok(Ok(())) => {}
-			Ok(Err(err)) => return Poll::Ready(Err(err)),
-			Err(state) => return Poll::Ready(Err(state.abort.clone().unwrap_or(Error::Dropped))),
+		if let Some(frame) = &frame {
+			self.index += 1;
+			self.stats.frames(1);
+			self.stats.bytes(frame.payload.len() as u64);
 		}
 
-		Poll::Ready(Ok(self.prefetch.pop().inspect(|_| {
-			self.index += 1;
-		})))
+		Poll::Ready(Ok(frame))
 	}
 
 	/// Read the next frame (timestamp and payload) all at once.
 	pub async fn read_frame(&mut self) -> Result<Option<frame::Frame>> {
-		// Serve from the prefetched batch without building a future or allocating a waker.
-		if let Some(frame) = self.prefetch.pop() {
-			self.index += 1;
-			return Ok(Some(frame));
-		}
 		kio::wait(|waiter| self.poll_read_frame(waiter)).await
 	}
 
-	/// Poll for the final number of frames in the group.
-	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64>> {
-		self.poll(waiter, |state| state.poll_finished())
+	/// Fill `out` with every frame that is ready, up to its capacity, without blocking.
+	///
+	/// Returns how many frames were written; they're in [`frame::Buffer::filled`]. The
+	/// buffer's previous batch is dropped first, so one buffer serves a whole group.
+	///
+	/// This is a *short* read: it returns as soon as anything is ready rather than
+	/// waiting for `out` to fill, so a partial batch does not mean the group ended.
+	/// Only a count of `0` does (and only for a non-zero capacity).
+	///
+	/// One stamp covers the whole batch, so a slow drain calls
+	/// [`Self::keep_alive`] between frames.
+	pub fn poll_read_frames<const N: usize>(
+		&mut self,
+		waiter: &kio::Waiter,
+		out: &mut frame::Buffer<N>,
+	) -> Poll<Result<usize>> {
+		// Drop the previous batch before taking the lock: deallocating payloads is the
+		// caller's cost to pay, not something to hold the group's mutex through.
+		out.clear();
+
+		let index = self.index;
+		let res = self.poll(waiter, |state| {
+			if index < state.offset {
+				return Poll::Ready(Err(Error::Lagged));
+			}
+			// `local` can run past the buffered count when frames were cleared or evicted
+			// out from under us (abort, unfinished drop, an eviction gap); clamp so
+			// `range` never panics on an out-of-bounds start.
+			let local = (index - state.offset).min(state.frames.len());
+			if out.fill(state.frames.range(local..).cloned()) > 0 {
+				// One stamp covers the whole batch.
+				state.charge.refresh();
+				return Poll::Ready(Ok(()));
+			}
+			// An empty fill means nothing completed at `index`: park on an in-flight
+			// tail, otherwise resolve the terminal state. A finished group resolves to
+			// `Ok`, leaving the zero count to report the end.
+			state.poll_terminal(index)
+		});
+
+		// A `Pending` here leaves `out` cleared, which is what an empty batch should look
+		// like to a caller that inspects it anyway.
+		ready!(res)?;
+
+		let filled = out.filled().len();
+		self.index += filled;
+		// Count the whole batch once, under no lock.
+		self.stats.frames(filled as u64);
+		self.stats
+			.bytes(out.filled().iter().map(|f| f.payload.len() as u64).sum());
+
+		Poll::Ready(Ok(filled))
 	}
 
-	/// Block until the group is finished, returning the number of frames in the group.
+	/// Fill `out` with every frame that is ready, blocking until at least one is or the
+	/// group ends. Returns the batch, empty only at the end of the group.
+	///
+	/// See [`Self::poll_read_frames`] for the short-read semantics.
+	pub async fn read_frames<'a, const N: usize>(
+		&mut self,
+		out: &'a mut frame::Buffer<N>,
+	) -> Result<&'a mut [frame::Frame]> {
+		// The closure reborrows `out` for less than `'a`, so the buffer is free again
+		// once the wait resolves.
+		kio::wait(|waiter| self.poll_read_frames(waiter, out)).await?;
+		Ok(out.filled_mut())
+	}
+
+	/// Poll until the group terminates, returning this cursor's next frame index.
+	pub fn poll_finished(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64>> {
+		let index = self.index;
+		ready!(self.poll(waiter, |state| state.poll_end(index)))?;
+		Poll::Ready(Ok(index as u64))
+	}
+
+	/// Block until the group terminates, returning this cursor's next frame index.
+	///
+	/// This answers for the cursor, not the group: a reader that drained every frame gets the
+	/// clean end even if the group was aborted afterwards to release its cache, while one that
+	/// stopped short gets that abort. A prior [`Self::skip_to`] contributes to the index even
+	/// though those frames were not read. Use [`Self::frame_count`] for the producer's total.
 	pub async fn finished(&mut self) -> Result<u64> {
 		kio::wait(|waiter| self.poll_finished(waiter)).await
 	}
@@ -856,8 +1079,25 @@ impl Fetch {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use crate::model::test_tracing::count_drop_warnings;
 	use bytes::Bytes;
 	use futures::FutureExt;
+
+	/// [`FRAME_SLOTS`] is std's rounding, not ours, so measure it: a larger real value
+	/// would undercharge every cached group without touching a line of this crate.
+	#[test]
+	fn one_frame_fits_the_charged_slots() {
+		let mut frames: VecDeque<Frame> = VecDeque::new();
+		frames.push_back(Frame {
+			timestamp: Timestamp::ZERO,
+			payload: Bytes::new(),
+		});
+		let capacity = frames.capacity();
+		assert!(
+			capacity <= FRAME_SLOTS,
+			"a one-frame deque now allocates {capacity} slots"
+		);
+	}
 
 	#[test]
 	fn basic_frame_reading() {
@@ -877,6 +1117,367 @@ mod test {
 		assert_eq!(f1.size, 6);
 		let end = consumer.next_frame().now_or_never().unwrap().unwrap();
 		assert!(end.is_none());
+	}
+
+	/// Write `n` frames with payloads "0".."n-1" into a fresh group.
+	fn filled_group(n: usize) -> Producer {
+		let mut producer = Info { sequence: 0 }.produce();
+		for i in 0..n {
+			producer
+				.write_frame(Timestamp::ZERO, Bytes::from(i.to_string()))
+				.unwrap();
+		}
+		producer
+	}
+
+	/// The payload strings of a batch.
+	fn payloads(frames: &[Frame]) -> Vec<String> {
+		frames
+			.iter()
+			.map(|frame| String::from_utf8(frame.payload.to_vec()).unwrap())
+			.collect()
+	}
+
+	/// Drain a consumer through a batch buffer of `N`, collecting payload strings.
+	fn drain<const N: usize>(consumer: &mut Consumer) -> Vec<String> {
+		let mut buf = frame::Buffer::<N>::new();
+		let mut seen = Vec::new();
+		loop {
+			let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+			if batch.is_empty() {
+				break;
+			}
+			seen.extend(payloads(batch));
+		}
+		seen
+	}
+
+	/// `create_frame` borrows its producer exclusively, but `Producer` is `Clone`, so a
+	/// second handle can reach the whole-frame writes while a frame is still open.
+	/// Appending there would hand readers the new frames before the one opened first,
+	/// so every whole-frame path refuses instead.
+	#[test]
+	fn writes_are_refused_while_a_frame_is_open() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let mut other = producer.clone();
+
+		// One handle opens a frame and holds it, incomplete.
+		let mut open = producer
+			.create_frame(frame::Info {
+				size: 4,
+				timestamp: Timestamp::ZERO,
+			})
+			.unwrap();
+
+		let mut buf = frame::Buffer::<4>::new();
+		buf.push(frame::Frame {
+			timestamp: Timestamp::ZERO,
+			payload: Bytes::from_static(b"batch"),
+		})
+		.unwrap();
+
+		assert!(matches!(other.write_frames(&mut buf), Err(Error::FrameOpen)));
+		assert_eq!(buf.len(), 1, "the batch is still the caller's");
+		assert!(matches!(
+			other.write_frame(Timestamp::ZERO, Bytes::from_static(b"single")),
+			Err(Error::FrameOpen)
+		));
+		assert!(matches!(
+			other
+				.create_frame(frame::Info {
+					size: 1,
+					timestamp: Timestamp::ZERO,
+				})
+				.err(),
+			Some(Error::FrameOpen)
+		));
+
+		// Once the open frame lands, the group takes writes again in order.
+		open.write(&b"open"[..]).unwrap();
+		open.finish().unwrap();
+		other.write_frames(&mut buf).unwrap();
+		other.finish().unwrap();
+
+		let mut consumer = other.consume();
+		assert_eq!(drain::<4>(&mut consumer), ["open", "batch"]);
+	}
+
+	/// Finishing records the frame count, and a batch read consults that count to
+	/// decide the group ended. `create_frame` borrows its producer exclusively, but
+	/// `Producer` is `Clone`, so a second handle can finish the group while the first
+	/// is still writing a frame. The open frame would be left out of the count and
+	/// read as a clean end of group, so a publisher would close the stream without
+	/// ever sending it.
+	#[test]
+	fn finish_is_refused_while_a_frame_is_open() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let mut other = producer.clone();
+		let mut consumer = producer.consume();
+
+		let mut frame = producer
+			.create_frame(frame::Info {
+				size: 4,
+				timestamp: Timestamp::ZERO,
+			})
+			.unwrap();
+
+		assert!(matches!(other.finish(), Err(Error::FrameOpen)));
+
+		// Not "the group ended": the batch read parks until the frame lands.
+		let mut buf = frame::Buffer::<4>::new();
+		assert!(
+			consumer.read_frames(&mut buf).now_or_never().is_none(),
+			"an open frame must not read as the end of the group"
+		);
+
+		frame.write(&b"open"[..]).unwrap();
+		frame.finish().unwrap();
+		other.finish().unwrap();
+
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert_eq!(batch.len(), 1);
+		assert_eq!(batch[0].payload, Bytes::from_static(b"open"));
+	}
+
+	#[test]
+	fn write_frames_appends_the_whole_batch() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let mut buf = frame::Buffer::<8>::new();
+		for i in 0..5u8 {
+			buf.push(frame::Frame {
+				timestamp: Timestamp::ZERO,
+				payload: Bytes::from(i.to_string()),
+			})
+			.unwrap();
+		}
+		producer.write_frames(&mut buf).unwrap();
+		assert!(buf.is_empty(), "the batch was drained");
+		producer.finish().unwrap();
+
+		let mut consumer = producer.consume();
+		assert_eq!(drain::<8>(&mut consumer), ["0", "1", "2", "3", "4"]);
+	}
+
+	/// A rejected frame must leave both the group and the batch untouched, or the
+	/// caller has no way to tell what was written.
+	#[test]
+	fn write_frames_rejects_the_batch_atomically() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let mut buf = frame::Buffer::<4>::new();
+		buf.push(frame::Frame {
+			timestamp: Timestamp::ZERO,
+			payload: Bytes::from_static(b"ok"),
+		})
+		.unwrap();
+		// Larger than the group's whole byte budget.
+		buf.push(frame::Frame {
+			timestamp: Timestamp::ZERO,
+			payload: Bytes::from(vec![0u8; MAX_CACHE_BYTES as usize + 1]),
+		})
+		.unwrap();
+
+		assert!(matches!(producer.write_frames(&mut buf), Err(Error::FrameTooLarge)));
+		assert_eq!(buf.len(), 2, "the batch is still the caller's");
+
+		producer.finish().unwrap();
+		let mut consumer = producer.consume();
+		assert!(drain::<4>(&mut consumer).is_empty(), "nothing was written");
+	}
+
+	/// A batch rejected mid-validation must leave the caller's frames byte-identical,
+	/// including their timestamps: converting in place would compound scale loss if
+	/// the batch is retried against another track.
+	#[test]
+	fn write_frames_leaves_a_rejected_batch_unconverted() {
+		use crate::Timescale;
+
+		let mut producer = Producer::new(
+			Info { sequence: 0 },
+			track::Info::default().with_timescale(Timescale::MICRO),
+			Default::default(),
+		);
+
+		let mut buf = frame::Buffer::<4>::new();
+		buf.push(frame::Frame {
+			timestamp: Timestamp::from_millis(1).unwrap(),
+			payload: Bytes::from_static(b"ok"),
+		})
+		.unwrap();
+		// Refused after the first frame would already have been converted in place.
+		buf.push(frame::Frame {
+			timestamp: Timestamp::from_millis(2).unwrap(),
+			payload: Bytes::from(vec![0u8; MAX_CACHE_BYTES as usize + 1]),
+		})
+		.unwrap();
+
+		assert!(matches!(producer.write_frames(&mut buf), Err(Error::FrameTooLarge)));
+		let kept = buf.filled();
+		assert_eq!(kept.len(), 2, "the batch is still the caller's");
+		assert_eq!(kept[0].timestamp.scale(), Timescale::MILLI, "timestamp was rewritten");
+		assert_eq!(kept[0].timestamp.value(), 1);
+	}
+
+	/// A batch that is accepted still converts into the track's scale.
+	#[test]
+	fn write_frames_converts_into_the_track_scale() {
+		use crate::Timescale;
+
+		let mut producer = Producer::new(
+			Info { sequence: 0 },
+			track::Info::default().with_timescale(Timescale::MICRO),
+			Default::default(),
+		);
+
+		let mut buf = frame::Buffer::<4>::new();
+		buf.push(frame::Frame {
+			timestamp: Timestamp::from_millis(1).unwrap(),
+			payload: Bytes::from_static(b"x"),
+		})
+		.unwrap();
+		producer.write_frames(&mut buf).unwrap();
+		producer.finish().unwrap();
+
+		let frame = producer
+			.consume()
+			.read_frame()
+			.now_or_never()
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(frame.timestamp.scale(), Timescale::MICRO);
+		assert_eq!(frame.timestamp.value(), 1000);
+	}
+
+	#[test]
+	fn buffer_push_refuses_past_capacity() {
+		let mut buf = frame::Buffer::<2>::new();
+		let frame = || frame::Frame {
+			timestamp: Timestamp::ZERO,
+			payload: Bytes::from_static(b"x"),
+		};
+		buf.push(frame()).unwrap();
+		buf.push(frame()).unwrap();
+		assert!(buf.is_full());
+		assert!(buf.push(frame()).is_err(), "a full buffer hands the frame back");
+	}
+
+	/// A partially consumed drain still empties the buffer, dropping the rest.
+	#[test]
+	fn buffer_drain_empties_even_when_abandoned() {
+		let mut buf = frame::Buffer::<4>::new();
+		for i in 0..4u8 {
+			buf.push(frame::Frame {
+				timestamp: Timestamp::ZERO,
+				payload: Bytes::from(vec![i; 1]),
+			})
+			.unwrap();
+		}
+		let taken: Vec<_> = buf.drain().take(2).collect();
+		assert_eq!(taken.len(), 2);
+		assert!(buf.is_empty(), "an abandoned drain still empties the buffer");
+	}
+
+	#[test]
+	fn read_frames_fills_whole_batch() {
+		let mut producer = filled_group(5);
+		producer.finish().unwrap();
+
+		let mut consumer = producer.consume();
+		let mut buf = frame::Buffer::<8>::new();
+
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert_eq!(payloads(batch), ["0", "1", "2", "3", "4"]);
+
+		// A finished group reports the end with an empty batch.
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert!(batch.is_empty());
+	}
+
+	#[test]
+	fn read_frames_bounded_by_capacity() {
+		let mut producer = filled_group(5);
+		producer.finish().unwrap();
+
+		let mut consumer = producer.consume();
+		assert_eq!(drain::<2>(&mut consumer), ["0", "1", "2", "3", "4"]);
+	}
+
+	#[test]
+	fn read_frames_resumes_after_a_single_read() {
+		let mut producer = filled_group(12);
+		producer.finish().unwrap();
+
+		let mut consumer = producer.consume();
+		let first = consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
+		assert_eq!(first.payload, Bytes::from_static(b"0"));
+
+		assert_eq!(
+			drain::<8>(&mut consumer),
+			["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]
+		);
+	}
+
+	#[test]
+	fn read_frames_returns_short_instead_of_waiting() {
+		let mut producer = filled_group(2);
+
+		let mut consumer = producer.consume();
+		let mut buf = frame::Buffer::<8>::new();
+
+		// The group is still open, so the batch is short rather than blocking for more.
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert_eq!(payloads(batch), ["0", "1"]);
+
+		// Nothing left and no terminal state: this one parks.
+		assert!(consumer.read_frames(&mut buf).now_or_never().is_none());
+
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"2")).unwrap();
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert_eq!(payloads(batch), ["2"]);
+	}
+
+	#[test]
+	fn read_frames_reports_an_abort() {
+		let producer = filled_group(2);
+		let mut consumer = producer.consume();
+		producer.abort(Error::Cancel).unwrap();
+
+		// The abort released the cached frames, so nothing survives it.
+		let mut buf = frame::Buffer::<8>::new();
+		let res = consumer.read_frames(&mut buf).now_or_never().unwrap();
+		assert!(matches!(res, Err(Error::Cancel)));
+	}
+
+	/// A refill drops the previous batch, so a reused buffer never accumulates frames.
+	#[test]
+	fn read_frames_refill_replaces_the_previous_batch() {
+		let mut producer = filled_group(3);
+		producer.finish().unwrap();
+
+		let mut consumer = producer.consume();
+		let mut buf = frame::Buffer::<2>::new();
+
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert_eq!(payloads(batch), ["0", "1"]);
+
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert_eq!(payloads(batch), ["2"]);
+		assert_eq!(buf.filled().len(), 1, "the buffer holds only the latest batch");
+	}
+
+	#[test]
+	fn read_frames_zero_capacity_reads_nothing() {
+		let mut producer = filled_group(2);
+		producer.finish().unwrap();
+
+		let mut consumer = producer.consume();
+		let mut buf = frame::Buffer::<0>::new();
+		let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+		assert!(batch.is_empty());
+
+		// The reader did not advance.
+		let frame = consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
+		assert_eq!(frame.payload, Bytes::from_static(b"0"));
 	}
 
 	#[test]
@@ -968,7 +1569,7 @@ mod test {
 
 	#[test]
 	fn abort_propagates() {
-		let mut producer = Info { sequence: 0 }.produce();
+		let producer = Info { sequence: 0 }.produce();
 		let mut consumer = producer.consume();
 		producer.abort(crate::Error::Cancel).unwrap();
 
@@ -987,7 +1588,7 @@ mod test {
 		let _consumer = producer.consume();
 		assert_eq!(producer.state.read().frames.len(), 1);
 
-		producer.abort(crate::Error::Cancel).unwrap();
+		producer.clone().abort(crate::Error::Cancel).unwrap();
 
 		let state = producer.state.read();
 		assert!(state.frames.is_empty(), "cached frames should be dropped on abort");
@@ -1012,6 +1613,37 @@ mod test {
 
 		let result = consumer.next_frame().now_or_never().unwrap();
 		assert!(matches!(result, Err(crate::Error::Dropped)));
+	}
+
+	#[test]
+	fn drop_after_abort_does_not_warn() {
+		let warns = count_drop_warnings("group::Producer dropped without finish", || {
+			let producer = Info { sequence: 0 }.produce();
+			let keep = producer.clone();
+			let mut writer = producer.clone();
+			writer
+				.write_frame(Timestamp::ZERO, Bytes::from_static(b"data"))
+				.unwrap();
+			let _consumer = producer.consume();
+			writer.abort(crate::Error::Cancel).unwrap();
+			drop(keep);
+		});
+		assert_eq!(warns, 0, "abort-then-drop must not emit unfinished-producer WARN");
+	}
+
+	#[test]
+	fn drop_unfinished_warns() {
+		let warns = count_drop_warnings("group::Producer dropped without finish", || {
+			let producer = Info { sequence: 0 }.produce();
+			let mut writer = producer.clone();
+			writer
+				.write_frame(Timestamp::ZERO, Bytes::from_static(b"data"))
+				.unwrap();
+			let _consumer = producer.consume();
+			drop(writer);
+			drop(producer);
+		});
+		assert!(warns >= 1, "unfinished drop must emit unfinished-producer WARN");
 	}
 
 	#[test]
@@ -1051,8 +1683,8 @@ mod test {
 	fn eviction_drops_old_frames() {
 		let mut producer = Info { sequence: 0 }.produce();
 
-		// Write frames that total more than MAX_GROUP_CACHE.
-		let big = Bytes::from(vec![0u8; MAX_GROUP_CACHE as usize]);
+		// Write frames that total more than MAX_CACHE_BYTES.
+		let big = Bytes::from(vec![0u8; MAX_CACHE_BYTES as usize]);
 		producer.write_frame(Timestamp::ZERO, big.clone()).unwrap();
 		producer.write_frame(Timestamp::ZERO, big).unwrap();
 
@@ -1060,7 +1692,7 @@ mod test {
 		let state = producer.state.read();
 		assert_eq!(state.offset, 1);
 		assert_eq!(state.frames.len(), 1);
-		assert_eq!(state.frames[0].payload.len(), MAX_GROUP_CACHE as usize);
+		assert_eq!(state.frames[0].payload.len(), MAX_CACHE_BYTES as usize);
 	}
 
 	#[cfg(feature = "trace")]
@@ -1068,7 +1700,7 @@ mod test {
 	fn ready_timestamps_follow_cached_frames() {
 		let mut producer = Info { sequence: 0 }.produce();
 		let consumer = producer.consume();
-		let payload = Bytes::from(vec![0; (MAX_GROUP_CACHE / 2) as usize]);
+		let payload = Bytes::from(vec![0; (MAX_CACHE_BYTES / 2) as usize]);
 		let mut timestamps = Vec::new();
 
 		for index in 0..12 {
@@ -1188,13 +1820,40 @@ mod test {
 	fn next_frame_returns_cache_full_on_tombstone() {
 		let mut producer = Info { sequence: 0 }.produce();
 
-		let big = Bytes::from(vec![0u8; MAX_GROUP_CACHE as usize]);
+		let big = Bytes::from(vec![0u8; MAX_CACHE_BYTES as usize]);
 		producer.write_frame(Timestamp::ZERO, big.clone()).unwrap();
 		producer.write_frame(Timestamp::ZERO, big).unwrap();
 
 		let mut consumer = producer.consume();
 		// First frame was evicted, next_frame should return Lagged.
 		let result = consumer.next_frame().now_or_never().unwrap();
+		assert!(matches!(result, Err(crate::Error::Lagged)));
+	}
+
+	/// A cursor at the eviction boundary never asked for the missing frames, so the read
+	/// proceeds at the retained tail; a cursor one below it has a gap and lags.
+	#[test]
+	fn skip_to_tolerates_an_eviction_below_it() {
+		let mut producer = Info { sequence: 0 }.produce();
+
+		// Two oversized frames overflow the budget once the small frame lands: frames 0
+		// and 1 evict, frame 2 is retained.
+		let big = Bytes::from(vec![0u8; MAX_CACHE_BYTES as usize]);
+		producer.write_frame(Timestamp::ZERO, big.clone()).unwrap();
+		producer.write_frame(Timestamp::ZERO, big).unwrap();
+		producer
+			.write_frame(Timestamp::ZERO, Bytes::from_static(b"tail"))
+			.unwrap();
+		assert_eq!(producer.state.read().offset, 2);
+
+		let mut reader = producer.consume();
+		reader.skip_to(2);
+		let frame = reader.next_frame().now_or_never().unwrap().unwrap().unwrap();
+		assert_eq!(frame.size, 4);
+
+		let mut behind = producer.consume();
+		behind.skip_to(1);
+		let result = behind.next_frame().now_or_never().unwrap();
 		assert!(matches!(result, Err(crate::Error::Lagged)));
 	}
 
@@ -1235,11 +1894,12 @@ mod test {
 		assert!(end.is_none());
 	}
 
-	/// Reading more than one prefetch batch drains every frame in order across the
-	/// batch boundary (the refill starts exactly where the previous batch ended).
+	/// Refilling a buffer several times drains every frame in order across the batch
+	/// boundary (each refill starts exactly where the previous batch ended).
 	#[test]
-	fn read_frame_crosses_prefetch_batches() {
-		let n = Prefetch::CAP * 3 + 5;
+	fn read_frames_crosses_batches() {
+		const CAP: usize = 8;
+		let n = CAP * 3 + 5;
 		let mut producer = Info { sequence: 0 }.produce();
 		for i in 0..n {
 			producer
@@ -1249,14 +1909,89 @@ mod test {
 		producer.finish().unwrap();
 
 		let mut consumer = producer.consume();
-		for i in 0..n {
-			let frame = consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
-			assert_eq!(frame.payload, Bytes::from(vec![i as u8; 4]));
+		let mut buf = frame::Buffer::<CAP>::new();
+		let mut seen = 0;
+		loop {
+			let batch = consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap();
+			if batch.is_empty() {
+				break;
+			}
+			for frame in batch.iter() {
+				assert_eq!(frame.payload, Bytes::from(vec![seen as u8; 4]));
+				seen += 1;
+			}
 		}
+		assert_eq!(seen, n);
 		assert!(consumer.read_frame().now_or_never().unwrap().unwrap().is_none());
 	}
 
-	/// `next_frame` drains frames a prior `read_frame` prefetched, preserving order.
+	/// A finished group is still aborted once its frames are released to free memory (the
+	/// track's latency window, or the cache pool). A reader that already drained every frame
+	/// is missing nothing, so it must see the clean end of group rather than the abort.
+	#[test]
+	fn abort_after_finish_keeps_the_clean_end_for_a_drained_reader() {
+		let mut producer = Info { sequence: 0 }.produce();
+		producer
+			.write_frame(Timestamp::ZERO, Bytes::from_static(b"hello"))
+			.unwrap();
+		producer.finish().unwrap();
+
+		let mut drained = producer.consume();
+		let mut behind = producer.consume();
+		let frame = drained.read_frame().now_or_never().unwrap().unwrap().unwrap();
+		assert_eq!(frame.payload, Bytes::from_static(b"hello"));
+
+		producer.abort(Error::Old).unwrap();
+
+		// Drained everything before the abort: nothing is missing.
+		assert!(drained.read_frame().now_or_never().unwrap().unwrap().is_none());
+		assert!(drained.next_frame().now_or_never().unwrap().unwrap().is_none());
+
+		// Never read the frame, and its bytes are gone: a truncated stream, not a clean end.
+		assert!(matches!(behind.read_frame().now_or_never().unwrap(), Err(Error::Old)));
+	}
+
+	/// `finished` answers for the cursor: a drained reader gets the clean end even after the
+	/// abort that released the cache, and one that stopped short gets that abort. The
+	/// producer's total stays available on `frame_count`.
+	#[test]
+	fn finished_answers_for_the_cursor() {
+		let mut producer = Info { sequence: 0 }.produce();
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
+		producer.finish().unwrap();
+
+		let mut drained = producer.consume();
+		let mut behind = producer.consume();
+		while drained.read_frame().now_or_never().unwrap().unwrap().is_some() {}
+		behind.read_frame().now_or_never().unwrap().unwrap().unwrap();
+
+		producer.abort(Error::Old).unwrap();
+
+		assert_eq!(drained.finished().now_or_never().unwrap().unwrap(), 2);
+		assert!(matches!(behind.finished().now_or_never().unwrap(), Err(Error::Old)));
+		assert_eq!(behind.frame_count(), 2);
+	}
+
+	/// A cursor whose next frame was evicted from the front of a live group can never reach
+	/// the end, so `finished` reports the gap instead of parking forever.
+	#[test]
+	fn finished_reports_a_lagged_cursor() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let mut consumer = producer.consume();
+
+		// Two frames at the cache budget, so the second write evicts the first.
+		let big = Bytes::from(vec![0u8; MAX_CACHE_BYTES as usize]);
+		producer.write_frame(Timestamp::ZERO, big.clone()).unwrap();
+		producer.write_frame(Timestamp::ZERO, big).unwrap();
+
+		assert!(matches!(
+			consumer.finished().now_or_never().unwrap(),
+			Err(Error::Lagged)
+		));
+	}
+
+	/// `next_frame` picks up where a prior `read_frame` left off, preserving order.
 	#[test]
 	fn interleave_read_and_next_frame() {
 		let mut producer = Info { sequence: 0 }.produce();
@@ -1266,11 +2001,10 @@ mod test {
 		producer.finish().unwrap();
 
 		let mut consumer = producer.consume();
-		// The first whole-frame read prefetches all five frames into the batch.
 		let f0 = consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
 		assert_eq!(f0.payload, Bytes::from(vec![0u8; 1]));
 
-		// next_frame must continue from the batch, not skip ahead or repeat.
+		// next_frame must continue from there, not skip ahead or repeat.
 		for i in 1..5u8 {
 			let mut f = consumer.next_frame().now_or_never().unwrap().unwrap().unwrap();
 			let data = f.read_all().now_or_never().unwrap().unwrap();
@@ -1299,20 +2033,52 @@ mod test {
 		assert!(matches!(result, Err(Error::Cancel)), "expected Cancel, got {result:?}");
 	}
 
-	/// Dropping a consumer mid-batch must drop the buffered-but-untaken frames
+	/// Dropping a filled buffer must drop its frames rather than leak them
 	/// (exercises the `MaybeUninit` Drop path; run under miri to catch leaks/UB).
 	#[test]
-	fn drop_with_partial_batch() {
+	fn drop_with_a_filled_buffer() {
+		const CAP: usize = 8;
 		let mut producer = Info { sequence: 0 }.produce();
-		for _ in 0..Prefetch::CAP {
+		for _ in 0..CAP {
 			producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"x")).unwrap();
 		}
 		producer.finish().unwrap();
 
 		let mut consumer = producer.consume();
-		// Take one frame so the batch is filled but only partially drained.
-		let _ = consumer.read_frame().now_or_never().unwrap().unwrap().unwrap();
-		drop(consumer);
+		let mut buf = frame::Buffer::<CAP>::new();
+		// Fill the buffer, then drop it without taking anything out.
+		assert_eq!(
+			consumer.read_frames(&mut buf).now_or_never().unwrap().unwrap().len(),
+			CAP
+		);
+		drop(buf);
+	}
+
+	/// A parked chunk reader is woken by each chunk write. kio only notifies when
+	/// a write guard was mutably accessed, so `frame_notify` must mark the guard
+	/// modified; a guard dropped untouched wakes nobody and the reader would
+	/// stall until the frame completed.
+	#[tokio::test]
+	async fn chunk_write_wakes_parked_reader() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let mut consumer = producer.consume();
+		let mut frame = producer
+			.create_frame(frame::Info {
+				size: 6,
+				timestamp: Timestamp::ZERO,
+			})
+			.unwrap();
+		let mut f = consumer.next_frame().await.unwrap().unwrap();
+		let handle = tokio::spawn(async move { f.read_chunk().await });
+		// Let the reader park on the empty partial before the chunk lands.
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		frame.write(Bytes::from_static(b"foo")).unwrap();
+		let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+			.await
+			.expect("parked chunk reader was never woken by the chunk write")
+			.unwrap()
+			.unwrap();
+		assert_eq!(chunk, Some(Bytes::from_static(b"foo")));
 	}
 
 	/// A frame whose timestamp is at a different scale is converted to the group's
@@ -1324,6 +2090,7 @@ mod test {
 		let mut producer = Producer::new(
 			Info { sequence: 0 },
 			track::Info::default().with_timescale(Timescale::MICRO),
+			Default::default(),
 		);
 		let frame = frame::Info {
 			size: 3,
@@ -1342,6 +2109,7 @@ mod test {
 		let mut producer = Producer::new(
 			Info { sequence: 0 },
 			track::Info::default().with_timescale(Timescale::MICRO),
+			Default::default(),
 		);
 		let writer = producer
 			.create_frame(frame::Info {
@@ -1358,7 +2126,7 @@ mod test {
 	fn create_frame_rejects_oversized() {
 		let mut producer = Info { sequence: 0 }.produce();
 		let result = producer.create_frame(frame::Info {
-			size: MAX_GROUP_CACHE + 1,
+			size: MAX_CACHE_BYTES + 1,
 			timestamp: Timestamp::ZERO,
 		});
 		assert!(matches!(result, Err(Error::FrameTooLarge)));

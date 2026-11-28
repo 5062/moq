@@ -15,21 +15,22 @@
 
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
 	D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 	ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
-	DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput1,
-	IDXGIOutputDuplication, IDXGIResource,
+	DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+	IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
 
 use super::channel::FrameChannel;
 use super::pump::{self, Geometry};
-use super::{Config, FrameStream};
+use super::{Config, Stream};
 use crate::Error;
-use crate::frame::{Frame, I420, d3d11};
+use crate::frame::{I420, Surface, d3d11};
 
 const DEFAULT_FRAMERATE: u32 = 30;
 
@@ -37,8 +38,44 @@ fn err(ctx: &str, e: windows::core::Error) -> Error {
 	Error::Codec(anyhow::anyhow!("{ctx}: {e}"))
 }
 
+/// List the outputs on the same adapter [`open`] can capture.
+pub(super) fn displays() -> Result<Vec<super::Display>, Error> {
+	let device = d3d11::create_device()?;
+	let adapter = adapter(&device)?;
+	let mut displays = Vec::new();
+
+	for index in 0.. {
+		let output = match unsafe { adapter.EnumOutputs(index) } {
+			Ok(output) => output,
+			Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+			Err(error) => return Err(err("EnumOutputs", error)),
+		};
+		let desc = unsafe { output.GetDesc().map_err(|error| err("GetDesc", error))? };
+		if !desc.AttachedToDesktop.as_bool() {
+			continue;
+		}
+
+		let name_end = desc
+			.DeviceName
+			.iter()
+			.position(|character| *character == 0)
+			.unwrap_or(desc.DeviceName.len());
+		let name = String::from_utf16_lossy(&desc.DeviceName[..name_end]);
+		let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).unsigned_abs();
+		let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).unsigned_abs();
+		displays.push(super::Display {
+			id: format!("display:{index}"),
+			name,
+			width,
+			height,
+		});
+	}
+
+	Ok(displays)
+}
+
 /// Open a display capture and stream its frames over a pump thread.
-pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<FrameStream, Error> {
+pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<Stream, Error> {
 	let config = config.clone();
 	// The device opens on the pump thread, so the selector has to be owned.
 	let device = device.map(str::to_string);
@@ -51,7 +88,7 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<FrameS
 				width: cap.width,
 				height: cap.height,
 				framerate: Some(cap.framerate),
-				device: cap.device_name.clone(),
+				label: cap.device_name.clone(),
 			};
 			Ok((cap, geometry))
 		},
@@ -59,12 +96,12 @@ pub(super) async fn open(config: &Config, device: Option<&str>) -> Result<FrameS
 	)
 	.await?;
 
-	Ok(FrameStream::new(
+	Ok(Stream::new(
 		chan,
 		geo.width,
 		geo.height,
 		geo.framerate,
-		geo.device,
+		geo.label,
 		None,
 		Box::new(guard),
 	))
@@ -159,7 +196,10 @@ impl Duplicator {
 	/// Rebuild the duplication after `DXGI_ERROR_ACCESS_LOST` (e.g. a resolution
 	/// change or a fullscreen exclusive app grabbing/releasing the output).
 	fn reduplicate(&mut self) -> Result<(), Error> {
-		self.dupl = duplicate(&self.output, &self.device)?;
+		self.dupl = duplicate(&self.output, &self.device).map_err(|error| match error {
+			Error::PermissionDenied(_) => error,
+			error => Error::SourceUnavailable(format!("{}: {error}", self.device_name)),
+		})?;
 		self.staging = None;
 		Ok(())
 	}
@@ -176,7 +216,12 @@ impl Duplicator {
 				self.reduplicate()?;
 				return Ok(false);
 			}
-			Err(e) => return Err(err("AcquireNextFrame", e)),
+			Err(e) => {
+				return Err(Error::SourceUnavailable(format!(
+					"{}: AcquireNextFrame: {e}",
+					self.device_name
+				)));
+			}
 		}
 
 		let resource = resource.ok_or_else(|| Error::Codec(anyhow::anyhow!("AcquireNextFrame returned no surface")))?;
@@ -246,7 +291,7 @@ impl Duplicator {
 	/// Capture the next frame, paced to the target frame rate. Coalesces a burst
 	/// of desktop updates into the latest frame, and re-emits the last frame when
 	/// the screen hasn't changed, so the output rate stays steady.
-	fn read(&mut self) -> Result<Option<Frame>, Error> {
+	fn read(&mut self) -> Result<pump::Read, Error> {
 		let deadline = *self.next_deadline.get_or_insert_with(|| Instant::now() + self.interval);
 
 		loop {
@@ -265,7 +310,12 @@ impl Duplicator {
 		let next = deadline + self.interval;
 		self.next_deadline = Some(next.max(Instant::now()));
 
-		Ok(self.last.clone().map(Frame::I420))
+		// A screen that hasn't changed since the stream opened has no frame to hand
+		// back yet, which is not the duplication API going away.
+		Ok(self
+			.last
+			.clone()
+			.map_or(pump::Read::Idle, |frame| pump::Read::Frame(Surface::I420(frame))))
 	}
 }
 
@@ -281,7 +331,7 @@ impl Drop for UnmapGuard<'_> {
 }
 
 /// Which monitor to capture: a bare index or the `display:{index}` form that
-/// [`FrameStream::device`](super::FrameStream) reports; `None` is the first one.
+/// [`Stream::device`](super::Stream) reports; `None` is the first one.
 fn select_output(selector: Option<&str>) -> Result<u32, Error> {
 	match selector {
 		None => Ok(0),
@@ -295,30 +345,41 @@ fn select_output(selector: Option<&str>) -> Result<u32, Error> {
 
 /// Get the `index`th output (monitor) attached to the device's adapter.
 fn enumerate_output(device: &ID3D11Device, index: u32) -> Result<IDXGIOutput1, Error> {
-	let dxgi = device
-		.cast::<IDXGIDevice>()
-		.map_err(|e| err("device is not a DXGI device", e))?;
-	let adapter: IDXGIAdapter = unsafe { dxgi.GetAdapter().map_err(|e| err("GetAdapter", e))? };
+	let adapter = adapter(device)?;
 	let output = unsafe {
 		adapter
 			.EnumOutputs(index)
-			.map_err(|_| Error::Codec(anyhow::anyhow!("no display at index {index}")))?
+			.map_err(|_| Error::SourceUnavailable(format!("no display at index {index}")))?
 	};
 	output
 		.cast::<IDXGIOutput1>()
 		.map_err(|e| err("output is not IDXGIOutput1", e))
 }
 
+/// The DXGI adapter backing a Direct3D device.
+fn adapter(device: &ID3D11Device) -> Result<IDXGIAdapter, Error> {
+	let dxgi = device
+		.cast::<IDXGIDevice>()
+		.map_err(|e| err("device is not a DXGI device", e))?;
+	unsafe { dxgi.GetAdapter().map_err(|e| err("GetAdapter", e)) }
+}
+
 /// Start duplicating `output` on `device`.
 fn duplicate(output: &IDXGIOutput1, device: &ID3D11Device) -> Result<IDXGIOutputDuplication, Error> {
-	unsafe { output.DuplicateOutput(device) }.map_err(|e| err("DuplicateOutput", e))
+	unsafe { output.DuplicateOutput(device) }.map_err(|error| {
+		if error.code() == E_ACCESSDENIED {
+			Error::PermissionDenied(format!("display capture: {error}"))
+		} else {
+			err("DuplicateOutput", error)
+		}
+	})
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::capture::Config;
-	use crate::frame::Frame;
+	use crate::frame::Surface;
 
 	/// Open the primary display, grab a few frames, and check geometry + frame
 	/// size. Ignored because Desktop Duplication needs an interactive desktop
@@ -339,7 +400,7 @@ mod tests {
 
 		for i in 0..5 {
 			let frame = cap.read().expect("read frame");
-			let Some(Frame::I420(i420)) = frame else {
+			let pump::Read::Frame(Surface::I420(i420)) = frame else {
 				panic!("frame {i} was not I420");
 			};
 			assert_eq!(i420.width, cap.width);

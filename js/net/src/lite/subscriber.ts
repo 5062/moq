@@ -1,32 +1,41 @@
 import { Signal } from "@moq/signals";
 import * as announce from "../announced.ts";
-import type { Bandwidth } from "../bandwidth.ts";
 import * as broadcast from "../broadcast.ts";
+import type { Probe as ProbeStats } from "../connection/stats.ts";
 import { BroadcastCache } from "../consume.ts";
+import { error, ProtocolViolation, reason } from "../error.ts";
 import * as netGroup from "../group.ts";
+import { type Origin, UNKNOWN_ORIGIN } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Stream } from "../stream.ts";
 import * as Time from "../time.ts";
 import type * as track from "../track.ts";
-import { error, reason } from "../util/error.ts";
 import { withTimeout } from "../util/timeout.ts";
 import { AnnounceInit, AnnounceOk, AnnounceRequest, decodeAnnounceBroadcastMaybe } from "./announce.ts";
 import { Datagram as DatagramMessage } from "./datagram.ts";
 import * as DatagramStream from "./datagram_stream.ts";
 import { Fetch as FetchMessage } from "./fetch.ts";
 import type { Group as GroupMessage } from "./group.ts";
-import type { Origin } from "./origin.ts";
+import { sendOrder } from "./priority.ts";
 import { Probe } from "./probe.ts";
 import { ProbeLevel, type Setup } from "./setup.ts";
 import { StreamId } from "./stream.ts";
 import { decodeSubscribeResponse, decodeSubscribeResponseMaybe, Subscribe, SubscribeUpdate } from "./subscribe.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
-import { hasAnnounceId, hasAnnounceOk, hasDatagrams, Version } from "./version.ts";
+import {
+	hasAnnounceId,
+	hasAnnounceOk,
+	hasDatagrams,
+	hasExcludeHop,
+	hasProbeRtt,
+	restartSupported,
+	Version,
+} from "./version.ts";
 
 // Bound on how long stream-open plus the first response (SUBSCRIBE_OK on older
-// drafts, or TRACK_INFO on lite-05+) may take. Browsers cap concurrent QUIC
-// streams (Chrome ~100); past the cap createBidirectionalStream silently blocks.
-// The timeout turns that into a clear error.
+// drafts, or TRACK_INFO on lite-05+) may take. Browsers cap concurrent QUIC streams
+// (Chrome ~100) and we open with waitUntilAvailable, so past the cap the open blocks
+// until the peer frees a slot. The timeout turns a stall into a clear error.
 const SUBSCRIBE_SETUP_TIMEOUT_MS = 10_000;
 
 /** Decode an unsigned zigzag varint back to a signed delta (mirrors Rust `VarInt::to_zigzag`). */
@@ -57,6 +66,10 @@ export interface AnnouncedOptions {
 	 * to false for backwards compatibility: existing code (notably hang.live)
 	 * relies on seeing its own publishes as the signal that a namespace
 	 * published successfully.
+	 *
+	 * Only meaningful on lite-04/05, where the peer filters reflected announces
+	 * on request (ANNOUNCE_REQUEST's `Exclude Hop`). Later versions dropped that
+	 * field, so reflected announces are always skipped.
 	 */
 	ignoreSelf?: boolean;
 }
@@ -78,6 +91,27 @@ interface SubscribeEntry {
  *
  * @internal
  */
+// What we close a session with on a protocol violation.
+//
+// The draft names the condition but assigns no numbers, so this is the Rust
+// implementation's code for `Error::ProtocolViolation`: matching it is what makes the
+// two report the same thing, where the default 0 would tell the peer it closed cleanly.
+const PROTOCOL_VIOLATION_CODE = 15;
+
+// WebTransport rejects a close reason over 1024 bytes of UTF-8 by throwing, so a reason
+// built from peer-supplied data has to be bounded before it gets there. A broadcast path
+// is peer-supplied and long enough to reach this on its own.
+const MAX_CLOSE_REASON = 1024;
+
+// The longest prefix of `text` that fits a close reason. `encodeInto` stops on a whole
+// code point, so `read` never lands mid-character the way slicing bytes would.
+function closeReason(text: string): string {
+	const encoder = new TextEncoder();
+	const buf = new Uint8Array(MAX_CLOSE_REASON);
+	const { read } = encoder.encodeInto(text, buf);
+	return text.slice(0, read);
+}
+
 export class Subscriber {
 	#quic: WebTransport;
 
@@ -102,11 +136,8 @@ export class Subscriber {
 	// each get an independent mirror; the entry is evicted once the group closes.
 	#fetches = new Map<string, netGroup.Producer>();
 
-	// Recv bandwidth producer (Lite03+ only).
-	#recvBandwidth?: Bandwidth;
-
-	// RTT producer (Lite04+ only).
-	#rtt?: Signal<Time.Milli | undefined>;
+	// The peer's PROBE estimates, written as they arrive (Lite03+ only).
+	#probe?: Signal<ProbeStats>;
 
 	// The peer's SETUP (lite-05+), undefined until it arrives. Gates opening the PROBE
 	// stream on the peer having advertised Probe >= Report.
@@ -119,8 +150,7 @@ export class Subscriber {
 	 * @param quic - The WebTransport session to use
 	 * @param version - The protocol version
 	 * @param origin - Origin id shared with the Publisher
-	 * @param recvBandwidth - Optional bandwidth producer for PROBE
-	 * @param rtt - Optional RTT signal for PROBE
+	 * @param probe - Optional sink for the peer's PROBE estimates
 	 * @param peerSetup - Optional peer SETUP slot for capability gating (lite-05+)
 	 *
 	 * @internal
@@ -129,15 +159,13 @@ export class Subscriber {
 		quic: WebTransport,
 		version: Version,
 		origin: Origin,
-		recvBandwidth?: Bandwidth,
-		rtt?: Signal<Time.Milli | undefined>,
+		probe?: Signal<ProbeStats>,
 		peerSetup?: Signal<Setup | undefined>,
 	) {
 		this.#quic = quic;
 		this.version = version;
 		this.origin = origin;
-		this.#recvBandwidth = recvBandwidth;
-		this.#rtt = rtt;
+		this.#probe = probe;
 		this.#peerSetup = peerSetup;
 	}
 
@@ -155,14 +183,31 @@ export class Subscriber {
 
 	async #runAnnounced(announced: announce.Producer, prefix: Path.Valid, options: AnnouncedOptions): Promise<void> {
 		console.debug(`announced: prefix=${prefix}`);
-		// Send our own session-level origin id so the peer can skip announces
-		// whose hop chain already passed through us. Matches the Rust subscriber's
-		// `exclude_hop: self.self_origin.id` in `run_announce_prefix`.
+		// Lite04/05: send our own session-level origin id so the peer can skip announces
+		// whose hop chain already passed through us. Encoding drops it on every other
+		// version, where we drop the reflected announce on receipt instead. Matches the
+		// Rust subscriber's `exclude_hop: self.self_origin.id` in `run_announce_prefix`.
 		const msg = new AnnounceRequest(prefix, this.origin);
 
+		// Drop reflected announces so callers asking for "someone else's broadcasts"
+		// don't re-see their own publishes. A caller can always ask for this, and it is
+		// required on versions that don't carry excludeHop above: there the peer isn't
+		// filtering them out for us, so filtering here keeps what the app sees the same
+		// as lite-05. Lite01-03 carry no real hop ids, so the check never matches there.
+		const dropReflected = options.ignoreSelf || !hasExcludeHop(this.version);
+
+		// Opened outside the try so the catch can reach it: a protocol violation below has
+		// to reset the stream, not just close our side of it.
+		let stream: Stream;
 		try {
-			// Open a stream and send the announce interest.
-			const stream = await Stream.open(this.#quic);
+			stream = await Stream.open(this.#quic);
+		} catch (err: unknown) {
+			announced.close(error(err));
+			return;
+		}
+
+		try {
+			// Send the announce interest.
 			await stream.writer.u53(StreamId.Announce);
 			await msg.encode(stream.writer, this.version);
 
@@ -172,8 +217,27 @@ export class Subscriber {
 			let responderOrigin: Origin | undefined;
 			if (hasAnnounceOk(this.version)) {
 				const ok = await AnnounceOk.decode(stream.reader, this.version);
-				responderOrigin = ok.origin;
+				// A responder that withholds its identity sends the reserved 0. It names
+				// nobody, so folding it into a chain would stamp a placeholder that cannot
+				// close a loop or tell two publishers apart. Treat it as absent instead,
+				// which is the loop-blind route the draft describes.
+				responderOrigin = ok.origin === UNKNOWN_ORIGIN ? undefined : ok.origin;
 			}
+
+			// Every advertisement the peer currently has live, keyed by suffix (at most one
+			// per path is current, and every announce on this stream shares `prefix`).
+			//
+			// An advertisement skipped locally as a reflected loop is recorded with
+			// `publisher: undefined` and `live: false`: the peer numbered it and will retract
+			// it regardless of what we made of it, so its path is not free. Dropping it from
+			// the map instead would let a later announce take the path, and the skipped one's
+			// `endedId` would then retract that one's state.
+			//
+			// `publisher` is what lets a restart tell a route change (same publisher,
+			// subscriptions resume) from a replacement (a new generation took the path,
+			// nothing carries over).
+			type Advertisement = { publisher: Origin | undefined; live: boolean };
+			const advertised = new Map<Path.Valid, Advertisement>();
 
 			switch (this.version) {
 				case Version.DRAFT_01:
@@ -181,9 +245,17 @@ export class Subscriber {
 					// Receive ANNOUNCE_INIT first
 					const init = await AnnounceInit.decode(stream.reader, this.version);
 
-					// Process initial announcements
+					// Process initial announcements. These are advertisements like any other, so
+					// they go on record and obey the same one-per-path rule: the initial set
+					// naming a path twice is the same violation as two ANNOUNCE_STARTs for it,
+					// and the record is what catches either. Draft01/02 carry no hop ids and no
+					// ANNOUNCE_OK, so nothing names the publisher.
 					for (const suffix of init.suffixes) {
 						const path = Path.join(prefix, suffix);
+						if (advertised.has(suffix)) {
+							throw new ProtocolViolation(`duplicate announce for ${path}`);
+						}
+						advertised.set(suffix, { publisher: undefined, live: true });
 						console.debug(`announced: broadcast=${path} active=true`);
 						announced.append({ path: suffix, active: true });
 					}
@@ -231,7 +303,7 @@ export class Subscriber {
 					case "endedId": {
 						// Resolve and retire the id; an unknown or retired id is a protocol violation.
 						const path = announcedById.get(announce.id);
-						if (path === undefined) throw new Error(`unknown announce id: ${announce.id}`);
+						if (path === undefined) throw new ProtocolViolation(`unknown announce id: ${announce.id}`);
 						announcedById.delete(announce.id);
 						suffix = path;
 						active = false;
@@ -240,7 +312,7 @@ export class Subscriber {
 					case "restart": {
 						// Resolve the id; it stays live (the replacement reuses it).
 						const path = announcedById.get(announce.id);
-						if (path === undefined) throw new Error(`unknown announce id: ${announce.id}`);
+						if (path === undefined) throw new ProtocolViolation(`unknown announce id: ${announce.id}`);
 						suffix = path;
 						active = true;
 						hops = announce.hops;
@@ -248,26 +320,108 @@ export class Subscriber {
 					}
 				}
 
-				// Optionally drop reflected announces so callers asking for
-				// "someone else's broadcasts" don't re-see their own publishes. In
-				// Lite05+ the sender's origin arrives via AnnounceOk, not in each hop
+				const path = Path.join(prefix, suffix);
+
+				// One current advertisement per path per stream, decided before anything below
+				// can skip this announcement. A second ANNOUNCE_START for a path the peer
+				// already advertised is a violation whether or not its route would be usable
+				// here, and whether or not we kept the first; letting a skip pre-empt it would
+				// retract the live route and leave the stream open on a peer already out of
+				// spec.
+				//
+				// lite-05 alone is exempt, where a duplicate ANNOUNCE *is* the replacement
+				// idiom. lite-06 gave that its own message and older versions never had one, so
+				// a duplicate means the same thing on both sides of it. Mirrors the branch the
+				// Rust announce loop takes before `start_announce`.
+				const duplicateIsRestart = restartSupported(this.version) && !hasAnnounceId(this.version);
+				if (announce.status === "active" && !duplicateIsRestart && advertised.has(suffix)) {
+					throw new ProtocolViolation(`duplicate announce for ${path}`);
+				}
+
+				// Retract the path: forget the advertisement, drop the shared consume entry so a
+				// later announce subscribes fresh rather than cloning the dead generation's tracks,
+				// and tell the consumer. A no-op for an advertisement never surfaced, which is
+				// what an id retiring a skipped announce resolves to.
+				const retract = () => {
+					const previous = advertised.get(suffix);
+					advertised.delete(suffix);
+					if (!previous?.live) return;
+					this.#consumes.evict(path);
+					console.debug(`announced: broadcast=${path} active=false`);
+					announced.append({ path: suffix, active: false });
+				};
+
+				// In Lite05+ the sender's origin arrives via AnnounceOk, not in each hop
 				// list, so fold it back in before checking.
-				if (hops !== undefined && options.ignoreSelf) {
+				if (hops !== undefined && dropReflected) {
 					const full = responderOrigin !== undefined ? [...hops, responderOrigin] : hops;
 					if (full.includes(this.origin)) {
+						// A reflected restart means the peer's remaining route loops back through
+						// us, so the route is gone even though the message says active. The
+						// advertisement stays live: the peer still holds the path and its id still
+						// resolves here.
+						retract();
+						advertised.set(suffix, { publisher: undefined, live: false });
 						continue;
 					}
 				}
 
-				const path = Path.join(prefix, suffix);
+				if (active) {
+					// The first hop identifies the original publisher; an empty chain means the
+					// peer itself originated it. See `restart_announce` in the Rust subscriber.
+					const publisher = hops?.[0] ?? responderOrigin;
 
-				console.debug(`announced: broadcast=${path} active=${active}`);
-				announced.append({ path: suffix, active });
+					// A publisher with no identity (an empty chain from a peer that withheld its
+					// own id, or a lite-03 UNKNOWN placeholder) never proves continuity: two such
+					// advertisements can be unrelated publishers. Mirrors the
+					// `publisher == Origin::UNKNOWN` arm of the Rust `restart_announce`.
+					const identified = publisher !== undefined && publisher !== UNKNOWN_ORIGIN;
+
+					// A second advertisement for a path we already carry is a restart: either an
+					// explicit ANNOUNCE_UPDATE, or (lite-05) a duplicate ANNOUNCE.
+					const previous = advertised.get(suffix);
+					if (previous?.live) {
+						if (identified && previous.publisher === publisher) {
+							// Same publisher, new route. In-flight subscriptions resume across it,
+							// so there is nothing for a consumer to react to. An unidentified
+							// publisher falls through to the replacement path below instead.
+							console.debug(`announced: broadcast=${path} rerouted`);
+							continue;
+						}
+
+						// A different publisher took the path, so cached track info and existing
+						// subscriptions must not carry over. Surface a real end before the start.
+						retract();
+					}
+
+					// After `retract()`, which clears the entry: the path is advertised again, by
+					// whoever just took it over. Recording it before would leave nothing behind, so
+					// the *next* takeover would read as a first announcement and skip its own end.
+					advertised.set(suffix, { publisher, live: true });
+				} else {
+					retract();
+					continue;
+				}
+
+				console.debug(`announced: broadcast=${path} active=true`);
+				announced.append({ path: suffix, active: true });
 			}
 
 			announced.close();
 		} catch (err: unknown) {
-			announced.close(error(err));
+			const e = error(err);
+			// Reaches here on a protocol violation the peer committed (a second
+			// advertisement for a live path, an unknown announce id) as well as on a
+			// transport failure. Either way the peer has to be told: closing only our side
+			// would leave it announcing into a stream nobody reads.
+			stream.abort(e);
+			announced.close(e);
+			// A violation ends the session, not just this stream, so a nonconforming peer
+			// cannot repeat it on the next one. Matches `ietf::Subscriber` and the Rust
+			// lite subscriber, where the announce half only ever ends the session on error.
+			if (e instanceof ProtocolViolation) {
+				this.#quic.close({ closeCode: PROTOCOL_VIOLATION_CODE, reason: closeReason(reason(e)) });
+			}
 		}
 	}
 
@@ -304,6 +458,7 @@ export class Subscriber {
 
 	async #runSubscribe(broadcast: Path.Valid, request: track.Request) {
 		const id = this.#subscribeNext++;
+		const subscription = request.subscription;
 
 		// `timescale` stays undefined until TRACK_INFO (or, on older drafts,
 		// implicit defaults) resolves it; runGroup blocks on it before decoding.
@@ -311,7 +466,16 @@ export class Subscriber {
 
 		console.debug(`subscribe start: id=${id} broadcast=${broadcast} track=${request.name}`);
 
-		const msg = new Subscribe({ id, broadcast, track: request.name, priority: request.priority });
+		const msg = new Subscribe({
+			id,
+			broadcast,
+			track: request.name,
+			priority: subscription.priority ?? 0,
+			ordered: subscription.ordered,
+			maxLatency: subscription.latencyMax,
+			startGroup: subscription.startGroup,
+			endGroup: subscription.endGroup,
+		});
 
 		// Open the stream under a timeout. The stream handle flows back via `state`
 		// so the timeout path can abort it if it finishes opening after the deadline.
@@ -343,7 +507,7 @@ export class Subscriber {
 
 		const { stream, producer } = opened;
 		try {
-			// Watch for priority changes and send SUBSCRIBE_UPDATE. Lite01/Lite02
+			// Watch for subscription changes and send SUBSCRIBE_UPDATE. Lite01/Lite02
 			// don't carry SUBSCRIBE_UPDATE on the wire, so skip the watcher there
 			// and just wait on the stream/track like before.
 			//
@@ -351,15 +515,15 @@ export class Subscriber {
 			// drain them (we don't drive delivery off the resolved range) so the FIN is
 			// observed. Older drafts just wait for the stream to close.
 			const closed = supportsTrackStream(this.version) ? this.#drainResponses(stream) : stream.reader.closed;
-			const priorityUpdates =
+			const subscriptionUpdates =
 				this.version === Version.DRAFT_01 || this.version === Version.DRAFT_02
 					? undefined
-					: this.#runPriorityUpdates(id, broadcast, producer, msg, stream);
+					: this.#runSubscriptionUpdates(id, broadcast, producer, msg, stream);
 
-			// Terminal conditions (stream end, track close, a failed priority update) settle at most
+			// Terminal conditions (stream end, track close, a failed subscription update) settle at most
 			// once; race them into one stable promise so the demand loop doesn't re-subscribe each pass.
 			const terminal: PromiseLike<unknown>[] = [closed, producer.closed];
-			if (priorityUpdates !== undefined) terminal.push(priorityUpdates);
+			if (subscriptionUpdates !== undefined) terminal.push(subscriptionUpdates);
 			const done = Promise.race(terminal);
 
 			// Serve until a terminal condition fires or the last local subscriber leaves. The unused
@@ -513,7 +677,7 @@ export class Subscriber {
 
 			const info = await this.#trackInfo(broadcast, track);
 			const priority = options.priority ?? 0;
-			const stream = await Stream.open(this.#quic, undefined, priority);
+			const stream = await Stream.open(this.#quic, { sendOrder: sendOrder({ priority }) });
 
 			try {
 				await stream.writer.u53(StreamId.Fetch);
@@ -592,17 +756,17 @@ export class Subscriber {
 	}
 
 	/**
-	 * Send SUBSCRIBE_UPDATE messages whenever the track's priority signal changes.
+	 * Send SUBSCRIBE_UPDATE messages whenever the track's aggregate subscription changes.
 	 *
 	 * Resolves cleanly when the stream or track closes, so the caller can include
 	 * this in Promise.race without leaving a dangling pending write that would
-	 * become an unhandled rejection if the user calls updatePriority after close.
+	 * become an unhandled rejection if the user calls update after close.
 	 *
 	 * Peeks the signal at the top of every iteration so that updates which landed
 	 * before SubscribeOk arrived (or between iterations, before .next() registered
 	 * its listener) aren't lost.
 	 */
-	async #runPriorityUpdates(
+	async #runSubscriptionUpdates(
 		id: bigint,
 		broadcast: Path.Valid,
 		track: track.Producer,
@@ -610,30 +774,44 @@ export class Subscriber {
 		stream: Stream,
 	): Promise<void> {
 		const stopped: Promise<null> = Promise.race([track.closed, stream.reader.closed]).then(() => null);
-		let lastSent: number | undefined;
+		let lastSent: track.Subscription = {
+			priority: msg.priority,
+			ordered: msg.ordered,
+			latencyMax: msg.maxLatency,
+			startGroup: msg.startGroup,
+			endGroup: msg.endGroup,
+		};
 
 		for (;;) {
-			const current = track.subscription.peek()?.priority;
-			if (current === undefined || current === lastSent) {
+			const current = track.subscription.peek();
+			if (current === undefined || this.#sameSubscription(current, lastSent)) {
 				// Nothing new to send; wait for a change or termination.
 				const next = await Promise.race([track.subscription.changed(), stopped]);
 				if (next === null) return;
 				continue;
 			}
 
-			// Round-trip the other Subscribe parameters so the publisher doesn't
-			// interpret SUBSCRIBE_UPDATE as a reset of ordered/maxLatency/etc.
 			const update = new SubscribeUpdate({
-				priority: current,
-				ordered: msg.ordered,
-				maxLatency: msg.maxLatency,
-				startGroup: msg.startGroup,
-				endGroup: msg.endGroup,
+				priority: current.priority ?? 0,
+				ordered: current.ordered,
+				maxLatency: current.latencyMax,
+				startGroup: current.startGroup,
+				endGroup: current.endGroup,
 			});
 			await update.encode(stream.writer, this.version);
-			lastSent = current;
-			console.debug(`subscribe update: id=${id} broadcast=${broadcast} track=${track.name} priority=${current}`);
+			lastSent = { ...current };
+			console.debug(`subscribe update: id=${id} broadcast=${broadcast} track=${track.name}`);
 		}
+	}
+
+	#sameSubscription(a: track.Subscription, b: track.Subscription): boolean {
+		return (
+			(a.priority ?? 0) === (b.priority ?? 0) &&
+			(a.ordered ?? false) === (b.ordered ?? false) &&
+			(a.latencyMax ?? 0) === (b.latencyMax ?? 0) &&
+			a.startGroup === b.startGroup &&
+			a.endGroup === b.endGroup
+		);
 	}
 
 	/**
@@ -789,7 +967,7 @@ export class Subscriber {
 	}
 
 	async runProbe(): Promise<void> {
-		if (!this.#recvBandwidth) return;
+		if (!this.#probe) return;
 		if (this.version === Version.DRAFT_01 || this.version === Version.DRAFT_02) return;
 
 		// Lite-05+ gates the PROBE stream on the peer advertising Probe >= Report in its
@@ -802,7 +980,7 @@ export class Subscriber {
 
 		// Probe is best-effort: any failure (stream reset by peer, missing peer support,
 		// transport hiccup) MUST NOT tear down the connection. On error, drop the
-		// bandwidth/RTT estimates so consumers know they're stale.
+		// estimates so consumers know they're stale.
 		try {
 			const stream = await Stream.open(this.#quic);
 			await stream.writer.u53(StreamId.Probe);
@@ -810,18 +988,25 @@ export class Subscriber {
 			for (;;) {
 				const probe = await Probe.decodeMaybe(stream.reader, this.version);
 				if (!probe) break;
-				this.#recvBandwidth.set(probe.bitrate ?? undefined);
-				if (this.#rtt && probe.rtt !== undefined) {
-					this.#rtt.set(Time.Milli(probe.rtt));
-				}
+				// lite-03 carries no RTT field, so an absent value there means "not
+				// carried" and the last reading stands. From lite-04 the field is
+				// always present and 0 explicitly means unknown, so undefined is the
+				// peer retracting a value we would otherwise hold forever.
+				const prev = this.#probe.peek();
+				const rtt = probe.rtt !== undefined ? Time.Milli(probe.rtt) : undefined;
+				this.#probe.set({
+					// `undefined` is the peer reporting "unknown", not an estimate of
+					// zero; letting it through would become a real 0 bps ABR target.
+					estimatedRecvRate: probe.bitrate,
+					rtt: hasProbeRtt(this.version) ? rtt : (rtt ?? prev.rtt),
+				});
 			}
 		} catch (err: unknown) {
 			if (!this.#closed.signal.aborted) {
 				console.warn("probe stream error", err);
 			}
 		} finally {
-			this.#recvBandwidth.set(undefined);
-			this.#rtt?.set(undefined);
+			this.#probe.set({});
 		}
 	}
 

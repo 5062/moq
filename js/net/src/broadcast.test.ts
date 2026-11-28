@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
-import { Lagged, MAX_GROUP_FRAMES } from "./group.ts";
+import { Producer as GroupProducer, Lagged, MAX_GROUP_FRAMES } from "./group.ts";
 import { Timestamp } from "./time.ts";
 import type { Request as TrackRequest } from "./track.ts";
 import { Producer as TrackProducer } from "./track.ts";
@@ -49,6 +49,105 @@ test("consumer dedupes repeat subscriptions onto one upstream request", async ()
 	producer.close();
 	consumer.subscribe("video");
 	expect((await pendingRequest(consumer))?.name).toBe("video");
+});
+
+test("dynamic track sequences continue across producer replacements", async () => {
+	const broadcast = new BroadcastProducer();
+
+	const firstSubscriber = broadcast.subscribe("media");
+	const firstRequest = await broadcast.requested();
+	if (!firstRequest) throw new Error("expected first request");
+	const firstProducer = firstRequest.accept();
+	expect(firstProducer.appendGroup().sequence).toBe(0);
+	expect(firstProducer.appendDatagram(Timestamp.fromMillis(0), new Uint8Array())).toBe(1);
+	firstProducer.writeGroup(new GroupProducer(8));
+	firstProducer.writeDatagram({ sequence: 12, timestamp: Timestamp.fromMillis(0), payload: new Uint8Array() });
+	firstSubscriber.close();
+	firstProducer.close();
+
+	const secondSubscriber = broadcast.subscribe("media");
+	const secondRequest = await broadcast.requested();
+	if (!secondRequest) throw new Error("expected second request");
+	const secondProducer = secondRequest.accept();
+	expect(secondProducer.appendGroup().sequence).toBe(13);
+
+	const nextGeneration = new BroadcastProducer();
+	const nextSubscriber = nextGeneration.subscribe("media");
+	const nextRequest = await nextGeneration.requested();
+	if (!nextRequest) throw new Error("expected next-generation request");
+	expect(nextRequest.accept().appendGroup().sequence).toBe(0);
+
+	secondSubscriber.close();
+	secondProducer.close();
+	nextSubscriber.close();
+	broadcast.close();
+	nextGeneration.close();
+});
+
+test("concurrent dynamic producers share a sequence namespace", async () => {
+	const broadcast = new BroadcastProducer();
+	const firstSubscriber = broadcast.subscribe("media");
+	const secondSubscriber = broadcast.subscribe("media");
+	const firstRequest = await broadcast.requested();
+	const secondRequest = await broadcast.requested();
+	if (!firstRequest || !secondRequest) throw new Error("expected requests");
+	const firstProducer = firstRequest.accept();
+	const secondProducer = secondRequest.accept();
+
+	expect(firstProducer.appendGroup().sequence).toBe(0);
+	expect(secondProducer.appendGroup().sequence).toBe(1);
+	expect(firstProducer.appendGroup().sequence).toBe(2);
+
+	firstSubscriber.close();
+	secondSubscriber.close();
+	firstProducer.close();
+	secondProducer.close();
+	broadcast.close();
+});
+
+test("closing a broadcast rejects a dequeued request", async () => {
+	const broadcast = new BroadcastProducer();
+	const subscriber = broadcast.subscribe("media");
+	const request = await broadcast.requested();
+	if (!request) throw new Error("expected request");
+	broadcast.close();
+	await expect(subscriber.info()).rejects.toThrow("track closed before info was known");
+
+	const producer = request.accept();
+	expect(() => producer.appendGroup()).toThrow("track is closed");
+	await expect(subscriber.info()).rejects.toThrow("track closed before info was known");
+	subscriber.close();
+	producer.close();
+});
+
+test("a request exposes the aggregate subscription options", async () => {
+	const consumer = new TestConsumer();
+
+	consumer.subscribe("video", { priority: 3, ordered: true, latencyMax: 100, startGroup: 10, endGroup: 20 });
+	consumer.subscribe("video", { priority: 7, ordered: true, latencyMax: 250, startGroup: 0, endGroup: 30 });
+
+	const request = await pendingRequest(consumer);
+	expect(request?.subscription).toEqual({
+		priority: 7,
+		ordered: true,
+		latencyMax: 250,
+		startGroup: 0,
+		endGroup: 30,
+	});
+	expect(request?.priority).toBe(7);
+});
+
+test("requested selects the highest current priority", async () => {
+	const consumer = new TestConsumer();
+
+	const first = consumer.subscribe("first", { priority: 1 });
+	consumer.subscribe("second", { priority: 5 });
+	const updated = first.subscription.changed();
+	first.update({ priority: 9 });
+	await updated;
+
+	expect((await consumer.requested())?.name).toBe("first");
+	expect((await consumer.requested())?.name).toBe("second");
 });
 
 test("a consumer clone shares the broadcast until every handle closes", () => {
@@ -270,4 +369,28 @@ test("close rejects a still-pending track request so its subscriber unblocks", a
 	broadcast.close();
 
 	await expect(info).rejects.toThrow();
+});
+
+// A fetch parks for a group that has yet to be published, which is what the consuming wire
+// layer's coalescing relies on. The publisher's fill deliberately does not use this path: it
+// wants a group that already exists, and waiting for one that is gone would never return.
+test("a fetch waits for a group still to come", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = broadcast.createTrack("video");
+
+	const pending = broadcast.fetchGroup("video", 1);
+
+	const first = track.appendGroup();
+	first.writeFrame({ payload: new TextEncoder().encode("0"), timestamp: Timestamp.now() });
+	first.close();
+
+	const second = track.appendGroup();
+	second.writeFrame({ payload: new TextEncoder().encode("1"), timestamp: Timestamp.now() });
+	second.close();
+
+	const group = await pending;
+	expect(group.sequence).toBe(1);
+	expect(await group.readString()).toBe("1");
+
+	broadcast.close();
 });

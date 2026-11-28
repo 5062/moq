@@ -5,17 +5,25 @@
  */
 import { type GetPromise, Once, Signal } from "@moq/signals";
 import type { Consumer as GroupConsumer } from "./group.ts";
-import { hooks } from "./internal.ts";
+import { hooks, type TrackSequence } from "./internal.ts";
 import * as track from "./track.ts";
 
 /** Reactive backing state shared by broadcast producers and consumers. */
 class BroadcastState {
 	requested = new Signal<track.Request[]>([]);
+	pending = new Set<track.Request>();
 	closed = new Once<Error | null>();
 	tracks = new Map<string, track.Producer>();
+	sequences = new Map<string, TrackSequence>();
 	// Live consumer handles sharing this state (see {@link Consumer.clone}). The broadcast
 	// closes once the last one closes, so a shared consumer can be handed to several callers.
 	consumers = 0;
+}
+
+function dequeueRequest(state: BroadcastState): track.Request | undefined {
+	const requested = state.requested.peek();
+	requested.sort((a, b) => a.priority - b.priority);
+	return requested.pop();
 }
 
 // Close the broadcast and reject any requests still pending in the queue, so a
@@ -27,8 +35,8 @@ class BroadcastState {
 function closeState(state: BroadcastState, abort?: Error) {
 	if (state.closed.peek() !== undefined) return;
 	state.closed.set(abort ?? null);
+	for (const request of state.pending) request.reject(abort);
 	state.requested.mutate((requests) => {
-		for (const request of requests) request.reject(abort);
 		requests.length = 0;
 	});
 }
@@ -52,12 +60,12 @@ function subscribe(
 
 	const existing = state.tracks.get(name);
 	if (existing) {
-		if (existing.closed.peek() === undefined) return existing.subscribe();
+		if (existing.closed.peek() === undefined) return existing.subscribe(options);
 		state.tracks.delete(name);
 	}
 
 	const producer = new track.Producer(name);
-	const subscriber = producer.subscribe();
+	const subscriber = producer.subscribe(options);
 
 	if (register) {
 		state.tracks.set(name, producer);
@@ -69,8 +77,7 @@ function subscribe(
 	}
 
 	state.requested.mutate((requested) => {
-		requested.push(hooks.makeRequest(name, producer, options.priority ?? 0));
-		requested.sort((a, b) => a.priority - b.priority);
+		requested.push(hooks.makeRequest({ name, producer, sequences: state.sequences, pending: state.pending }));
 	});
 
 	return subscriber;
@@ -88,8 +95,7 @@ async function resolveTrackInfo(state: BroadcastState, name: string): Promise<tr
 
 	const producer = new track.Producer(name);
 	state.requested.mutate((requested) => {
-		requested.push(hooks.makeRequest(name, producer, 0));
-		requested.sort((a, b) => a.priority - b.priority);
+		requested.push(hooks.makeRequest({ name, producer, sequences: state.sequences, pending: state.pending }));
 	});
 
 	try {
@@ -154,7 +160,7 @@ export class Producer implements track.Broadcast {
 	/** Return the next track requested by a peer. */
 	async requested(): Promise<track.Request | undefined> {
 		for (;;) {
-			const request = this.#state.requested.peek().pop();
+			const request = dequeueRequest(this.#state);
 			if (request) return request;
 
 			const closed = this.#state.closed.peek();
@@ -293,7 +299,7 @@ export class Consumer implements track.Broadcast {
 	/** Return the next track requested by the local consumer. Used by the subscribing wire layer. */
 	async requested(): Promise<track.Request | undefined> {
 		for (;;) {
-			const request = this.#state.requested.peek().pop();
+			const request = dequeueRequest(this.#state);
 			if (request) return request;
 
 			const closed = this.#state.closed.peek();

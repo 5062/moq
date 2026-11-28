@@ -73,7 +73,7 @@ impl Publish {
 	/// Cleanly finish the broadcast and finalize the catalog stream, so subscribers
 	/// see a normal end rather than [`moq_net::Error::Dropped`].
 	pub fn finish(&mut self, broadcast: Id) -> Result<(), Error> {
-		let (broadcast, mut catalog) = self.broadcasts.remove(broadcast).ok_or(Error::BroadcastNotFound)?;
+		let (mut broadcast, mut catalog) = self.broadcasts.remove(broadcast).ok_or(Error::BroadcastNotFound)?;
 		// Finish the broadcast first so the clean end reaches subscribers even if
 		// finalizing the catalog fails.
 		broadcast.finish();
@@ -81,8 +81,22 @@ impl Publish {
 		Ok(())
 	}
 
-	pub fn media(&mut self, broadcast: Id, format: &str, init: &[u8]) -> Result<Id, Error> {
+	pub fn media(
+		&mut self,
+		broadcast: Id,
+		format: &str,
+		init: &[u8],
+		video: Option<moq_mux::catalog::VideoHint>,
+	) -> Result<Id, Error> {
 		let (broadcast, catalog) = self.broadcasts.get(broadcast).ok_or(Error::BroadcastNotFound)?;
+
+		// Container import has no VideoHint channel. Refuse before Container::new
+		// so init decode cannot publish tracks that we then throw away.
+		if video.is_some() && import::Container::<Extra>::known_format(format) {
+			return Err(Error::InvalidConfig(
+				"video hint is only supported for codec (track) publish, not container formats".into(),
+			));
+		}
 
 		// A container may publish several tracks; a single codec fills one reserved
 		// track. Try the container first so a codec format doesn't reserve a stray
@@ -93,9 +107,18 @@ impl Publish {
 				let mut broadcast = broadcast.clone();
 				let name = broadcast.unique_name(&format!(".{format}"));
 				let request = broadcast.reserve_track(name)?;
-				match import::Track::new(request, catalog.reserve(), import::Init::new(format, init.to_vec())) {
+				let mut import_init = import::Init::new(format, init.to_vec());
+				if let Some(hint) = video {
+					import_init = import_init.with_video(hint);
+				}
+				match import::Track::new(request, catalog.reserve(), import_init) {
 					Ok(track) => Media::Track(Box::new(track)),
 					Err(moq_mux::Error::UnknownFormat(_)) => return Err(Error::UnknownFormat(format.to_string())),
+					Err(moq_mux::Error::UnexpectedVideoHint) => {
+						return Err(Error::InvalidConfig(
+							"video hint is only supported for video tracks".into(),
+						));
+					}
 					Err(err) => return Err(err.into()),
 				}
 			}
@@ -159,6 +182,15 @@ impl Publish {
 	pub fn audio_remove(&mut self, broadcast: Id, name: &str) -> Result<(), Error> {
 		let (_, catalog) = self.broadcasts.get_mut(broadcast).ok_or(Error::BroadcastNotFound)?;
 		catalog.lock().audio.remove(name);
+		Ok(())
+	}
+
+	/// Replace the properties shared by every video rendition as one catalog update.
+	pub fn video_properties(&mut self, broadcast: Id, properties: hang::catalog::VideoProperties) -> Result<(), Error> {
+		let (_, catalog) = self.broadcasts.get_mut(broadcast).ok_or(Error::BroadcastNotFound)?;
+		let mut catalog = catalog.lock();
+		catalog.video.set_properties(properties)?;
+		catalog.commit()?;
 		Ok(())
 	}
 
@@ -245,7 +277,7 @@ impl Publish {
 
 	/// Abort a raw track with an application error code.
 	pub fn track_abort(&mut self, track: Id, error_code: u16) -> Result<(), Error> {
-		let mut track = self.tracks.remove(track).ok_or(Error::TrackNotFound)?;
+		let track = self.tracks.remove(track).ok_or(Error::TrackNotFound)?;
 		track.abort(moq_net::Error::App(error_code))?;
 		Ok(())
 	}
@@ -326,7 +358,7 @@ impl Publish {
 
 	/// Abort a raw group with an application error code.
 	pub fn group_abort(&mut self, group: Id, error_code: u16) -> Result<(), Error> {
-		let mut group = self.groups.remove(group).ok_or(Error::GroupNotFound)?;
+		let group = self.groups.remove(group).ok_or(Error::GroupNotFound)?;
 		group.abort(moq_net::Error::App(error_code))?;
 		Ok(())
 	}

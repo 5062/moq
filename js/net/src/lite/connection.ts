@@ -1,17 +1,16 @@
 import { type Getter, Signal } from "@moq/signals";
-import type * as announce from "../announced.ts";
-import { type Bandwidth, createBandwidth } from "../bandwidth.ts";
+import * as announce from "../announced.ts";
 import type * as broadcast from "../broadcast.ts";
 import type { Established } from "../connection/established.ts";
+import { type Probe, type Stats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
+import { type Origin, randomOrigin } from "../origin.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, Stream, Writer } from "../stream.ts";
-import type * as Time from "../time.ts";
 import { AnnounceRequest } from "./announce.ts";
 import { Fetch } from "./fetch.ts";
 import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
-import { type Origin, randomOrigin } from "./origin.ts";
 import { Publisher } from "./publisher.ts";
 import { SessionInfo } from "./session.ts";
 import { ProbeLevel, type Role, Setup } from "./setup.ts";
@@ -19,9 +18,7 @@ import { DataType, StreamId } from "./stream.ts";
 import { Subscribe } from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
 import { Track as TrackMessage } from "./track.ts";
-import { hasDatagrams, hasSetupStream, Version, versionName } from "./version.ts";
-
-const SEND_BW_POLL_INTERVAL = 100; // ms
+import { hasDatagrams, hasProbeRtt, hasSetupStream, type Version, versionName } from "./version.ts";
 
 /**
  * Constructor options for {@link Connection}.
@@ -74,14 +71,8 @@ export class Connection implements Established {
 	// Module for distributing tracks.
 	#subscriber: Subscriber;
 
-	/** Estimated send bitrate from the congestion controller. */
-	readonly sendBandwidth?: Bandwidth;
-
-	/** Estimated receive bitrate from PROBE (moq-lite-03+ only). */
-	readonly recvBandwidth?: Bandwidth;
-
-	/** RTT in milliseconds from PROBE (moq-lite-04+ only). */
-	readonly rtt?: Signal<Time.Milli | undefined>;
+	/** The peer's PROBE estimates; see {@link Established.probe}. */
+	readonly probe: Getter<Probe>;
 
 	/** Random per-connection origin id. Shared by Publisher (for outbound hop
 	 * chains) and Subscriber (available for optional self-filtering on announces). */
@@ -95,6 +86,9 @@ export class Connection implements Established {
 	// Mirrors the role out of #peerSetup, so the public surface exposes the peer's declared
 	// direction without handing out the whole SETUP (whose probe level gates our own streams).
 	#peerRole = new Signal<Role | undefined>(undefined);
+
+	// Written by the Subscriber as PROBE messages arrive.
+	#probe = new Signal<Probe>({});
 
 	/**
 	 * The {@link Role} the peer advertised in its SETUP, for a server deciding whether the
@@ -123,31 +117,11 @@ export class Connection implements Established {
 		this.transport = transportOf(quic);
 		this.discovery = discovery;
 
-		// Send bandwidth is version-agnostic: depends on browser/QUIC support.
-		const hasGetStats = typeof (quic as unknown as { getStats?: unknown }).getStats === "function";
-		if (hasGetStats) {
-			this.sendBandwidth = createBandwidth();
-		}
-
-		// Recv bandwidth requires PROBE support (Lite03+).
-		if (version !== Version.DRAFT_01 && version !== Version.DRAFT_02) {
-			this.recvBandwidth = createBandwidth();
-		}
-
-		// RTT can be populated by PROBE (Lite04+) or getStats() (when supported).
-		// TODO prefer getStats() when both are available.
-		this.rtt = new Signal<Time.Milli | undefined>(undefined);
+		this.probe = this.#probe;
 
 		this.origin = randomOrigin();
 		this.#publisher = new Publisher(this.#quic, this.#version, this.origin);
-		this.#subscriber = new Subscriber(
-			this.#quic,
-			this.#version,
-			this.origin,
-			this.recvBandwidth,
-			this.rtt,
-			this.#peerSetup,
-		);
+		this.#subscriber = new Subscriber(this.#quic, this.#version, this.origin, this.#probe, this.#peerSetup);
 
 		void this.#run();
 	}
@@ -174,13 +148,7 @@ export class Connection implements Established {
 			tasks.push(this.#sendSetup());
 		}
 
-		if (this.sendBandwidth) {
-			tasks.push(this.#runSendBandwidth(this.sendBandwidth));
-		}
-
-		if (this.recvBandwidth) {
-			tasks.push(this.#subscriber.runProbe());
-		}
+		tasks.push(this.#subscriber.runProbe());
 
 		// Route incoming QUIC datagrams into their subscriptions (lite-05+; runDatagrams
 		// no-ops on a transport that doesn't carry them).
@@ -209,6 +177,16 @@ export class Connection implements Established {
 		return this.#subscriber.consume(path);
 	}
 
+	/**
+	 * Watches a broadcast, live only while it is announced.
+	 *
+	 * @param path - The path of the broadcast to watch
+	 * @returns A reactive handle to the broadcast
+	 */
+	announcedBroadcast(path: Path.Valid): announce.Broadcast {
+		return new announce.Broadcast({ connection: this, path });
+	}
+
 	async #runSession() {
 		if (!this.#session) {
 			return;
@@ -226,15 +204,17 @@ export class Connection implements Established {
 
 	// Open the unidirectional Setup Stream, send our single SETUP, and FIN (lite-05+).
 	// The browser uses WebTransport, which carries the request URI, so we advertise no
-	// path and leave routing to the URL. We advertise probe = Report (we measure and
-	// report bitrate over the PROBE stream, but don't actively pad the connection).
+	// path and leave routing to the URL. The probe level reflects what this transport
+	// can actually measure; we never pad, so we never advertise Increase.
 	// Role stays Both: publish/consume are called after this point, so there is nothing
-	// to narrow yet.
+	// to narrow yet. The origin declares our session identity so the peer can filter
+	// reflected announcements (lite-06 removed ANNOUNCE_REQUEST's exclude_hop for it).
 	async #sendSetup(): Promise<void> {
 		const writer = await Writer.open(this.#quic);
 		try {
 			await writer.u53(DataType.Setup);
-			await new Setup({ probe: ProbeLevel.Report }).encode(writer, this.#version);
+			const probe = await probeLevel(this.#quic, this.#version);
+			await new Setup({ probe, origin: this.origin }).encode(writer, this.#version);
 			writer.close();
 		} catch (err: unknown) {
 			writer.reset(err);
@@ -317,30 +297,47 @@ export class Connection implements Established {
 		}
 	}
 
-	async #runSendBandwidth(bandwidth: Bandwidth): Promise<void> {
-		const quic = this.#quic as unknown as {
-			getStats: () => Promise<{ estimatedSendRate: number | null }>;
-		};
-
-		return new Promise<void>((resolve) => {
-			const id = setInterval(async () => {
-				try {
-					const stats = await quic.getStats();
-					bandwidth.set(stats.estimatedSendRate ?? undefined);
-				} catch {
-					clearInterval(id);
-					resolve();
-				}
-			}, SEND_BW_POLL_INTERVAL);
-
-			void this.closed.then(() => {
-				clearInterval(id);
-				resolve();
-			});
-		});
+	/** Snapshot the transport's counters; see {@link Established.stats}. */
+	async stats(): Promise<Stats> {
+		return transportStats(this.#quic);
 	}
 
 	get closed(): Promise<void> {
 		return this.#quic.closed.then(() => undefined);
 	}
+}
+
+/**
+ * The probe level to advertise in SETUP, from what the transport can measure.
+ *
+ * `Report` claims we can measure and periodically report, so it is only truthful
+ * when a metric this version can carry actually exists. The qmux/WebSocket fallback
+ * implements no `getStats()` at all, and even a transport that has one may report
+ * neither figure. Advertising `Report` and then holding the subscriber's PROBE
+ * stream open with nothing to send is the state this avoids; the subscriber's own
+ * gate then skips a stream it could not use.
+ *
+ * Mirrors `ProbeLevel::detect` in `moq-net`, including its limitation: a metric
+ * that only appears after SETUP reads as unsupported here.
+ *
+ * @internal
+ */
+export async function probeLevel(quic: WebTransport, version: Version): Promise<ProbeLevel> {
+	const getStats = (
+		quic as unknown as {
+			getStats?: () => Promise<{ estimatedSendRate: number | null; smoothedRtt?: number | null }>;
+		}
+	).getStats;
+	if (typeof getStats !== "function") return ProbeLevel.None;
+
+	// A transport that can't answer tells us nothing, which is itself an answer.
+	let stats: { estimatedSendRate: number | null; smoothedRtt?: number | null };
+	try {
+		stats = await getStats.call(quic);
+	} catch {
+		return ProbeLevel.None;
+	}
+
+	const rtt = hasProbeRtt(version) ? stats.smoothedRtt : undefined;
+	return stats.estimatedSendRate != null || rtt != null ? ProbeLevel.Report : ProbeLevel.None;
 }

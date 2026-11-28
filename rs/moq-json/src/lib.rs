@@ -1,16 +1,26 @@
-//! JSON publishing over [`moq-net`](moq_net) tracks, in two modes:
+//! JSON publishing over [`moq-net`](moq_net) tracks, in three modes:
 //!
 //! - [`snapshot`]: **lossy**. One JSON value updated over time; a consumer only gets the most
 //!   recent value. Intermediate updates are collapsed and older groups are dropped.
 //! - [`stream`]: **lossless**. An ordered append-log of self-contained records; every record is
 //!   preserved and delivered in order, nothing is ever superseded.
+//! - [`window`]: **bounded**. An ordered run of records appended to the back and dropped from the
+//!   front, which a reader can join at any point.
 //!
 //! Pick [`snapshot`] when consumers care about "what is the value now" (a catalog, a status
-//! document) and [`stream`] when they care about every record (an event log, a media timeline).
+//! document), [`stream`] when they care about every record of an unbounded log, and [`window`] when
+//! the publisher retires old records and a late reader should start from what is still retained.
+//!
+//! Each mode comes in two layers. `Producer`/`Consumer` own a [`moq_net`] track and manage its
+//! groups. `Encoder`/`Decoder` are the same logic without the track: values in, frame payloads out
+//! (and back), with the encoder saying where the group boundaries fall. Reach for the codec layer
+//! when something else already owns the track, such as a `moq_mux::container::Producer` also
+//! managing a timeline and a catalog estimate.
 
 mod diff;
 pub mod snapshot;
 pub mod stream;
+pub mod window;
 
 pub use crate::diff::{Diff, diff};
 
@@ -31,6 +41,22 @@ pub enum Error {
 	/// A compressed frame could not be decoded (malformed, truncated, or oversized).
 	#[error(transparent)]
 	Flate(#[from] moq_flate::Error),
+
+	/// A merge patch arrived with no snapshot to apply it to.
+	///
+	/// Every group opens with a full snapshot, so this means frames reached
+	/// [`snapshot::Decoder`] out of order, or a group's first frame was routed as a delta.
+	#[error("delta before snapshot")]
+	MissingSnapshot,
+
+	/// A compressed [`stream`] frame was encoded but never written, so the shared DEFLATE window is
+	/// ahead of what the consumer holds and nothing later in this group can be decoded.
+	///
+	/// Unlike [`snapshot`], a stream has no keyframe to resynchronize on, so the encoder refuses to
+	/// continue rather than emit frames that cannot be read. Recover by rolling a new group and
+	/// calling [`stream::Encoder::reset`].
+	#[error("compression desynchronized: a frame was encoded but never written")]
+	Desync,
 }
 
 impl From<serde_json::Error> for Error {

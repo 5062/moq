@@ -219,25 +219,30 @@ impl<S: Stream> Export<S> {
 		// without the header anyway, and parking them would stop us from
 		// polling for the next SPS/PPS-bearing frame.
 		let waiting_for_header = !self.header_emitted;
-		for track in self.tracks.values_mut() {
+		for (name, track) in &mut self.tracks {
 			if track.pending.is_some() || track.finished {
 				continue;
 			}
 			loop {
-				match track.source.poll_read(waiter) {
-					Poll::Ready(Ok(Some(frame))) => {
-						if waiting_for_header && !track.source.header_ready() {
-							// Drop this slice and keep polling for SPS/PPS.
+				match track.source.poll_read(waiter)? {
+					Poll::Ready(Some(frame)) => {
+						let geometry_ready = track.kind == TrackKind::Audio
+							|| self
+								.catalog_snapshot
+								.as_ref()
+								.and_then(|catalog| catalog.video.renditions.get(name))
+								.is_some_and(|config| track.source.video_geometry_ready(config));
+						if waiting_for_header && (!track.source.header_ready() || !geometry_ready) {
+							// Drop this slice and keep polling for codec configuration or geometry.
 							continue;
 						}
 						track.pending = Some(frame);
 						break;
 					}
-					Poll::Ready(Ok(None)) => {
+					Poll::Ready(None) => {
 						track.finished = true;
 						break;
 					}
-					Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
 					Poll::Pending => break,
 				}
 			}
@@ -296,7 +301,9 @@ impl<S: Stream> Export<S> {
 		Poll::Pending
 	}
 
-	fn update_catalog(&mut self, catalog: Catalog) -> Result<()> {
+	fn update_catalog(&mut self, mut catalog: Catalog) -> Result<()> {
+		self.source.retain_valid_media(&mut catalog);
+
 		let mut active: HashMap<String, ()> = HashMap::new();
 		for name in catalog.video.renditions.keys() {
 			active.insert(name.clone(), ());
@@ -329,7 +336,9 @@ impl<S: Stream> Export<S> {
 				continue;
 			}
 			ensure_legacy(&config.container, "video", name)?;
-			let source = ExportSource::for_video(&self.source, name, config, self.latency)?;
+			let Some(source) = ExportSource::for_video(&self.source, name, config, self.latency)? else {
+				continue;
+			};
 			self.tracks.insert(
 				name.clone(),
 				MkvTrack {
@@ -348,7 +357,9 @@ impl<S: Stream> Export<S> {
 				continue;
 			}
 			ensure_legacy(&config.container, "audio", name)?;
-			let source = ExportSource::for_audio(&self.source, name, config, self.latency)?;
+			let Some(source) = ExportSource::for_audio(&self.source, name, config, self.latency)? else {
+				continue;
+			};
 			self.tracks.insert(
 				name.clone(),
 				MkvTrack {
@@ -375,9 +386,16 @@ impl<S: Stream> Export<S> {
 	/// catalog arrives `tracks` is empty, and `all()` would otherwise be
 	/// vacuously true and send us into `build_header` with no snapshot.
 	fn header_ready(&self) -> bool {
-		self.catalog_snapshot.is_some()
-			&& !self.tracks.is_empty()
+		let Some(catalog) = self.catalog_snapshot.as_ref() else {
+			return false;
+		};
+		!self.tracks.is_empty()
 			&& self.tracks.values().all(|t| t.source.header_ready())
+			&& catalog.video.renditions.iter().all(|(name, config)| {
+				self.tracks
+					.get(name)
+					.is_some_and(|track| track.source.video_geometry_ready(config))
+			})
 	}
 
 	fn build_header(&self) -> Result<Bytes> {
@@ -402,9 +420,10 @@ impl<S: Stream> Export<S> {
 				.tracks
 				.get(name)
 				.ok_or_else(|| Error::MissingVideoTrack(name.clone()))?;
+			let config = track.source.video_config(config).unwrap_or_else(|| config.clone());
 			entries.push(build_video_track_entry(
 				track.track_number,
-				config,
+				&config,
 				track.source.description(),
 			)?);
 		}
@@ -461,10 +480,10 @@ impl<S: Stream> Export<S> {
 	/// *previous* cluster; the new frame becomes the first block of a new
 	/// open cluster).
 	fn feed_frame(&mut self, name: &str, frame: Frame) -> Result<Option<Bytes>> {
-		let track = self.tracks.get(name).ok_or(Error::MissingTrack)?;
+		let track = self.tracks.get_mut(name).ok_or(Error::MissingTrack)?;
 		let track_number = track.track_number;
-		let kind = track.kind;
-		let payload = &frame.payload;
+		let is_video = track.kind == TrackKind::Video;
+		let keyframe = frame.keyframe;
 
 		// MKV's wire scale is ms (TIMESTAMP_SCALE_NS = 1_000_000). Re-express the
 		// frame's timestamp directly at MILLI rather than going through micros.
@@ -474,9 +493,21 @@ impl<S: Stream> Export<S> {
 			.try_into()
 			.map_err(|_| Error::TimestampU64)?;
 
-		let is_video = kind == TrackKind::Video;
-		let keyframe = frame.keyframe;
+		// A zero cap means one cluster per frame. Emit immediately instead of
+		// holding the frame until its successor rolls the cluster.
+		if self.fragment_duration == Some(Duration::ZERO) {
+			// A reconfiguration can leave a cluster open. Roll it out first and
+			// retry this frame on the next poll.
+			if let Some(open) = self.cluster.take() {
+				track.pending = Some(frame);
+				return Ok(Some(open.finish()));
+			}
+			let mut cluster = ClusterBuilder::new(frame_ticks);
+			cluster.append(track_number, frame_ticks, keyframe, &frame.payload, is_video)?;
+			return Ok(Some(cluster.finish()));
+		}
 
+		let payload = &frame.payload;
 		let roll_over = match &self.cluster {
 			None => true,
 			Some(cluster) => {
@@ -485,12 +516,9 @@ impl<S: Stream> Export<S> {
 				// frames in it — otherwise audio that arrived before the first
 				// keyframe would split into its own (un-renderable) cluster.
 				let gop_boundary = is_video && keyframe && cluster.has_video;
-				// Optional time-based cap. Some(ZERO) means per-frame.
-				let too_long = match self.fragment_duration {
-					Some(d) if d.is_zero() => !cluster.body.is_empty(),
-					Some(d) => frame_ticks.saturating_sub(cluster.start_ticks) >= d.as_millis() as u64,
-					None => false,
-				};
+				let too_long = self
+					.fragment_duration
+					.is_some_and(|d| frame_ticks.saturating_sub(cluster.start_ticks) >= d.as_millis() as u64);
 				overflow || gop_boundary || too_long
 			}
 		};
@@ -522,6 +550,7 @@ fn ensure_legacy(container: &Container, kind: &str, name: &str) -> Result<()> {
 			name: name.to_string(),
 		}
 		.into()),
+		Container::Unknown(unknown) => Err(crate::Error::unsupported_container(unknown)),
 	}
 }
 
@@ -577,14 +606,12 @@ pub(super) fn build_audio_track_entry(track_number: u64, config: &AudioConfig) -
 	let (codec_id, codec_private) = match &config.codec {
 		AudioCodec::Opus => (
 			"A_OPUS",
-			Some(
-				crate::codec::opus::Config {
-					sample_rate: config.sample_rate,
-					channel_count: config.channel_count,
-				}
-				.encode()?
-				.to_vec(),
-			),
+			Some(match &config.description {
+				Some(description) => description.to_vec(),
+				None => crate::codec::opus::Config::new(config.sample_rate, config.channel_count)
+					.encode()?
+					.to_vec(),
+			}),
 		),
 		AudioCodec::AAC(_) => (
 			"A_AAC",

@@ -15,9 +15,11 @@ use std::task::Poll;
 use bytes::Bytes;
 
 mod consumer;
-pub(crate) mod jitter;
+mod group;
 mod producer;
 mod source;
+#[cfg(test)]
+pub(crate) mod test_util;
 
 pub mod flv;
 pub mod fmp4;
@@ -27,6 +29,7 @@ pub mod mkv;
 pub mod ts;
 
 pub use consumer::Consumer;
+pub use group::GroupConsumer;
 pub use producer::Producer;
 pub(crate) use source::ExportSource;
 
@@ -107,6 +110,13 @@ pub trait Container {
 		group: &mut moq_net::group::Consumer,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<Vec<Frame>>, Self::Error>>;
+
+	/// Return the exclusive media endpoint when `frame` is a container marker.
+	///
+	/// Formats without endpoint markers use the default implementation.
+	fn end(&self, _frame: &Frame) -> Option<moq_net::Timestamp> {
+		None
+	}
 
 	/// Async wrapper around [`Self::poll_read`]. Carries the same contract: only
 	/// `Ok(None)` ends the group, and `Ok(Some(batch))` may hand back an empty

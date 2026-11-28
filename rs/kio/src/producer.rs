@@ -1,10 +1,17 @@
 use std::{
 	ops::{Deref, DerefMut},
-	sync::{Arc, atomic::Ordering},
+	sync::atomic::Ordering,
 	task::Poll,
 };
 
-use crate::{Closed, Counts, State, consumer::Consumer, lock::*, waiter::*, weak::ProducerWeak};
+use crate::{
+	Closed, Counts, State,
+	consumer::Consumer,
+	lock::*,
+	sync::Arc,
+	waiter::*,
+	weak::{ProducerWeak, Weak},
+};
 
 /// The producing side of a shared state channel.
 ///
@@ -28,6 +35,21 @@ impl<T: Default> Default for Producer<T> {
 }
 
 impl<T> Producer<T> {
+	/// Heap bytes this channel occupies, for callers budgeting memory per channel.
+	///
+	/// A channel owns two allocations regardless of how it is used: the state cell
+	/// holding `T`, its mutex and the three waiter lists, plus the reference counts
+	/// beside it. Both are sized at compile time, so a caller charging per channel can
+	/// derive its constant from this rather than measuring a process and pasting the
+	/// number.
+	///
+	/// [`Consumer`] has no counterpart because it shares these same two allocations:
+	/// [`consume`](Self::consume) hands back two more pointers and bumps a count, so a
+	/// channel costs this whether it has one consumer or a thousand.
+	///
+	/// Excludes whatever `T` allocates on its own.
+	pub const HEAP: usize = crate::arc_heap::<crate::sync::Mutex<State<T>>>() + crate::arc_heap::<Counts>();
+
 	/// Create a new producer with the given initial value.
 	pub fn new(value: T) -> Self {
 		Self {
@@ -194,6 +216,14 @@ impl<T> Producer<T> {
 		Poll::Pending
 	}
 
+	/// Whether any consumer handle currently exists.
+	///
+	/// A point-in-time snapshot with no registration; use [`Self::poll_used`] /
+	/// [`Self::poll_unused`] to wait for the edge instead.
+	pub fn is_used(&self) -> bool {
+		self.counts.consumers.load(Ordering::Relaxed) > 0
+	}
+
 	/// Wait until at least one consumer exists.
 	///
 	/// Returns `Ok(())` when a consumer is created, or [`Closed`] if the channel closes first.
@@ -240,11 +270,11 @@ impl<T> Producer<T> {
 	}
 
 	/// Returns `true` if this is the only remaining producer.
-	///
-	/// Inherently racy if other handles may clone this producer or upgrade a
-	/// [`ProducerWeak`] concurrently. Intended for a producer's own
-	/// `Drop`, where this handle has not yet been counted out, to gate
-	/// last-producer cleanup.
+	#[doc(hidden)]
+	#[deprecated(
+		note = "racy: a clone, or a Weak upgraded by another thread, can invalidate the answer \
+		        before you act on it. Run last-handle cleanup from the Drop of a shared guard instead."
+	)]
 	pub fn is_last(&self) -> bool {
 		self.counts.producers.load(Ordering::Acquire) == 1
 	}
@@ -253,6 +283,17 @@ impl<T> Producer<T> {
 	pub fn weak(&self) -> ProducerWeak<T> {
 		ProducerWeak {
 			state: self.state.clone(),
+			counts: self.counts.clone(),
+		}
+	}
+
+	/// Create a [`Weak`] reference that owns nothing, not even the state allocation.
+	///
+	/// Use this instead of [`Self::weak`] for a handle stored inside the state itself,
+	/// where a [`ProducerWeak`] would keep the allocation alive through its own value.
+	pub fn downgrade(&self) -> Weak<T> {
+		Weak {
+			state: self.state.downgrade(),
 			counts: self.counts.clone(),
 		}
 	}
@@ -271,21 +312,22 @@ impl<T> Clone for Producer<T> {
 
 impl<T> Drop for Producer<T> {
 	fn drop(&mut self) {
-		// Atomically decrement and check if we were the last producer
-		let prev = self.counts.producers.fetch_sub(1, Ordering::AcqRel);
-		if prev > 1 {
-			return;
-		}
-
-		// We were the last producer, need to close. Every waiter reacts to
-		// closure (value/closed resolve, `used`/`unused` resolve to `None`),
-		// so wake all the lists.
 		let mut waiters = {
+			// The count moves under the state lock, in step with the closed flag it
+			// decides. Decrementing outside it would let `ProducerWeak::produce` slip
+			// between the decrement and the close, handing back a producer for a
+			// channel that is about to close.
 			let mut state = self.state.lock();
+			if self.counts.producers.fetch_sub(1, Ordering::AcqRel) > 1 {
+				return;
+			}
 			if state.closed {
 				return;
 			}
 
+			// We were the last producer, so close. Every waiter reacts to closure
+			// (value/closed resolve, `used`/`unused` resolve to `None`), so drain
+			// every list and wake them once the lock is released.
 			state.closed = true;
 			state.take_close_waiters()
 		};
@@ -392,27 +434,9 @@ impl<T> Deref for Ref<'_, T> {
 	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod test {
 	use super::*;
-
-	#[test]
-	fn is_last_tracks_producer_count() {
-		let producer = Producer::new(0u8);
-		assert!(producer.is_last());
-
-		let clone = producer.clone();
-		assert!(!producer.is_last());
-		assert!(!clone.is_last());
-
-		drop(clone);
-		assert!(producer.is_last());
-
-		// Consumers and weak handles don't count as producers.
-		let _consumer = producer.consume();
-		let _weak = producer.weak();
-		assert!(producer.is_last());
-	}
 
 	#[test]
 	fn poll_gates_on_predicate_then_writes() {

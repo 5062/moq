@@ -5,9 +5,12 @@ use crate::container::Frame;
 /// AAC importer.
 ///
 /// The catalog comes from an AudioSpecificConfig (variable-length, typically extracted from an MP4
-/// ESDS atom); build the config with [`config`]. Each packet passed to [`decode`](Self::decode) is
-/// published as one hang frame in its own group, so the relay can forward each frame without waiting
-/// for a group boundary. The codec's packet loss concealment handles drops.
+/// ESDS atom); build the config with [`config`]. Every AAC packet is independently decodable, so
+/// [`decode`](Self::decode) marks only the first frame of each group a keyframe (the rest extend it):
+/// frames accumulate into the current group until the caller [`cut`](Self::cut)s or [`seek`](Self::seek)s.
+/// The [`import::Track`](crate::import::Track) facade cuts after every packet by default (one group
+/// per frame, so the relay forwards without waiting); a caller that drives its own boundaries (a
+/// segment cadence) cuts less often. The codec's packet loss concealment handles drops.
 pub struct Import<E: CatalogExt = ()> {
 	track: crate::container::Producer<crate::catalog::hang::Container>,
 	rendition: crate::catalog::AudioTrack<E>,
@@ -23,18 +26,24 @@ impl<E: CatalogExt> Import<E> {
 		track: moq_net::track::Producer,
 		reserved: crate::catalog::Reserved<E>,
 		mut config: hang::catalog::AudioConfig,
-	) -> Self {
+	) -> crate::Result<Self> {
 		tracing::debug!(name = ?track.name(), ?config, "starting track");
 		// Advertise this rendition's timeline before publishing (the generic set() no longer does).
-		config.timeline = Some(reserved.producer().timeline(track.name()).section());
-		let mut rendition = reserved.audio(track.name());
+		config.timeline = Some(reserved.producer().timeline(track.name())?.section());
+		// The caller's config names the container; the writer is built from that same value so the
+		// wire cannot disagree with what the rendition advertises.
+		let wire = crate::catalog::hang::Container::try_from(&config.container)?;
+		let name = track.name().to_string();
+		// Build the writer before advertising the rendition: it is fallible (its timeline track can
+		// collide), and a rendition published for a track we then fail to produce would be
+		// advertised to consumers but never served.
+		let media = reserved.producer().media_producer(track, wire)?;
+		let mut rendition = reserved.audio(name);
 		rendition.set(config);
-		Self {
-			track: reserved
-				.producer()
-				.media_producer(track, crate::catalog::hang::Container::Legacy),
+		Ok(Self {
+			track: media,
 			rendition,
-		}
+		})
 	}
 
 	/// The MoQ track name this importer publishes on.
@@ -57,44 +66,63 @@ impl<E: CatalogExt> Import<E> {
 
 	/// Finish the track, flushing the current group.
 	pub fn finish(&mut self) -> crate::Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.finish()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(&mut self, err: moq_net::Error) {
+	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
+	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
+	}
+
+	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
+	/// the fields its config didn't supply.
+	fn estimate(&mut self) {
+		self.rendition.estimate(self.track.estimate());
 	}
 
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
-		self.rendition.record_group_end(end);
 		self.track.cut(end)?;
+		self.estimate();
+		Ok(())
+	}
+
+	/// Mark a break in the timeline by publishing an empty group. To bound the closing
+	/// group's final frame first, [`cut(end)`](Self::cut) before this. See
+	/// [`Producer::discontinuity`](crate::container::Producer::discontinuity).
+	pub fn discontinuity(&mut self) -> crate::Result<()> {
+		self.track.discontinuity()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Close the current group and open the next one at `sequence`.
 	pub fn seek(&mut self, sequence: u64) -> crate::Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.seek(sequence)?;
+		self.estimate();
 		Ok(())
 	}
 
-	/// Publish one AAC packet as its own group, stamping `pts` or a wall clock when absent.
+	/// Publish one AAC packet, stamping `pts` or a wall clock when absent.
+	///
+	/// AAC is independently decodable, so the packet is marked a keyframe only when it starts a group
+	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		let timestamp = self.rendition.timestamp(pts)?;
-		self.rendition.record_group_end(Some(timestamp));
-		let bytes = frame.as_ref().len();
+		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts
+		// instead of opening one group (one QUIC stream) per packet.
+		let keyframe = self.track.needs_keyframe();
 		self.track.write(Frame {
 			timestamp,
 			payload: frame.into_bytes(),
-			keyframe: true,
+			keyframe,
 			duration: None,
 		})?;
-		self.track.cut(None)?;
-		self.rendition.record_frame(timestamp, bytes);
+		self.estimate();
 		Ok(())
 	}
 }

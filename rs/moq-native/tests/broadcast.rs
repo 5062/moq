@@ -573,6 +573,103 @@ async fn broadcast_moq_lite_05_default_timescale() {
 }
 
 /// Wait for the next announce event, failing the test on a timeout or a closed origin.
+/// Draft-20's current-group join (section 5.1.6), which splits one group across two
+/// streams: the subscriber asks for the next Object plus a fill of the current group, and
+/// the publisher serves the head on a fill fetch stream and the rest on the subscription's
+/// own subgroup stream.
+///
+/// Both halves have to land in one group, in order and exactly once. Without the fill the
+/// publisher delivers nothing before the live edge, so the join would start at the next
+/// group boundary instead.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_moq_transport_20_current_group_join() {
+	let pub_origin = Origin::random().produce();
+	let mut broadcast = pub_origin
+		.create_broadcast("test", moq_net::broadcast::Route::new().with_announce(true))
+		.expect("create broadcast");
+	let mut track = broadcast.create_track("video", None).expect("create track");
+
+	// The group is left open, so the subscriber joins part way through it: the two head
+	// frames are published before the SUBSCRIBE and the tail frame after.
+	let mut group = track.append_group().expect("append group");
+	for payload in [b"head-0".as_ref(), b"head-1".as_ref()] {
+		group
+			.write_frame(moq_net::Timestamp::ZERO, payload)
+			.expect("write head");
+	}
+
+	let mut server_config = moq_native::ServerConfig::default();
+	server_config.bind = Some("[::]:0".to_string());
+	server_config.tls.generate = vec!["localhost".into()];
+	server_config.version = vec!["moq-transport-20".parse().unwrap()];
+	let mut server = server_config.init().expect("init server");
+	let addr = server.local_addr().expect("local addr");
+
+	let sub_origin = Origin::random().produce();
+	let mut announcements = sub_origin.consume().announced();
+
+	let mut client_config = moq_native::ClientConfig::default();
+	client_config.tls.disable_verify = Some(true);
+	client_config.version = vec!["moq-transport-20".parse().unwrap()];
+	let client = client_config.init().expect("init client");
+	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
+
+	let server_handle = tokio::spawn(async move {
+		let request = server.accept().await.expect("no incoming connection");
+		let session = request.with_publisher(&pub_origin).ok().await?;
+		let _broadcast = broadcast;
+		let _track = track;
+		let _ = session.closed().await;
+		Ok::<_, anyhow::Error>(())
+	});
+
+	let client = client.with_subscriber(sub_origin);
+	let session = tokio::time::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
+
+	let announced = next_announce(&mut announcements).await;
+	let remote = announced.broadcast.expect("expected an announce");
+
+	let mut subscriber = tokio::time::timeout(TIMEOUT, async { remote.track("video").unwrap().subscribe(None).await })
+		.await
+		.expect("subscribe timed out")
+		.expect("subscribe failed");
+
+	let mut joined = tokio::time::timeout(TIMEOUT, subscriber.recv_group())
+		.await
+		.expect("recv_group timed out")
+		.expect("recv_group failed")
+		.expect("track closed");
+	assert_eq!(joined.sequence, 0);
+
+	async fn read(group: &mut moq_net::group::Consumer) -> Option<Vec<u8>> {
+		tokio::time::timeout(TIMEOUT, group.read_frame())
+			.await
+			.expect("read_frame timed out")
+			.expect("read_frame failed")
+			.map(|frame| frame.payload.to_vec())
+	}
+
+	// The first head frame proves the publisher processed the SUBSCRIBE, so the tail frame
+	// really is published after the live edge the fill was sized against.
+	assert_eq!(read(&mut joined).await.as_deref(), Some(b"head-0".as_ref()));
+
+	group
+		.write_frame(moq_net::Timestamp::ZERO, b"tail-2".as_ref())
+		.expect("write tail");
+	group.finish().expect("finish group");
+
+	assert_eq!(read(&mut joined).await.as_deref(), Some(b"head-1".as_ref()));
+	assert_eq!(read(&mut joined).await.as_deref(), Some(b"tail-2".as_ref()));
+	assert_eq!(read(&mut joined).await, None, "the stitched group ends once");
+
+	drop(session);
+	server_handle.await.expect("server panicked").expect("server failed");
+}
+
 async fn next_announce(announcements: &mut moq_net::announce::Consumer) -> moq_net::announce::Update {
 	tokio::time::timeout(TIMEOUT, announcements.next())
 		.await
@@ -590,7 +687,7 @@ async fn broadcast_moq_lite_06_announce_lifecycle() {
 	let pub_origin = Origin::random().produce();
 
 	// Announced before the client connects, so it rides the initial set.
-	let first = pub_origin
+	let mut first = pub_origin
 		.create_broadcast("first", moq_net::broadcast::Route::new().with_announce(true))
 		.expect("create broadcast");
 
@@ -630,7 +727,7 @@ async fn broadcast_moq_lite_06_announce_lifecycle() {
 	assert!(broadcast.is_some(), "expected initial announce");
 
 	// A live announce after the initial set.
-	let second = pub_origin
+	let mut second = pub_origin
 		.create_broadcast("second", moq_net::broadcast::Route::new().with_announce(true))
 		.expect("create broadcast");
 	let moq_net::announce::Update { path, broadcast } = next_announce(&mut announcements).await;
@@ -709,15 +806,29 @@ async fn read_payloads(sub: &mut moq_net::track::Subscriber, count: usize) -> Ve
 /// preferred route (shorter hop chain) serves the track; when that session dies,
 /// the same `track::Subscriber` keeps receiving groups from the standby session.
 /// No unannounce is observed and nothing is resubscribed by the application.
+///
+/// The subscription is live-edge (`group_start: None`), and that means the same
+/// thing on the standby as it did on the first route: tune in at the latest
+/// group. The standby's older cached groups are not replayed.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn broadcast_route_migration() {
 	use moq_net::Timestamp;
 
+	// The original publisher's identity, shared by both routes: the first hop is
+	// the broadcast's content identity, so only same-first-hop routes are
+	// interchangeable enough to migrate across without a re-announce.
+	let publisher = Origin::new(0x42).unwrap();
+
 	// ── publisher A: the preferred route (shorter hop chain) ────────
 	let origin_a = Origin::random().produce();
+	let mut hops_a = moq_net::OriginList::new();
+	hops_a.push(publisher).unwrap();
 	let mut broadcast_a = origin_a
-		.create_broadcast("test", moq_net::broadcast::Route::new().with_announce(true))
+		.create_broadcast(
+			"test",
+			moq_net::broadcast::Route::new().with_hops(hops_a).with_announce(true),
+		)
 		.expect("create broadcast");
 	let mut track_a = broadcast_a.create_track("video", None).expect("create track");
 	for sequence in 0..2u64 {
@@ -733,6 +844,7 @@ async fn broadcast_route_migration() {
 	// ── publisher B: the standby, carrying an extra hop so A wins ───
 	let origin_b = Origin::random().produce();
 	let mut hops_b = moq_net::OriginList::new();
+	hops_b.push(publisher).unwrap();
 	hops_b.push(Origin::new(0x1234).unwrap()).unwrap();
 	let mut broadcast_b = origin_b
 		.create_broadcast(
@@ -741,6 +853,8 @@ async fn broadcast_route_migration() {
 		)
 		.expect("create broadcast");
 	let mut track_b = broadcast_b.create_track("video", None).expect("create track");
+	// A clone to keep producing from the test body once the task owns the rest.
+	let mut standby_track = track_b.clone();
 	// B carries the continuation of the same content: groups 2 and 3.
 	for sequence in 2..4u64 {
 		let mut group = track_b
@@ -807,7 +921,8 @@ async fn broadcast_route_migration() {
 	assert_eq!(path.as_str(), "test");
 	let broadcast = broadcast.expect("expected announce");
 
-	// Subscribe once; a generous stale window so cached groups are served.
+	// Subscribe once, with a generous stale window: even that must not turn the
+	// live-edge default into a backfill when the route changes.
 	let subscription = moq_net::track::Subscription::default().with_latency_max(Duration::from_secs(10));
 	let mut sub = broadcast
 		.track("video")
@@ -821,9 +936,21 @@ async fn broadcast_route_migration() {
 	assert_eq!(read_payloads(&mut sub, 1).await, ["a1"]);
 
 	// Kill the serving session. The track migrates to B and the same subscriber
-	// keeps reading, resuming exactly at the first group A never delivered.
+	// keeps reading, tuning in at B's latest group. B's group 2 sits below the
+	// splice boundary and behind the live edge, so it is never replayed.
 	drop(session_a);
-	assert_eq!(read_payloads(&mut sub, 2).await, ["b2", "b3"]);
+	assert_eq!(read_payloads(&mut sub, 1).await, ["b3"]);
+
+	// The migrated subscription is live: what B produces from here on flows
+	// through the same subscriber handle.
+	{
+		let mut group = standby_track
+			.create_group(moq_net::group::Info { sequence: 4 })
+			.expect("create group");
+		group.write_frame(Timestamp::ZERO, b"b4".as_ref()).expect("write frame");
+		group.finish().expect("finish group");
+	}
+	assert_eq!(read_payloads(&mut sub, 1).await, ["b4"]);
 
 	// The application observed no unannounce or re-announce across the swap.
 	assert!(
@@ -1158,6 +1285,18 @@ async fn broadcast_moq_transport_19() {
 	broadcast_test("moqt", Some("moq-transport-19"), Some("moq-transport-19")).await;
 }
 
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_moq_transport_20() {
+	broadcast_test("moqt", Some("moq-transport-20"), Some("moq-transport-20")).await;
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_moq_transport_21() {
+	broadcast_test("moqt", Some("moq-transport-21"), Some("moq-transport-21")).await;
+}
+
 // ── Raw QUIC – server supports all versions, client pins one ─────────
 
 #[tracing_test::traced_test]
@@ -1270,6 +1409,109 @@ async fn broadcast_negotiate_client_all_server_transport_19() {
 	broadcast_test("moqt", None, Some("moq-transport-19")).await;
 }
 
+// ── Retention window (track::Info::latency_max) ─────────────────────
+
+/// The window the publisher advertises, distinct from both the model default and
+/// the accepting side's [`LATENCY_DEFAULT`] so the assertions can tell them apart.
+const LATENCY_PUBLISHED: Duration = Duration::from_secs(2);
+
+/// The window the subscribing origin assigns to a track whose publisher advertises
+/// none. Deliberately longer than the publisher's, like a relay fronting a
+/// segmented egress that serves a playlist window's worth of history.
+const LATENCY_DEFAULT: Duration = Duration::from_secs(30);
+
+/// Publish a track advertising [`LATENCY_PUBLISHED`], subscribe to it through an
+/// origin configured with [`LATENCY_DEFAULT`], and return the window the subscriber
+/// ends up with.
+async fn latency_max_test(version: &str) -> Duration {
+	let version: moq_net::Version = version.parse().expect("invalid version");
+
+	// ── publisher (server) ──────────────────────────────────────────
+	let pub_origin = Origin::random().produce();
+	let mut broadcast = pub_origin
+		.create_broadcast("test", moq_net::broadcast::Route::new().with_announce(true))
+		.expect("create broadcast");
+	let info = moq_net::track::Info::default().with_latency_max(LATENCY_PUBLISHED);
+	let track = broadcast.create_track("video", info).expect("create track");
+
+	let mut server_config = moq_native::ServerConfig::default();
+	server_config.bind = Some("[::]:0".to_string());
+	server_config.tls.generate = vec!["localhost".into()];
+	server_config.version = vec![version];
+	let mut server = server_config.init().expect("init server");
+	let addr = server.local_addr().expect("local addr");
+
+	let handle = tokio::spawn(async move {
+		let request = server.accept().await.expect("accept");
+		let session = request.with_publisher(&pub_origin).ok().await?;
+		let _broadcast = broadcast;
+		let _track = track;
+		let _ = session.closed().await;
+		Ok::<_, anyhow::Error>(())
+	});
+
+	// ── subscriber (client) ─────────────────────────────────────────
+	// The origin the session writes remote broadcasts into decides the window for
+	// tracks whose protocol can't carry the publisher's.
+	let sub_origin = moq_net::origin::Info::new(Origin::random())
+		.with_latency_default(LATENCY_DEFAULT)
+		.produce();
+	let mut announcements = sub_origin.consume().announced();
+
+	let mut client_config = moq_native::ClientConfig::default();
+	client_config.tls.disable_verify = Some(true);
+	client_config.version = vec![version];
+	let client = client_config.init().expect("init client");
+	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
+	let session = tokio::time::timeout(TIMEOUT, client.with_subscriber(sub_origin).connect(url))
+		.await
+		.expect("connect timeout")
+		.expect("connect failed");
+
+	let moq_net::announce::Update { path, broadcast } = next_announce(&mut announcements).await;
+	assert_eq!(path.as_str(), "test");
+	let broadcast = broadcast.expect("expected announce");
+
+	let sub = broadcast
+		.track("video")
+		.unwrap()
+		.subscribe(None)
+		.await
+		.expect("subscribe failed");
+	let latency_max = sub.info().latency_max;
+
+	drop(sub);
+	drop(session);
+	handle.await.expect("server panicked").expect("server failed");
+
+	latency_max
+}
+
+/// moq-lite-05 carries the publisher's window in TRACK_INFO, so it wins over the
+/// subscribing origin's default.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_latency_max_lite_05() {
+	assert_eq!(latency_max_test("moq-lite-05").await, LATENCY_PUBLISHED);
+}
+
+/// moq-lite-01 has no TRACK stream, so the publisher's window never reaches us and
+/// the subscribing origin's default applies.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_latency_max_lite_01() {
+	assert_eq!(latency_max_test("moq-lite-01").await, LATENCY_DEFAULT);
+}
+
+/// moq-transport carries no publisher retention property at all, so an IETF-relayed
+/// track used to fall back to the 5s model default no matter how the deployment was
+/// configured (issue #2645).
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_latency_max_transport_18() {
+	assert_eq!(latency_max_test("moq-transport-18").await, LATENCY_DEFAULT);
+}
+
 // ── WebTransport (https://) – same version on both sides ────────────
 
 #[tracing_test::traced_test]
@@ -1330,6 +1572,18 @@ async fn broadcast_webtransport_moq_transport_18() {
 #[tokio::test]
 async fn broadcast_webtransport_moq_transport_19() {
 	broadcast_test("https", Some("moq-transport-19"), Some("moq-transport-19")).await;
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_webtransport_moq_transport_20() {
+	broadcast_test("https", Some("moq-transport-20"), Some("moq-transport-20")).await;
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn broadcast_webtransport_moq_transport_21() {
+	broadcast_test("https", Some("moq-transport-21"), Some("moq-transport-21")).await;
 }
 
 // ── WebTransport – server supports all, client pins one ─────────────
@@ -1499,6 +1753,9 @@ async fn broadcast_websocket() {
 	let server_handle = tokio::spawn(async move {
 		let request = server.accept().await.expect("no incoming connection");
 		assert_eq!(request.transport(), moq_native::Transport::WebSocket);
+		assert_eq!(request.path(), "");
+		// The dialed host reaches the server as the authority, like the QUIC transports.
+		assert_eq!(request.authority(), Some("localhost"));
 		let session = request.with_publisher(&pub_origin).ok().await?;
 
 		let _broadcast = broadcast;
@@ -1606,12 +1863,17 @@ async fn broadcast_websocket_fallback() {
 
 	// Connect via http:// to the WebSocket port.
 	// QUIC will try UDP on this port and fail; WebSocket will try ws:// and succeed.
-	let url: url::Url = format!("http://localhost:{}", ws_addr.port()).parse().unwrap();
+	let url: url::Url = format!("http://localhost:{}/admin?jwt=test", ws_addr.port())
+		.parse()
+		.unwrap();
 
 	// ── run server and client concurrently ──────────────────────────
 	let server_handle = tokio::spawn(async move {
 		let request = server.accept().await.expect("no incoming connection");
 		assert_eq!(request.transport(), moq_native::Transport::WebSocket);
+		assert_eq!(request.path(), "/admin");
+		assert_eq!(request.query(), Some("jwt=test"));
+		assert_eq!(request.url().and_then(url::Url::query), Some("jwt=test"));
 		let session = request.with_publisher(&pub_origin).ok().await?;
 
 		let _broadcast = broadcast;
@@ -1822,27 +2084,141 @@ async fn broadcast_race_quic_wins() {
 		.expect("server task failed");
 }
 
-// ── Linger: relay-style subscription reuse ──────────────────────────
-//
-// When the last consumer of an upstream subscription drops, the relay keeps
-// the TrackProducer alive briefly so a returning consumer reuses it instead
-// of triggering a fresh upstream Subscribe. This is the moq-lite linger
-// behavior: on `track.unused()` the subscriber sends `SubscribeUpdate(priority=0)`
-// + FIN, then waits up to LINGER_TIMEOUT for either the upstream to FIN back,
-// the timeout to expire, or a new consumer to arrive (resume with
-// `start_group = max + 1`).
-//
-// Reliably distinguishing the Reused vs Complete vs Cancelled branches from a
-// black-box client test is hard because all three paths converge on the same
-// observable behavior at the consumer (groups eventually flow). What we *can*
-// test cheaply here is the end-to-end smoke: subscribe → drop → resubscribe
-// must keep working, with a fresh group flowing afterwards.
-
-/// Smoke test: dropping the last consumer and resubscribing within the linger
-/// window doesn't wedge the subscription, and groups appended after the resume
-/// still arrive at the new consumer.
+/// Regression guard: the QUIC session driver `spawn_session` hands to
+/// `tokio::spawn` must run under the span active at accept time (e.g. a relay's
+/// per-connection span), or every log line moq-net emits from inside it
+/// (subscribe/track/announce) silently loses that span's fields. Mirrors
+/// `moq-relay`'s `Connection::run`, whose `#[instrument("conn", fields(addr =
+/// ...))]` span is exactly what this depends on for a QUIC connection.
+///
+/// Needs the crate's `tracing-test/no-env-filter` feature: plain `traced_test`
+/// scopes its `EnvFilter` to this test binary's own crate name, which never
+/// matches `moq-net`, the crate whose log lines this test inspects.
+#[tracing_test::traced_test]
 #[tokio::test]
-async fn linger_resubscribe_keeps_flowing_moq_lite_03() {
+async fn quic_driver_task_inherits_connection_span() {
+	use tracing::Instrument;
+
+	let pub_origin = Origin::random().produce();
+	let mut broadcast = pub_origin
+		.create_broadcast("test", moq_net::broadcast::Route::new().with_announce(true))
+		.expect("failed to create broadcast");
+	let mut track = broadcast.create_track("video", None).expect("failed to create track");
+	let mut group = track.append_group().expect("failed to append group");
+	group
+		.write_frame(moq_native::moq_net::Timestamp::ZERO, b"hello".as_ref())
+		.expect("failed to write frame");
+	group.finish().expect("failed to finish group");
+
+	let mut server_config = moq_native::ServerConfig::default();
+	server_config.bind = Some("[::]:0".to_string());
+	server_config.tls.generate = vec!["localhost".into()];
+
+	let mut server = server_config.init().expect("failed to init server");
+	let addr = server.local_addr().expect("failed to get local addr");
+
+	let sub_origin = Origin::random().produce();
+	let mut announcements = sub_origin.consume().announced();
+
+	let mut client_config = moq_native::ClientConfig::default();
+	client_config.tls.disable_verify = Some(true);
+	let client = client_config
+		.init()
+		.expect("failed to init client")
+		.with_subscriber(sub_origin);
+	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
+
+	// A stand-in for the per-connection "conn" span a relay enters around
+	// `Request::ok()`. Only `spawn_session` correctly re-instrumenting the
+	// spawned driver with this span carries `addr` into moq-net's own logs.
+	let conn_span = tracing::info_span!("conn", addr = "203.0.113.1:56789");
+	let server_handle = tokio::spawn(
+		async move {
+			let request = server.accept().await.expect("no incoming connection");
+			let session = request.with_publisher(&pub_origin).ok().await?;
+			let _broadcast = broadcast;
+			let _track = track;
+			let _ = session.closed().await;
+			Ok::<_, anyhow::Error>(())
+		}
+		.instrument(conn_span),
+	);
+
+	let session = tokio::time::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("client connect timed out")
+		.expect("client connect failed");
+
+	let moq_native::moq_net::announce::Update { broadcast: bc, .. } =
+		tokio::time::timeout(TIMEOUT, announcements.next())
+			.await
+			.expect("announce timed out")
+			.expect("origin closed");
+	let bc = bc.expect("expected announce, got unannounce");
+
+	// Triggers `lite/publisher.rs`'s "subscribed started" log on the server,
+	// from inside the driver task `spawn_session` hands to `tokio::spawn`.
+	let mut track_sub = bc
+		.track("video")
+		.unwrap()
+		.subscribe(None)
+		.await
+		.expect("consume_track failed");
+
+	// Actually read the group/frame (as the server sees it), rather than just
+	// issuing the subscribe, so the SUBSCRIBE message is guaranteed to have
+	// reached and been logged by the server before we inspect the log buffer.
+	let mut group_sub = tokio::time::timeout(TIMEOUT, track_sub.recv_group())
+		.await
+		.expect("recv_group timed out")
+		.expect("recv_group failed")
+		.expect("track closed prematurely");
+	let frame = tokio::time::timeout(TIMEOUT, group_sub.read_frame())
+		.await
+		.expect("read_frame timed out")
+		.expect("read_frame failed")
+		.expect("group closed prematurely");
+	assert_eq!(&frame.payload[..], b"hello");
+
+	// Other tasks (e.g. quinn's own internal per-connection IO loop) legitimately
+	// carry the "conn" span too, since they're spawned while it's entered. So it's
+	// not enough for the marker to appear *somewhere* in the logs; it must be on
+	// the exact line moq-net emits from inside the driver task `spawn_session`
+	// spawns, or the assertion would pass even without the fix.
+	logs_assert(|lines| {
+		let subscribed = lines
+			.iter()
+			.find(|line| line.contains("subscribed started"))
+			.ok_or("\"subscribed started\" not logged")?;
+		if subscribed.contains("203.0.113.1:56789") {
+			Ok(())
+		} else {
+			Err(format!(
+				"subscribe log lost the connection span's addr field, spawn_session isn't instrumenting the driver task\nline: {subscribed}"
+			))
+		}
+	});
+
+	drop(session);
+	server_handle
+		.await
+		.expect("server task panicked")
+		.expect("server task failed");
+}
+
+// ── Subscription churn: drop the last consumer, then come back ──────
+//
+// When the last consumer of an upstream subscription drops, the subscriber
+// cancels the upstream SUBSCRIBE (FIN). The track producer stays alive, so a
+// returning consumer re-establishes a fresh SUBSCRIBE against the same cache.
+// These tests cover both halves: the re-subscribe keeps flowing, and the
+// cancel releases the publisher's viewer accounting.
+
+/// Smoke test: dropping the last consumer and resubscribing doesn't wedge the
+/// subscription, and groups appended after the resume still arrive at the new
+/// consumer.
+#[tokio::test]
+async fn resubscribe_keeps_flowing_moq_lite_03() {
 	let pub_origin = Origin::random().produce();
 	let mut broadcast = pub_origin
 		.create_broadcast("test", moq_net::broadcast::Route::new().with_announce(true))
@@ -1907,20 +2283,18 @@ async fn linger_resubscribe_keeps_flowing_moq_lite_03() {
 		.expect("group closed early");
 	assert_eq!(&frame.payload[..], b"a");
 
-	// Drop the only consumer to trigger the linger phase.
+	// Drop the only consumer, canceling the upstream subscription.
 	drop(g);
 	drop(sub1);
 
-	// Yield a few times so the subscriber task can observe `track.unused()` and
-	// enter the linger select. A small real sleep also makes the test less
+	// Yield a few times so the subscriber task can observe the demand going away
+	// and send the FIN. A small real sleep also makes the test less
 	// scheduler-dependent across runtimes.
 	tokio::time::sleep(Duration::from_millis(20)).await;
 
-	// Resubscribe well inside the 5s linger window.
 	let mut sub2 = bc.track("video").unwrap().subscribe(None).await.expect("subscribe2");
 
-	// A new group published after the resubscribe must reach the consumer
-	// regardless of which linger branch fired.
+	// A new group published after the resubscribe must reach the consumer.
 	let mut group1 = track.append_group().expect("append group 1");
 	group1
 		.write_frame(moq_native::moq_net::Timestamp::ZERO, b"b".as_ref())
@@ -1948,6 +2322,115 @@ async fn linger_resubscribe_keeps_flowing_moq_lite_03() {
 	assert!(
 		saw_group1,
 		"expected group 1 to be delivered to the resubscribed consumer"
+	);
+
+	drop(session);
+	server_handle
+		.await
+		.expect("server task panicked")
+		.expect("server task failed");
+}
+
+/// Active viewers on the publisher, summed across every tier. This is the number
+/// the relay's stats broadcast reports as viewers of a broadcast.
+fn active_viewers(registry: &moq_net::stats::Registry) -> u64 {
+	registry
+		.snapshot()
+		.traffic()
+		.into_iter()
+		.filter(|(_, role, _)| matches!(role, moq_net::stats::Role::Publisher))
+		.map(|(_, _, traffic)| traffic.active_broadcasts())
+		.sum()
+}
+
+/// The last consumer leaving must release the publisher's viewer refcount.
+///
+/// The refcount is held by the publisher's per-session subscription, so an
+/// upstream SUBSCRIBE that outlives its demand keeps the broadcast reporting a
+/// viewer nobody is watching (chained through relays, one phantom per hop).
+#[tokio::test]
+async fn idle_subscription_releases_the_viewer_count() {
+	let pub_origin = Origin::random().produce();
+	let mut broadcast = pub_origin
+		.create_broadcast("test", moq_net::broadcast::Route::new().with_announce(true))
+		.expect("create broadcast");
+	let mut track = broadcast.create_track("video", None).expect("create track");
+
+	let mut group = track.append_group().expect("append group");
+	group
+		.write_frame(moq_native::moq_net::Timestamp::ZERO, b"hello".as_ref())
+		.expect("write frame");
+	group.finish().expect("finish group");
+
+	let mut server_config = moq_native::ServerConfig::default();
+	server_config.bind = Some("[::]:0".to_string());
+	server_config.tls.generate = vec!["localhost".into()];
+	let mut server = server_config.init().expect("init server");
+	let addr = server.local_addr().expect("server addr");
+
+	// The publisher counts viewers through a stats context, exactly like the relay.
+	let registry = moq_net::stats::Registry::new(moq_net::stats::Config::new());
+	let stats = registry.tier(moq_net::stats::Tier::default()).session("");
+
+	let sub_origin = Origin::random().produce();
+	let mut announcements = sub_origin.consume().announced();
+
+	let mut client_config = moq_native::ClientConfig::default();
+	client_config.tls.disable_verify = Some(true);
+	let client = client_config.init().expect("init client");
+	let url: url::Url = format!("moqt://localhost:{}", addr.port()).parse().unwrap();
+
+	let server_handle = tokio::spawn(async move {
+		let request = server.accept().await.expect("accept");
+		let session = request.with_publisher(&pub_origin).with_stats(stats).ok().await?;
+		let _broadcast = broadcast;
+		let _track = track;
+		let _ = session.closed().await;
+		Ok::<_, anyhow::Error>(())
+	});
+
+	let client = client.with_subscriber(sub_origin);
+	let session = tokio::time::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timeout")
+		.expect("connect failed");
+
+	let moq_native::moq_net::announce::Update { broadcast: bc, .. } =
+		tokio::time::timeout(TIMEOUT, announcements.next())
+			.await
+			.expect("announce timeout")
+			.expect("origin closed");
+	let bc = bc.expect("expected announce");
+
+	let mut sub = bc.track("video").unwrap().subscribe(None).await.expect("subscribe");
+	let mut g = tokio::time::timeout(TIMEOUT, sub.recv_group())
+		.await
+		.expect("recv group timeout")
+		.expect("recv group failed")
+		.expect("track closed early");
+	let frame = tokio::time::timeout(TIMEOUT, g.read_frame())
+		.await
+		.expect("read frame timeout")
+		.expect("read frame failed")
+		.expect("group closed early");
+	assert_eq!(&frame.payload[..], b"hello");
+	assert_eq!(active_viewers(&registry), 1, "the live consumer must count as a viewer");
+
+	// Stop watching, keeping the session (and its announce) open: a real viewer
+	// closing a player, not disconnecting.
+	drop(g);
+	drop(sub);
+
+	let released = tokio::time::timeout(TIMEOUT, async {
+		while active_viewers(&registry) != 0 {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+	})
+	.await;
+	assert!(
+		released.is_ok(),
+		"viewer count stuck at {} after the last consumer left",
+		active_viewers(&registry)
 	);
 
 	drop(session);

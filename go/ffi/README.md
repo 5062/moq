@@ -16,19 +16,26 @@ go get github.com/moq-dev/moq-go-ffi@latest
 import moqffi "github.com/moq-dev/moq-go-ffi/moq"
 ```
 
-The published module ships prebuilt `libmoq_ffi.a` for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64`. cgo selects the right archive at link time via build tags; no `LD_LIBRARY_PATH` or extra setup needed. Building requires `CGO_ENABLED=1` (the default on Unix).
+The published module ships prebuilt `libmoq_ffi.a` for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `windows/amd64`. The Darwin archive needs macOS 12.3+, since the video backend links ScreenCaptureKit. cgo selects the right archive at link time via build tags; no `LD_LIBRARY_PATH` or extra setup needed. Building requires `CGO_ENABLED=1` (the default on Unix).
 
 ## Local development
 
-`go/scripts/check.sh` builds `moq-ffi` for the host, runs `uniffi-bindgen-go` to regenerate `moq.go`, stages this module plus the wrapper into `dist/`, and runs `go build`/`go vet`/`go test`. Run via `just go check`. Skips cleanly without `cargo`, `go`, or `uniffi-bindgen-go`.
+`go/scripts/stage.sh` builds `moq-ffi` for the host, runs `uniffi-bindgen-go` to regenerate `moq.go`, and stages this module plus the wrapper into `dist/` with the wrapper wired to the local ffi by a `replace`. It prints the two staged module directories, so anything that needs to build Go against this checkout (`go/scripts/check.sh`, `test/smoke`) shares one staging path.
 
-Install `uniffi-bindgen-go` once:
+`go/scripts/check.sh` stages that way and then runs `go build`/`go vet`/`go test`. It also runs `publish-wrapper.test.sh`, which drives the wrapper publisher against a scratch bare repo (no cargo, no network). Run via `just go check`. Skips cleanly without `cargo`, `go`, or `uniffi-bindgen-go`.
+
+The dev shell provides both `go` and `uniffi-bindgen-go`, so `nix develop --command just go check` needs no setup. Without Nix, install `uniffi-bindgen-go` once:
 
 ```bash
 cargo install uniffi-bindgen-go \
-    --git https://github.com/NordSecurity/uniffi-bindgen-go \
-    --tag v0.7.1+v0.31.0
+    --git https://github.com/kixelated/uniffi-bindgen-go \
+    --rev 4f79e52bd8f518e5fa4d7acff9e586aee21e12a0 \
+    --locked
 ```
+
+`--locked` matters: `uniffi_bindgen` depends on `toml` across a `>=0.9, <2` range, so a fresh resolve can pick a different `toml` than the generator was built against.
+
+The revision is the commit behind `v0.8.0+v0.32.0`, matching the `uniffi` version `rs/moq-ffi` depends on; `flake.nix` pins the same source. It points at a fork because upstream has no uniffi 0.32 release yet; `flake.nix` carries the details.
 
 ## Layout
 

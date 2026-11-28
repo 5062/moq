@@ -43,6 +43,23 @@ public final class BroadcastConsumer: Sendable {
         GroupConsumer(try await ffi.fetchGroup(name: name, sequence: sequence, options: options))
     }
 
+    /// Fetch one complete group and decode its track container into media frames.
+    public func fetchMediaGroup(
+        name: String,
+        sequence: UInt64,
+        container: Container,
+        options: FetchGroupOptions? = nil
+    ) async throws -> MediaGroupConsumer {
+        MediaGroupConsumer(
+            try await ffi.fetchMediaGroup(
+                name: name,
+                sequence: sequence,
+                container: container,
+                options: options
+            )
+        )
+    }
+
     /// Subscribe to a media track, delivering frames in decode order. `container`
     /// comes from the catalog. `subscription` tunes delivery priority, group ordering
     /// priority, group range, and the latency budget; omit for defaults. Raise
@@ -92,6 +109,7 @@ public final class BroadcastConsumer: Sendable {
 /// route first, then every change, ending when the broadcast does. Created by
 /// `BroadcastConsumer.routeUpdates`.
 public final class RouteWatch: AsyncSequence, Sendable {
+    /// The route emitted by this sequence.
     public typealias Element = Route
 
     let ffi: MoqRouteWatch
@@ -111,6 +129,7 @@ public final class RouteWatch: AsyncSequence, Sendable {
         ffi.cancel()
     }
 
+    /// Create an iterator that cancels native reads when iteration ends.
     public func makeAsyncIterator() -> AsyncThrowingStream<Route, Swift.Error>.Iterator {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
             try await ffi.next()
@@ -126,6 +145,8 @@ public final class RouteWatch: AsyncSequence, Sendable {
 public final class BroadcastProducer: Sendable {
     let ffi: MoqBroadcastProducer
 
+    /// Create a standalone broadcast for serving dynamic requests or local
+    /// pub/sub. To publish at a path, use `OriginProducer.createBroadcast(path:)`.
     public init() throws {
         ffi = try MoqBroadcastProducer()
     }
@@ -160,6 +181,11 @@ public final class BroadcastProducer: Sendable {
     /// how a publisher goes on and off the air without tearing down the broadcast.
     public func setAnnounce(_ announce: Bool) throws {
         try ffi.setAnnounce(announce: announce)
+    }
+
+    /// Replace the catalog properties shared by every video rendition.
+    public func setVideoProperties(_ properties: VideoProperties) throws {
+        try ffi.setVideoProperties(properties: properties)
     }
 
     /// Open a media track. `format` controls how `initData` and frame payloads
@@ -204,6 +230,16 @@ public final class BroadcastProducer: Sendable {
     /// (e.g. to Opus) inside the FFI boundary per `input`/`output`.
     public func publishAudio(name: String, input: AudioEncoderInput, output: AudioEncoderOutput) throws -> AudioProducer {
         AudioProducer(try ffi.publishAudio(name: name, input: input, output: output))
+    }
+
+    /// Open a raw-video track. Pixels written via `VideoProducer.write` are
+    /// encoded (H.264 or H.265) inside the FFI boundary per `input`/`output`.
+    ///
+    /// Set `output.track` to choose the track name; otherwise one is derived from
+    /// the codec (`.avc3` / `.hev1`). The catalog rendition is published
+    /// immediately so subscribers can discover it before the first frame exists.
+    public func publishVideo(input: VideoEncoderInput, output: VideoEncoderOutput) throws -> VideoProducer {
+        VideoProducer(try ffi.publishVideo(input: input, output: output))
     }
 
     /// Open a JSON snapshot track (lossy latest-value), encoding each value from `Value`.

@@ -1,20 +1,72 @@
 //! Derivative catalog construction: pick the source rendition, size the ladder
 //! against it, and fill the output catalog with rung + passthrough entries.
 
-use hang::catalog::{AV1, H264, Video, VideoCodec, VideoConfig};
+use hang::catalog::{AV1, Video, VideoCodec, VideoConfig};
 use moq_net::PathRelativeOwned;
 
-use crate::{Error, Rung};
+use crate::{Error, Ladder};
 
 /// A rung resolved against the source: concrete geometry and encoder settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Resolved {
-	/// The rendition/track name, e.g. `video/360p`.
+	/// The rendition/track name serving this incarnation, e.g. `video/360p`.
+	///
+	/// Later incarnations of the same configured height carry a revision suffix
+	/// (`video/360p.2`); see [`Names`].
 	pub name: String,
+	/// The configured height this rung serves, which the name is derived from.
+	pub height: u32,
 	/// The output resolution, derived from the source aspect ratio.
 	pub size: moq_video::Size,
 	pub bitrate: u64,
 	pub framerate: u32,
+}
+
+impl Resolved {
+	/// Whether `other` resolves to exactly this picture, whatever it is named.
+	pub fn same_shape(&self, other: &Self) -> bool {
+		self.height == other.height
+			&& self.size == other.size
+			&& self.bitrate == other.bitrate
+			&& self.framerate == other.framerate
+	}
+}
+
+/// The track names a ladder has handed out, so it never hands one out twice.
+///
+/// A retired rung ends its track for good, and a clean end is terminal: a relay
+/// keeps the finished logical track (`broadcast::Consumer::track_inner` only
+/// drops an *aborted* one) and serves its EOF to every later subscriber, so a
+/// request for that name never reaches the transcoder again. A rung re-resolved
+/// under a new picture is therefore published under a name the ladder has never
+/// used, rather than reusing the one it just finished.
+#[derive(Default)]
+pub(crate) struct Names {
+	/// The revision last issued per configured height. The first is the bare
+	/// `video/360p`, so a suffix only ever appears on a rung that was resolved
+	/// again.
+	revisions: std::collections::HashMap<u32, u32>,
+}
+
+impl Names {
+	/// A name for a fresh incarnation of `height`.
+	pub fn mint(&mut self, height: u32) -> String {
+		let revision = self.revisions.entry(height).and_modify(|r| *r += 1).or_insert(1);
+		match *revision {
+			1 => format!("video/{height}p"),
+			revision => format!("video/{height}p.{revision}"),
+		}
+	}
+}
+
+/// A resolved rung together with the catalog entry advertising it.
+///
+/// The two are built and replaced as a unit, so an entry can never describe a
+/// geometry the rung no longer encodes.
+#[derive(Clone, Debug)]
+pub(crate) struct Published {
+	pub rung: Resolved,
+	pub entry: VideoConfig,
 }
 
 /// Pick the rendition to transcode from: the highest-resolution decodable
@@ -27,9 +79,49 @@ pub(crate) fn choose_source(video: &Video) -> Result<(String, VideoConfig), Erro
 		// through this one; composing relative references is a follow-up.
 		.filter(|(_, config)| config.broadcast.is_none())
 		.filter(|(_, config)| can_decode(config))
+		// A publisher can advertise its codec before it knows its picture: a capture whose camera
+		// hasn't been opened publishes a rendition with no dimensions, and the first keyframe fills
+		// them in. There is no ladder to derive from that yet, so leave it for a later snapshot
+		// rather than choosing it and failing on geometry.
+		.filter(|(_, config)| dimensions(config).is_some())
 		.max_by_key(|(_, config)| (config.coded_height, config.coded_width, config.bitrate))
 		.map(|(name, config)| (name.clone(), config.clone()))
 		.ok_or(Error::NoSource)
+}
+
+/// Re-pick the source rendition for a new snapshot, preferring the one already
+/// chosen while it is still on offer.
+///
+/// Running [`choose_source`] afresh on every snapshot would hand the ladder to a
+/// taller rendition the moment a publisher advertises one, retiring every rung
+/// that was serving. Sticking to the current name follows the picture it now
+/// carries (the point of this path) without treating a momentary catalog edit as
+/// a source switch.
+pub(crate) fn follow_source(video: &Video, current: &str) -> Result<(String, VideoConfig), Error> {
+	match video.renditions.get(current) {
+		Some(config) if config.broadcast.is_none() && can_decode(config) && dimensions(config).is_some() => {
+			Ok((current.to_string(), config.clone()))
+		}
+		_ => choose_source(video),
+	}
+}
+
+/// Whether a rung decoding `old` can keep decoding `new` untouched.
+///
+/// Decoders are opened from the codec, container, and any out-of-band codec
+/// description. They read geometry changes from the bitstream, so a source that
+/// only resized is still the same stream: the shared decode and every rung that
+/// still fits carry on, and only the ladder moves.
+pub(crate) fn same_stream(old: &VideoConfig, new: &VideoConfig) -> bool {
+	old.codec == new.codec && old.container == new.container && old.description == new.description
+}
+
+/// The source geometry a ladder can be sized against, if it's known at all.
+fn dimensions(config: &VideoConfig) -> Option<(u64, u64)> {
+	match (config.coded_width, config.coded_height) {
+		(Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u64, h as u64)),
+		_ => None,
+	}
 }
 
 fn can_decode(config: &VideoConfig) -> bool {
@@ -46,10 +138,12 @@ fn is_supported_av1(av1: &AV1) -> bool {
 
 /// Resolve the configured rungs against the source: derive geometry from the
 /// source aspect ratio and drop any rung that isn't strictly below the source.
-pub(crate) fn resolve_rungs(rungs: &[Rung], source_name: &str, source: &VideoConfig) -> Result<Vec<Resolved>, Error> {
-	let (source_width, source_height) = match (source.coded_width, source.coded_height) {
-		(Some(w), Some(h)) if w > 0 && h > 0 => (w as u64, h as u64),
-		_ => return Err(Error::SourceDimensions(source_name.to_string())),
+///
+/// The names are placeholders: [`Names`] decides whether a rung keeps the name
+/// its predecessor was serving or takes a fresh one.
+pub(crate) fn resolve_rungs(ladder: &Ladder, source_name: &str, source: &VideoConfig) -> Result<Vec<Resolved>, Error> {
+	let Some((source_width, source_height)) = dimensions(source) else {
+		return Err(Error::SourceDimensions(source_name.to_string()));
 	};
 	let framerate = source
 		.framerate
@@ -58,9 +152,9 @@ pub(crate) fn resolve_rungs(rungs: &[Rung], source_name: &str, source: &VideoCon
 		.unwrap_or(30);
 
 	let mut resolved: Vec<Resolved> = Vec::new();
-	for rung in rungs {
-		let height = (rung.height & !1) as u64;
-		if height == 0 || height > source_height {
+	for rung in ladder.rungs() {
+		let height = rung.height as u64;
+		if height > source_height {
 			// Never upscale.
 			continue;
 		}
@@ -78,51 +172,47 @@ pub(crate) fn resolve_rungs(rungs: &[Rung], source_name: &str, source: &VideoCon
 			continue;
 		}
 
-		let rung = Resolved {
+		let height = height as u32;
+		resolved.push(Resolved {
 			name: format!("video/{height}p"),
-			size: moq_video::Size::new(width as u32, height as u32),
+			height,
+			size: moq_video::Size::new(width as u32, height),
 			bitrate: rung.bitrate,
 			framerate,
-		};
-		// Duplicate heights in the config would collide on the track name.
-		if resolved.iter().any(|other| other.name == rung.name) {
-			continue;
-		}
-		resolved.push(rung);
+		});
 	}
 	Ok(resolved)
 }
 
-/// The catalog entry for a resolved rung.
+/// The catalog entry for a resolved rung, probed from a throwaway encoder at the rung's geometry.
 ///
-/// The codec string is computed from the ladder, not the bitstream, so the
-/// catalog can be published before any encoder exists and stays deterministic:
-/// avc3 (in-band parameter sets, matching what every `moq-video` backend
-/// emits), High profile (a superset of what any backend produces, so decoder
-/// capability checks pass), and the level from the Table A-1 lookup.
-pub(crate) fn rung_entry(rung: &Resolved, source: &VideoConfig) -> VideoConfig {
-	let mut config = VideoConfig::new(H264 {
-		inline: true,
-		profile: 0x64,
-		constraints: 0,
-		level: h264_level(rung.size.width, rung.size.height, rung.framerate, rung.bitrate),
-	});
-	config.coded_width = Some(rung.size.width);
-	config.coded_height = Some(rung.size.height);
+/// The ladder is published before any rung has been encoded (a rung is only encoded once someone
+/// asks for it), and nothing ever refines these entries from a bitstream the way an importer would.
+/// So the codec string has to be right the first time: it is read back out of the encoder that will
+/// serve the rung rather than guessed from the ladder.
+pub(crate) async fn rung_entry(
+	rung: &Resolved,
+	source: &VideoConfig,
+	encoder: &moq_video::encode::Kind,
+) -> Result<VideoConfig, Error> {
+	let mut config = moq_video::encode::Config::new(rung.size.width, rung.size.height, rung.framerate);
 	config.bitrate = Some(rung.bitrate);
-	config.framerate = Some(rung.framerate as f64);
-	config.optimize_for_latency = source.optimize_for_latency;
-	config
+	config.kind = encoder.clone();
+
+	let mut entry = config.probe().await?;
+	// A property of the source rather than the ladder: every rung shows the same picture.
+	entry.optimize_for_latency = source.optimize_for_latency;
+	Ok(entry)
 }
 
 /// Fill the derivative catalog: rung entries plus, when `source_rel` is set,
 /// every source rendition referenced through it (so players fetch those tracks
 /// from the source broadcast directly). Called again on each source catalog
-/// update; the rung entries are fixed, the passthrough entries track the source.
+/// update, with whatever the ladder resolved to for that snapshot.
 pub(crate) fn populate(
 	out: &mut moq_mux::catalog::hang::Catalog,
 	source: &moq_mux::catalog::hang::Catalog,
-	rungs: &[(String, VideoConfig)],
+	rungs: &[Published],
 	source_rel: Option<&PathRelativeOwned>,
 ) -> Result<(), Error> {
 	out.video = Video::default();
@@ -133,8 +223,8 @@ pub(crate) fn populate(
 	out.video.rotation = source.video.rotation;
 	out.video.flip = source.video.flip;
 
-	for (name, config) in rungs {
-		out.video.insert(name, config.clone())?;
+	for published in rungs {
+		out.video.insert(&published.rung.name, published.entry.clone())?;
 	}
 
 	let Some(rel) = source_rel else {
@@ -168,44 +258,12 @@ pub(crate) fn populate(
 	Ok(())
 }
 
-/// The smallest H.264 level (Table A-1) that fits the given geometry, frame
-/// rate, and bitrate, as a `level_idc` (level 3.1 -> 31, printed `1f` in the
-/// codec string).
-fn h264_level(width: u32, height: u32, framerate: u32, bitrate: u64) -> u8 {
-	// (level_idc, MaxMBPS, MaxFS, MaxBR in kbit/s at the Baseline/Main factor).
-	const LEVELS: &[(u8, u64, u64, u64)] = &[
-		(10, 1_485, 99, 64),
-		(11, 3_000, 396, 192),
-		(12, 6_000, 396, 384),
-		(13, 11_880, 396, 768),
-		(20, 11_880, 396, 2_000),
-		(21, 19_800, 792, 4_000),
-		(22, 20_250, 1_620, 4_000),
-		(30, 40_500, 1_620, 10_000),
-		(31, 108_000, 3_600, 14_000),
-		(32, 216_000, 5_120, 20_000),
-		(40, 245_760, 8_192, 20_000),
-		(41, 245_760, 8_192, 50_000),
-		(42, 522_240, 8_704, 50_000),
-		(50, 589_824, 22_080, 135_000),
-		(51, 983_040, 36_864, 240_000),
-		(52, 2_073_600, 36_864, 240_000),
-	];
-
-	let macroblocks = width.div_ceil(16) as u64 * height.div_ceil(16) as u64;
-	let macroblocks_per_sec = macroblocks * framerate as u64;
-	for &(idc, max_mbps, max_fs, max_br) in LEVELS {
-		// High profile raises the bitrate cap by cpbBrVclFactor 1250/1000.
-		if macroblocks <= max_fs && macroblocks_per_sec <= max_mbps && bitrate <= max_br * 1250 {
-			return idc;
-		}
-	}
-	52
-}
-
 #[cfg(test)]
 mod tests {
+	use hang::catalog::H264;
+
 	use super::*;
+	use crate::Rung;
 
 	fn source(width: u32, height: u32, bitrate: Option<u64>) -> VideoConfig {
 		let mut config = VideoConfig::new(H264 {
@@ -223,17 +281,38 @@ mod tests {
 
 	#[test]
 	fn rungs_never_upscale() {
-		let rungs = crate::Config::default().rungs;
+		let rungs = crate::Config::default().ladder;
 		let resolved = resolve_rungs(&rungs, "video", &source(854, 480, Some(2_000_000))).unwrap();
 		let names: Vec<_> = resolved.iter().map(|r| r.name.as_str()).collect();
 		// A 480p source keeps only the strictly-lower rungs: the 480p rung is
 		// admitted only because its bitrate (1.2M) undercuts the source (2M).
-		assert_eq!(names, ["video/480p", "video/360p", "video/240p"]);
+		assert_eq!(names, ["video/240p", "video/360p", "video/480p"]);
+	}
+
+	#[test]
+	fn filtering_preserves_order_across_source_changes() {
+		let ladder = Ladder::new([
+			Rung::new(720, 2_500_000),
+			Rung::new(241, 350_000),
+			Rung::new(480, 1_200_000),
+			Rung::new(360, 600_000),
+		])
+		.unwrap();
+		for (picture, expected) in [
+			(source(1920, 1080, None), vec![240, 360, 480, 720]),
+			(source(1280, 720, Some(1_000_000)), vec![240, 360]),
+			(source(320, 180, None), vec![]),
+			(source(1920, 1080, Some(6_000_000)), vec![240, 360, 480, 720]),
+		] {
+			let resolved = resolve_rungs(&ladder, "video", &picture).unwrap();
+			assert_eq!(resolved.iter().map(|rung| rung.height).collect::<Vec<_>>(), expected);
+			assert!(resolved.windows(2).all(|pair| pair[0].bitrate < pair[1].bitrate));
+		}
 	}
 
 	#[test]
 	fn same_height_needs_lower_bitrate() {
-		let rungs = vec![Rung::new(480, 1_200_000)];
+		let rungs = Ladder::new([Rung::new(480, 1_200_000)]).unwrap();
 		// Unknown source bitrate: a same-height rung can't prove it's below.
 		assert!(
 			resolve_rungs(&rungs, "video", &source(854, 480, None))
@@ -251,7 +330,7 @@ mod tests {
 	#[test]
 	fn rung_geometry_follows_source_aspect() {
 		let resolved = resolve_rungs(
-			&[Rung::new(360, 600_000)],
+			&Ladder::new([Rung::new(360, 600_000)]).unwrap(),
 			"video",
 			&source(1920, 1080, Some(6_000_000)),
 		)
@@ -261,12 +340,33 @@ mod tests {
 
 		// Vertical video: aspect preserved, width rounded to even.
 		let resolved = resolve_rungs(
-			&[Rung::new(360, 600_000)],
+			&Ladder::new([Rung::new(360, 600_000)]).unwrap(),
 			"video",
 			&source(1080, 1920, Some(6_000_000)),
 		)
 		.unwrap();
 		assert_eq!(resolved[0].size, moq_video::Size::new(202, 360));
+	}
+
+	/// A publisher that advertises its codec before opening its camera has no dimensions yet, and
+	/// `run` keeps waiting for a snapshot it can use. Choosing that rendition instead would fail on
+	/// geometry and terminate the transcode before any rung could create the demand that opens the
+	/// camera in the first place.
+	#[test]
+	fn dimensionless_rendition_is_not_a_source_yet() {
+		let mut provisional = source(0, 0, None);
+		provisional.coded_width = None;
+		provisional.coded_height = None;
+
+		let mut video = Video::default();
+		video.renditions.insert("video".to_string(), provisional.clone());
+		assert!(matches!(choose_source(&video), Err(Error::NoSource)));
+
+		// The keyframe fills the geometry in, and the same rendition becomes usable.
+		video.renditions.insert("video".to_string(), source(1920, 1080, None));
+		let (name, chosen) = choose_source(&video).unwrap();
+		assert_eq!(name, "video");
+		assert_eq!(chosen.coded_width, Some(1920));
 	}
 
 	#[test]
@@ -275,22 +375,74 @@ mod tests {
 		config.coded_width = None;
 		config.coded_height = None;
 		assert!(matches!(
-			resolve_rungs(&[Rung::new(360, 600_000)], "video", &config),
+			resolve_rungs(&Ladder::new([Rung::new(360, 600_000)]).unwrap(), "video", &config),
 			Err(Error::SourceDimensions(_))
 		));
 	}
 
+	/// An out-of-band parameter-set change changes what the decoder injects ahead
+	/// of every keyframe, even when the codec string and container stay the same.
 	#[test]
-	fn level_lookup() {
-		// 640x360 @ 30fps is 920 MBs * 30 = 27600 MB/s: past level 2.2's 20250,
-		// so it lands on level 3.0.
-		assert_eq!(h264_level(640, 360, 30, 600_000), 30);
-		// 1080p30 at 5 Mbit/s needs level 4.0 for the frame size.
-		assert_eq!(h264_level(1920, 1080, 30, 5_000_000), 40);
-		// 1080p60 pushes the MB rate past level 4.0 into 4.2.
-		assert_eq!(h264_level(1920, 1080, 60, 5_000_000), 42);
-		// Absurd input clamps to the highest level.
-		assert_eq!(h264_level(8192, 8192, 120, u64::MAX), 52);
+	fn a_new_description_is_a_new_decode_stream() {
+		let mut before = source(1920, 1080, Some(6_000_000));
+		let VideoCodec::H264(h264) = &mut before.codec else {
+			unreachable!()
+		};
+		h264.inline = false;
+		before.description = Some(bytes::Bytes::from_static(b"old avcC"));
+
+		let mut after = before.clone();
+		after.description = Some(bytes::Bytes::from_static(b"new avcC"));
+
+		assert!(!same_stream(&before, &after));
+	}
+
+	/// A rung's entry describes the rung, not the source: the codec string's level and every
+	/// dimension come from what this rung will encode, since a player picks between rungs on
+	/// exactly those fields before a single frame exists.
+	#[tokio::test]
+	async fn rung_entry_describes_the_rung() {
+		let rung = Resolved {
+			name: "video/360p".to_string(),
+			height: 360,
+			size: moq_video::Size::new(640, 360),
+			bitrate: 600_000,
+			framerate: 30,
+		};
+		let mut source = source(1920, 1080, Some(6_000_000));
+		source.optimize_for_latency = Some(true);
+
+		// Software (openh264) so the probe is deterministic and never touches a hardware backend.
+		let entry = rung_entry(&rung, &source, &moq_video::encode::Kind::Software)
+			.await
+			.unwrap();
+
+		// Read out of the encoder that will serve this rung, so the entry describes the rung rather
+		// than the source: a player picks between rungs on exactly these fields, before a single
+		// frame of any of them exists.
+		let hang::catalog::VideoCodec::H264(h264) = &entry.codec else {
+			panic!("expected H.264, got {}", entry.codec)
+		};
+		assert!(h264.inline, "an avc3 rung carries its parameter sets in band");
+		assert_eq!(entry.coded_width, Some(640));
+		assert_eq!(entry.coded_height, Some(360));
+		assert_eq!(entry.bitrate, Some(600_000));
+		assert_eq!(entry.framerate, Some(30.0));
+		// Inherited from the source: latency is a property of the stream, not the ladder.
+		assert_eq!(entry.optimize_for_latency, Some(true));
+	}
+
+	/// A name is handed out once and never again: a retired rung's track ends for
+	/// good, so its replacement has to be a name no subscriber can already hold a
+	/// finished copy of.
+	#[test]
+	fn names_are_never_reused() {
+		let mut names = Names::default();
+		assert_eq!(names.mint(360), "video/360p");
+		assert_eq!(names.mint(120), "video/120p");
+		assert_eq!(names.mint(360), "video/360p.2");
+		assert_eq!(names.mint(360), "video/360p.3");
+		assert_eq!(names.mint(120), "video/120p.2");
 	}
 
 	#[test]
@@ -299,7 +451,7 @@ mod tests {
 		video.insert("low", source(640, 360, None)).unwrap();
 		video.insert("high", source(1920, 1080, None)).unwrap();
 		let mut remote = source(3840, 2160, None);
-		remote.broadcast = Some(PathRelativeOwned::from("../other".to_string()));
+		remote.broadcast = Some(PathRelativeOwned::from("./other".to_string()));
 		video.insert("remote", remote).unwrap();
 
 		let (name, config) = choose_source(&video).unwrap();

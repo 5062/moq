@@ -1,6 +1,8 @@
 //! The noq QUIC backend, used for both WebTransport (`https://`) and raw QUIC (`moqt://`, `moql://`).
 
+use crate::RedactedUrl;
 use crate::client::ClientConfig;
+use crate::quic::CongestionControl;
 use crate::quic::Resolved;
 use crate::quic::ServerId;
 use crate::server::ServerConfig;
@@ -10,12 +12,33 @@ use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
-use web_transport_noq::noq;
-
 pub use web_transport_noq;
 
+/// Attach a qlog factory writing into the configured directory, if any.
+///
+/// noq's factory opens one file per connection, named after its initial destination
+/// connection ID, so nothing needs to be unique per endpoint here.
+fn apply_qlog(transport: &mut noq::TransportConfig, quic: &Resolved, role: &str) -> Result<()> {
+	// `Client::validate` already rejected a directory this build can't honor, so the
+	// block below is only reached where capture actually works.
+	let Some(dir) = quic.qlog_dir() else {
+		return Ok(());
+	};
+
+	#[cfg(feature = "qlog")]
+	{
+		transport.qlog_from_path(dir, &format!("moq-{role}"));
+		tracing::info!(dir = %dir.display(), "writing qlog");
+	}
+
+	#[cfg(not(feature = "qlog"))]
+	let _ = (transport, dir, role);
+
+	Ok(())
+}
+
 /// Apply the resolved quic knobs to a noq transport config.
-fn apply_transport(transport: &mut noq::TransportConfig, quic: Resolved) {
+fn apply_transport(transport: &mut noq::TransportConfig, quic: &Resolved) {
 	transport.max_idle_timeout(Some(quic.idle_timeout.try_into().expect("idle timeout out of range")));
 	transport.keep_alive_interval(quic.keep_alive);
 
@@ -30,6 +53,16 @@ fn apply_transport(transport: &mut noq::TransportConfig, quic: Resolved) {
 
 	if let Some(gso) = quic.gso {
 		transport.enable_segmentation_offload(gso);
+	}
+
+	transport.congestion_controller_factory(congestion_factory(quic.congestion()));
+}
+
+/// The noq controller factory for a congestion control family. noq's BBR is v3.
+fn congestion_factory(family: CongestionControl) -> Arc<dyn noq::congestion::ControllerFactory + Send + Sync> {
+	match family {
+		CongestionControl::Loss => Arc::new(noq::congestion::CubicConfig::default()),
+		CongestionControl::Delay => Arc::new(noq::congestion::Bbr3Config::default()),
 	}
 }
 
@@ -65,7 +98,7 @@ pub enum Error {
 	#[error("failed DNS lookup")]
 	DnsLookup(#[source] std::io::Error),
 
-	/// DNS resolved, but no address matched the local socket's family.
+	/// DNS resolved the host to no addresses at all.
 	#[error("no DNS entries")]
 	NoDnsEntries,
 
@@ -164,6 +197,27 @@ pub enum Error {
 	/// The certificates or roots could not be loaded.
 	#[error(transparent)]
 	Tls(#[from] crate::tls::Error),
+
+	/// Two or more addresses were raced and every attempt failed, each paired
+	/// with its own error in dial order. All of them are kept: picking one to
+	/// report would bury a rejected certificate or a refused port behind
+	/// whichever address happened to be unroutable or to blackhole until its
+	/// timeout. A host with a single address reports that error directly instead.
+	#[error("all {} connection attempts failed: {}", .0.len(), crate::failover::describe(.0))]
+	Failover(Vec<crate::failover::Failure<Error>>),
+}
+
+impl crate::failover::Aggregate for Error {
+	fn aggregate(failures: Vec<crate::failover::Failure<Self>>) -> Self {
+		Self::Failover(failures)
+	}
+
+	fn resolve(error: Option<std::io::Error>) -> Self {
+		match error {
+			Some(error) => Self::DnsLookup(error),
+			None => Self::NoDnsEntries,
+		}
+	}
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -178,15 +232,26 @@ pub(crate) struct NoqClient {
 	pub http_bootstrap: bool,
 	/// Optional TLS SNI / verification hostname override (from config).
 	pub host_name: Option<String>,
+	/// Stagger between Happy Eyeballs connection attempts (see [`crate::failover`]).
+	pub failover_delay: Duration,
+	/// How long the first candidate waits for the full DNS answer, RFC 8305's
+	/// Resolution Delay (see [`crate::ClientConfig::resolution_delay`]).
+	pub resolution_delay: Duration,
+	/// Whether the bound socket really came back dual-stack, which decides
+	/// whether an IPv4 destination is reachable at all. Captured here because the
+	/// endpoint owns the socket from here on and `local_addr` can't tell us.
+	dual_stack: bool,
 }
 
 impl NoqClient {
 	pub fn new(config: &ClientConfig) -> Result<Self> {
 		let socket = crate::bind::udp(config.bind).map_err(Error::BindSocket)?;
+		let dual_stack = crate::bind::udp_is_dual_stack(&socket);
 
 		let mut transport = noq::TransportConfig::default();
-		transport.congestion_controller_factory(Arc::new(noq::congestion::Bbr3Config::default()));
-		apply_transport(&mut transport, config.quic.resolve());
+		let quic = config.quic.resolve();
+		apply_transport(&mut transport, &quic);
+		apply_qlog(&mut transport, &quic, "client")?;
 		let transport = Arc::new(transport);
 
 		// There's a bit more boilerplate to make a generic endpoint.
@@ -201,6 +266,9 @@ impl NoqClient {
 			transport,
 			http_bootstrap: config.tls.allows_http_bootstrap(),
 			host_name: config.tls.host_name.clone(),
+			failover_delay: config.resolved_failover_delay(),
+			resolution_delay: config.resolved_resolution_delay(),
+			dual_stack,
 		})
 	}
 
@@ -213,19 +281,16 @@ impl NoqClient {
 		let mut url = url;
 		let mut config = tls.clone();
 
-		let host = url.host().ok_or(Error::InvalidDnsName)?.to_string();
+		let target = url.host().ok_or(Error::InvalidDnsName)?;
+		let host = target.to_string();
 		let port = url.port().unwrap_or(443);
 
-		// Look up the DNS entry.
-		// Noq doesn't support happy eyeballs, so we pick a single address,
-		// preferring one whose family matches the local socket so the OS
-		// doesn't reject it (notably on Windows, where IPv6 sockets aren't
-		// dual-stack by default).
+		// Resolve, adapted to the local socket's family; the dial below races the
+		// answers Happy Eyeballs style as they land, so neither a broken family nor a
+		// lookup still waiting on its AAAA record can stall the connect.
 		let local = self.quic.local_addr().map_err(Error::LocalAddr)?;
-		let addrs = tokio::net::lookup_host((host.clone(), port))
-			.await
-			.map_err(Error::DnsLookup)?;
-		let ip = crate::util::pick_addr(addrs, local).ok_or(Error::NoDnsEntries)?;
+		let candidates =
+			crate::resolve::Candidates::resolve(target, port, self.resolution_delay).with_local(local, self.dual_stack);
 
 		if url.scheme() == "http" {
 			// Insecure per-connection bootstrap: only honored when no stronger
@@ -238,7 +303,7 @@ impl NoqClient {
 				fingerprint.set_query(None);
 				fingerprint.set_fragment(None);
 
-				tracing::warn!(url = %fingerprint, "performing insecure HTTP request for certificate");
+				tracing::warn!(url = %RedactedUrl::new(&fingerprint), "performing insecure HTTP request for certificate");
 
 				let resp = reqwest::get(fingerprint.as_str())
 					.await
@@ -273,36 +338,34 @@ impl NoqClient {
 		let mut config = noq::ClientConfig::new(Arc::new(config));
 		config.transport_config(self.transport.clone());
 
-		tracing::debug!(%url, %ip, "connecting");
+		tracing::debug!(url = %RedactedUrl::new(&url), "connecting");
 
 		// Use the configured host_name override for SNI + cert verification, else the URL host.
 		let host_name = self.host_name.clone().unwrap_or(host);
 
-		let connection = self.quic.connect_with(config, ip, &host_name)?.await?;
+		// Race only the QUIC handshake: the winner alone performs the WebTransport
+		// CONNECT below, so the server sees a single request no matter how many
+		// addresses were dialed.
+		let connection = crate::failover::race(candidates, self.failover_delay, |addr| {
+			let endpoint = self.quic.clone();
+			let config = config.clone();
+			let host_name = host_name.clone();
+			async move { Ok::<_, Error>(endpoint.connect_with(config, addr, &host_name)?.await?) }
+		})
+		.await?;
 		tracing::Span::current().record("id", connection.stable_id());
 
-		let mut request = web_transport_noq::proto::ConnectRequest::new(url.clone());
-		for alpn in versions.alpns() {
-			request = request.with_protocol(alpn.to_string());
-		}
-
 		let session = match url.scheme() {
-			"https" => web_transport_noq::Session::connect(connection, request)
-				.await
-				.map_err(map_client_error)?,
-			"moqt" | "moql" => {
-				let handshake = connection
-					.handshake_data()
-					.ok_or(Error::MissingHandshake)?
-					.downcast::<noq::crypto::rustls::HandshakeData>()
-					.unwrap();
-
-				let alpn = handshake.protocol.ok_or(Error::MissingAlpn)?;
-				let alpn = String::from_utf8(alpn)?;
-
-				let response = web_transport_noq::proto::ConnectResponse::OK.with_protocol(alpn);
-				web_transport_noq::Session::raw(connection, request, response)
+			"https" => {
+				let mut request = web_transport_noq::proto::ConnectRequest::new(url.clone());
+				for alpn in versions.alpns() {
+					request = request.with_protocol(alpn.to_string());
+				}
+				web_transport_noq::Session::connect(connection, request)
+					.await
+					.map_err(map_client_error)?
 			}
+			"moqt" | "moql" => web_transport_noq::Session::raw(connection),
 			_ => return Err(Error::UnsupportedScheme(url.scheme().to_string())),
 		};
 
@@ -315,6 +378,34 @@ impl Error {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
 			Self::Client(err) => classify_client_error(err),
+			Self::Failover(failures) => failures.iter().find_map(|failure| failure.error.connect_error()),
+			_ => None,
+		}
+	}
+
+	/// The HTTP status a server answered with, if it answered with one at all.
+	///
+	/// Two places see a real status: the insecure `http://` fingerprint bootstrap, and the
+	/// WebTransport CONNECT response. See [`crate::Error::status`].
+	pub(crate) fn status(&self) -> Option<u16> {
+		match self {
+			Self::FetchFingerprint(err) | Self::FingerprintStatus(err) | Self::ReadFingerprint(err) => {
+				err.status().map(|status| status.as_u16())
+			}
+			Self::Client(err) => client_status(err),
+			// Every raced address has to have answered, and answered with something not worth
+			// repeating, before the set counts as settled: one address refusing says nothing about
+			// the others, which may simply have been unroutable.
+			Self::Failover(failures) => {
+				let mut settled = None;
+				for failure in failures {
+					match failure.error.status() {
+						Some(status) if !crate::error::status_retryable(status) => settled = Some(status),
+						_ => return None,
+					}
+				}
+				settled
+			}
 			_ => None,
 		}
 	}
@@ -329,26 +420,35 @@ fn map_client_error(err: web_transport_noq::ClientError) -> Error {
 }
 
 fn classify_client_error(err: &web_transport_noq::ClientError) -> Option<crate::ConnectError> {
+	client_status(err).and_then(crate::ConnectError::from_status_u16)
+}
+
+/// The HTTP status the server answered the WebTransport CONNECT with, when it answered with one at
+/// all (as opposed to the connection failing underneath the request).
+///
+/// Both classifications read this: [`classify_client_error`] turns an auth status into a
+/// [`crate::ConnectError`], and [`Error::status`] hands it to the caller, whose backoff consults
+/// the status. A `404` or `405` is the server's settled answer, so retrying
+/// it just burns the reconnect budget on a URL that will never work.
+fn client_status(err: &web_transport_noq::ClientError) -> Option<u16> {
 	match err {
-		web_transport_noq::ClientError::HttpError(err) => classify_connect_error(err),
+		web_transport_noq::ClientError::HttpError(err) => connect_status(err),
 		_ => None,
 	}
 }
 
-fn classify_connect_error(err: &web_transport_noq::ConnectError) -> Option<crate::ConnectError> {
+fn connect_status(err: &web_transport_noq::ConnectError) -> Option<u16> {
 	match err {
-		web_transport_noq::ConnectError::ErrorStatus(status) => crate::ConnectError::from_status_u16(status.as_u16()),
-		web_transport_noq::ConnectError::ProtoError(err) => classify_proto_error(err),
+		web_transport_noq::ConnectError::ErrorStatus(status) => Some(status.as_u16()),
+		web_transport_noq::ConnectError::ProtoError(err) => proto_status(err),
 		_ => None,
 	}
 }
 
-fn classify_proto_error(err: &web_transport_noq::proto::ConnectError) -> Option<crate::ConnectError> {
+fn proto_status(err: &web_transport_noq::proto::ConnectError) -> Option<u16> {
 	match err {
 		web_transport_noq::proto::ConnectError::ErrorStatus(status)
-		| web_transport_noq::proto::ConnectError::WrongStatus(Some(status)) => {
-			crate::ConnectError::from_status_u16(status.as_u16())
-		}
+		| web_transport_noq::proto::ConnectError::WrongStatus(Some(status)) => Some(status.as_u16()),
 		_ => None,
 	}
 }
@@ -363,8 +463,9 @@ pub(crate) struct NoqServer {
 impl NoqServer {
 	pub fn new(config: ServerConfig) -> Result<Self> {
 		let mut transport = noq::TransportConfig::default();
-		transport.congestion_controller_factory(Arc::new(noq::congestion::Bbr3Config::default()));
-		apply_transport(&mut transport, config.quic.resolve());
+		let quic = config.quic.resolve();
+		apply_transport(&mut transport, &quic);
+		apply_qlog(&mut transport, &quic, "server")?;
 		let transport = Arc::new(transport);
 
 		let provider = crate::crypto::provider();
@@ -380,11 +481,7 @@ impl NoqServer {
 		let mut tls = if config.tls.root.is_empty() {
 			tls_builder.with_no_client_auth().with_cert_resolver(certs.clone())
 		} else {
-			let roots = config.tls.load_roots()?;
-			let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-				.allow_unauthenticated()
-				.build()
-				.map_err(Error::ClientVerifier)?;
+			let verifier = config.tls.client_verifier(provider)?;
 			tls_builder
 				.with_client_cert_verifier(verifier)
 				.with_cert_resolver(certs.clone())
@@ -401,6 +498,7 @@ impl NoqServer {
 
 		tls.alpn_protocols = alpns;
 		tls.key_log = Arc::new(rustls::KeyLogFile::new());
+		config.tls.disable_resumption(&mut tls);
 
 		let tls: noq::crypto::rustls::QuicServerConfig = tls.try_into()?;
 		let mut tls = noq::ServerConfig::with_crypto(Arc::new(tls));
@@ -477,17 +575,14 @@ impl NoqServer {
 
 /// A raw QUIC connection request without WebTransport framing (noq backend).
 /// Accept a QUIC connection, negotiate WebTransport or raw moq, and complete the
-/// handshake (a `200 OK` for WebTransport). Returns the established session plus the
-/// request URL and validated mTLS identity, both captured before the response consumes
-/// the request. Raw QUIC carries no request URL (the path rides the SETUP instead).
+/// handshake (a `200 OK` for WebTransport). Returns the established session, the request
+/// URL and validated mTLS identity (both captured before the response consumes the
+/// request), and the dialed authority (the CONNECT authority on WebTransport, the TLS
+/// SNI on raw QUIC). Raw QUIC carries no request URL (the path rides the SETUP instead).
 pub(crate) async fn accept(
 	conn: noq::Incoming,
 	alpns: Vec<&'static str>,
-) -> Result<(
-	web_transport_noq::Session,
-	Option<Url>,
-	Option<crate::tls::PeerIdentity>,
-)> {
+) -> Result<crate::server::Accepted<web_transport_noq::Session>> {
 	let mut conn = conn.accept()?;
 
 	let handshake = conn
@@ -521,36 +616,37 @@ pub(crate) async fn accept(
 				.map_err(Error::RecvRequest)?;
 			let url = Some(request.url.clone());
 			let identity = crate::tls::PeerIdentity::from_any(request.conn().peer_identity());
+			// The authority the client put in its CONNECT URL.
+			let authority = request.url.host_str().filter(|h| !h.is_empty()).map(str::to_owned);
 
 			let mut response = web_transport_noq::proto::ConnectResponse::OK;
 			if let Some(protocol) = request.protocols.iter().find(|p| alpns.contains(&p.as_str())) {
 				response = response.with_protocol(protocol);
 			}
 			let session = request.respond(response).await.map_err(Error::Server)?;
-			Ok((session, url, identity))
+			Ok(crate::server::Accepted {
+				session,
+				url,
+				identity,
+				authority,
+			})
 		}
 		// Recognize any moq ALPN this server actually offered (its configured versions),
 		// not the global default set. rustls only negotiates an ALPN the server offered, so
 		// this covers opt-in / work-in-progress versions (e.g. moq-lite-06-wip) that are
 		// deliberately absent from `moq_net::ALPNS`.
 		alpn if alpns.contains(&alpn) => {
-			// Raw QUIC carries no in-band request URL like WebTransport's CONNECT, so the TLS
-			// SNI is the only authority the client can offer, and it's optional. A client dialing
-			// a bare IP sends no SNI (RFC 6066 forbids IP literals), leaving `host` empty; the
-			// resulting hostless `moqt://` routes to the root path, exactly like a URL-less stream
-			// transport. `url()` returns `None` for the raw variant either way.
-			let host_str = if host.contains(':') {
-				format!("[{}]", host)
-			} else {
-				host.clone()
-			};
-			let url = format!("moqt://{}", host_str).parse::<Url>().map_err(Error::BuildUrl)?;
-			let request = web_transport_noq::proto::ConnectRequest::new(url);
-			let response = web_transport_noq::proto::ConnectResponse::OK.with_protocol(alpn);
 			let identity = crate::tls::PeerIdentity::from_any(conn.peer_identity());
-			// Raw QUIC carries no request URL; the path rides the SETUP.
-			let session = web_transport_noq::Session::raw(conn, request, response);
-			Ok((session, None, identity))
+			// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
+			// only authority the client can offer here, and it is optional.
+			let authority = (!host.is_empty()).then_some(host);
+			let session = web_transport_noq::Session::raw(conn);
+			Ok(crate::server::Accepted {
+				session,
+				url: None,
+				identity,
+				authority,
+			})
 		}
 		_ => Err(Error::UnsupportedAlpn(alpn)),
 	}
@@ -587,5 +683,92 @@ impl noq::ConnectionIdGenerator for ServerIdGenerator {
 
 	fn cid_lifetime(&self) -> Option<Duration> {
 		None
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Build a controller from each family's factory and downcast it to the
+	/// concrete noq implementation it must map to.
+	#[test]
+	fn congestion_factory_maps_each_family() {
+		let now = std::time::Instant::now();
+		let mtu = 1200;
+
+		let loss = congestion_factory(CongestionControl::Loss).build(now, mtu);
+		assert!(loss.into_any().downcast::<noq::congestion::Cubic>().is_ok());
+
+		let delay = congestion_factory(CongestionControl::Delay).build(now, mtu);
+		assert!(delay.into_any().downcast::<noq::congestion::Bbr3>().is_ok());
+	}
+
+	/// Loopback regression test: with the knob unset, live noq connections must run
+	/// BBRv3 on both ends.
+	#[tokio::test]
+	async fn default_reaches_the_live_connection() {
+		let server_config = ServerConfig {
+			bind: Some("127.0.0.1:0".to_string()),
+			tls: crate::tls::Server {
+				generate: vec!["localhost".into()],
+				..Default::default()
+			},
+			..Default::default()
+		};
+
+		let server = NoqServer::new(server_config).expect("server init");
+		let addr = server.local_addr().expect("local addr");
+
+		let accepted = tokio::spawn(async move {
+			let incoming = server.accept().await.expect("no incoming connection");
+			let conn = incoming.accept().expect("accept").await.expect("handshake");
+			is_bbr3(&conn)
+		});
+
+		// tls::Client has a private field, so it can't be built with a struct literal.
+		let mut tls_config = crate::tls::Client::default();
+		tls_config.disable_verify = Some(true);
+
+		let client_config = ClientConfig {
+			bind: "127.0.0.1:0".parse().unwrap(),
+			tls: tls_config,
+			..Default::default()
+		};
+
+		let tls = client_config.tls.build().expect("tls config");
+		let client = NoqClient::new(&client_config).expect("client init");
+		// Dial the loopback IP directly so the system resolver is never involved.
+		let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
+
+		// Bound the whole connect + accept + assert flow so a handshake
+		// regression fails fast instead of stalling CI.
+		tokio::time::timeout(Duration::from_secs(5), async move {
+			let session = client
+				.connect(&tls, url, &moq_net::Versions::default())
+				.await
+				.expect("connect failed");
+
+			// web_transport_noq::Session derefs to the noq connection.
+			assert!(is_bbr3(&session), "client connection is not running BBRv3");
+			assert!(
+				accepted.await.expect("server task panicked"),
+				"server connection is not running BBRv3"
+			);
+		})
+		.await
+		.expect("test timed out");
+	}
+
+	/// Whether a live connection's initial path is running BBRv3.
+	///
+	/// noq is multipath, so the controller is per path rather than per connection;
+	/// `PathId::ZERO` is the path the handshake came up on.
+	fn is_bbr3(conn: &noq::Connection) -> bool {
+		conn.congestion_state(noq::PathId::ZERO)
+			.expect("no controller on the initial path")
+			.into_any()
+			.downcast::<noq::congestion::Bbr3>()
+			.is_ok()
 	}
 }

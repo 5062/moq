@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
-import { Producer as BroadcastProducer } from "./broadcast.ts";
+import type { Getter } from "@moq/signals";
+import { type Consumer as BroadcastConsumer, Producer as BroadcastProducer } from "./broadcast.ts";
 import { accept, connect } from "./connection/index.ts";
+import { RemoteError } from "./error.ts";
 import * as Ietf from "./ietf/index.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
 import * as Path from "./path.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Producer as TrackProducer } from "./track.ts";
+import { withTimeout } from "./util/timeout.ts";
 
 const url = new URL("https://localhost:4443/test");
 
@@ -93,6 +96,150 @@ test("integration: lite draft-05", async () => {
 	// Exercises AnnounceOk: the announce flow only completes if the subscriber
 	// reads the publisher's AnnounceOk before the initial Announce messages.
 	await runPublishSubscribeFlow(Lite.ALPN_05);
+});
+
+test("integration: lite subscription options and updates reach the publisher", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_05);
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+
+	const broadcast = new BroadcastProducer();
+	server.publish(Path.from("test"), broadcast);
+
+	let resolveProducer: ((producer: TrackProducer) => void) | undefined;
+	const accepted = new Promise<TrackProducer>((resolve) => {
+		resolveProducer = resolve;
+	});
+	const serving = (async () => {
+		for (;;) {
+			const request = await broadcast.requested();
+			if (!request) return;
+			const producer = request.accept();
+			if (request.subscription.startGroup === 0) resolveProducer?.(producer);
+		}
+	})();
+
+	const remote = client.consume(Path.from("test"));
+	const subscriber = remote.track("video").subscribe({
+		priority: 3,
+		ordered: true,
+		latencyMax: 250,
+		startGroup: 0,
+		endGroup: 9,
+	});
+	const producer = await accepted;
+	expect(producer.subscription.peek()).toEqual({
+		priority: 3,
+		ordered: true,
+		latencyMax: 250,
+		startGroup: 0,
+		endGroup: 9,
+	});
+
+	const updated = producer.subscription.changed();
+	subscriber.update({ priority: 8, ordered: false, latencyMax: 500, startGroup: 2, endGroup: 12 });
+	expect(await updated).toEqual({
+		priority: 8,
+		ordered: false,
+		latencyMax: 500,
+		startGroup: 2,
+		endGroup: 12,
+	});
+
+	subscriber.close();
+	remote.close();
+	broadcast.close();
+	await serving;
+	client.close();
+	server.close();
+});
+
+test("integration: lite carries a fractional latencyMax as a whole millisecond", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_05);
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+
+	const broadcast = new BroadcastProducer();
+	server.publish(Path.from("test"), broadcast);
+
+	let resolveProducer: ((producer: TrackProducer) => void) | undefined;
+	const accepted = new Promise<TrackProducer>((resolve) => {
+		resolveProducer = resolve;
+	});
+	const serving = (async () => {
+		for (;;) {
+			const request = await broadcast.requested();
+			if (!request) return;
+			const producer = request.accept();
+			if (request.subscription.startGroup === 0) resolveProducer?.(producer);
+		}
+	})();
+
+	const remote = client.consume(Path.from("test"));
+	// A varint cannot encode 38.75, so an unrounded value fails the SUBSCRIBE outright and
+	// nothing resubscribes. The publisher must see the budget rounded up instead.
+	const subscriber = remote.track("video").subscribe({ latencyMax: 38.75, startGroup: 0 });
+
+	// A failed subscribe never reaches the publisher, so race its closure to report the
+	// encode error rather than block until the suite times out.
+	const failed = Promise.resolve(subscriber.closed).then<never>((err) => {
+		throw err ?? new Error("subscription closed before the publisher saw it");
+	});
+
+	const producer = await Promise.race([accepted, failed]);
+	expect(producer.subscription.peek()?.latencyMax).toBe(39);
+
+	const updated = producer.subscription.changed();
+	subscriber.update({ latencyMax: 500.25, startGroup: 0 });
+	expect((await Promise.race([updated, failed]))?.latencyMax).toBe(501);
+
+	subscriber.close();
+	remote.close();
+	broadcast.close();
+	await serving;
+	client.close();
+	server.close();
+});
+
+test("integration: lite applies initial and updated group bounds", async () => {
+	const GROUP_COUNT = 6;
+	const INITIAL_START_GROUP = 1;
+	const INITIAL_END_GROUP = 2;
+	const UPDATED_GROUP = 4;
+	const PENDING_ASSERT_MS = 20;
+	const UPDATE_TIMEOUT_MS = 1000;
+
+	const pair = createMockTransportPair(Lite.ALPN_05);
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+
+	const broadcast = new BroadcastProducer();
+	const producer = broadcast.createTrack("video");
+	for (let sequence = 0; sequence < GROUP_COUNT; sequence++) producer.appendGroup().close();
+	server.publish(Path.from("test"), broadcast);
+
+	const remote = client.consume(Path.from("test"));
+	const subscriber = remote
+		.track("video")
+		.subscribe({ startGroup: INITIAL_START_GROUP, endGroup: INITIAL_END_GROUP });
+	try {
+		expect((await subscriber.nextGroup())?.sequence).toBe(INITIAL_START_GROUP);
+		expect((await subscriber.nextGroup())?.sequence).toBe(INITIAL_END_GROUP);
+
+		const pending = subscriber.nextGroup();
+		expect(await Promise.race([pending, sleep(PENDING_ASSERT_MS).then(() => "pending")])).toBe("pending");
+
+		subscriber.update({ startGroup: UPDATED_GROUP, endGroup: UPDATED_GROUP });
+		expect((await withTimeout(pending, UPDATE_TIMEOUT_MS, "updated group bound timed out"))?.sequence).toBe(
+			UPDATED_GROUP,
+		);
+
+		const capped = subscriber.nextGroup();
+		expect(await Promise.race([capped, sleep(PENDING_ASSERT_MS).then(() => "pending")])).toBe("pending");
+	} finally {
+		subscriber.close();
+		remote.close();
+		broadcast.close();
+		client.close();
+		server.close();
+	}
 });
 
 test("integration: lite draft-06", async () => {
@@ -305,6 +452,54 @@ test("integration: lite draft-05 missing datagram reader does not close streams"
 	producer.writeString("group");
 
 	expect(await track.readString()).toBe("group");
+
+	broadcast.close();
+	remote.close();
+	client.close();
+	server.close();
+});
+
+/** A stream reset as a transport delivers one: the peer's code, and nothing else useful. */
+class Reset extends Error {
+	readonly source = "stream" as const;
+	readonly streamErrorCode: number;
+
+	constructor(code: number) {
+		super("");
+		this.streamErrorCode = code;
+	}
+}
+
+test("integration: a group reset carries the peer's code to the subscriber", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06_WIP);
+
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+
+	const broadcast = new BroadcastProducer();
+	const producer = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+	server.publish(Path.from("test"), broadcast);
+
+	const remote = client.consume(Path.from("test"));
+	const track = remote.track("video").subscribe();
+
+	const group = producer.appendGroup();
+	group.writeString("frame");
+
+	const consumer = await track.nextGroup();
+	if (!consumer) throw new Error("expected a group");
+	expect(await consumer.readString()).toBe("frame");
+
+	// Reset the group stream the way a peer that dropped the group does.
+	group.close(new Reset(2));
+
+	// The subscriber reads the code back off a typed error rather than whichever shape the
+	// transport produced, so nothing has to feature-detect a browser global.
+	const err = await consumer.readFrame().then(
+		() => undefined,
+		(e: unknown) => e,
+	);
+	expect(err).toBeInstanceOf(RemoteError);
+	expect((err as RemoteError).code).toBe(2);
 
 	broadcast.close();
 	remote.close();
@@ -828,6 +1023,300 @@ test("integration: subscribe to non-existent broadcast", async () => {
 		})(),
 	).rejects.toThrow();
 
+	client.close();
+	server.close();
+});
+
+// Resolves once `signal` satisfies `pred`, returning the matching value.
+async function waitFor<T>(signal: Getter<T>, pred: (value: T) => boolean): Promise<T> {
+	for (;;) {
+		const value = signal.peek();
+		if (pred(value)) return value;
+		await signal.changed();
+	}
+}
+
+test("integration: announcedBroadcast waits for a late publisher", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06_WIP);
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+
+	// Serves every requested track with `payload`, until the broadcast closes.
+	const serve = async (broadcast: BroadcastProducer, payload: string) => {
+		for (;;) {
+			const req = await broadcast.requested();
+			if (!req) break;
+			req.accept().writeString(payload);
+		}
+	};
+
+	// Nobody publishes this path yet. A blind consume would be reset (see the
+	// "subscribe to non-existent broadcast" test); the handle just stays offline.
+	const watched = client.announcedBroadcast(Path.from("late"));
+	await sleep(50);
+	expect(watched.active.peek()).toBeUndefined();
+
+	// The publisher arrives afterwards.
+	const first = new BroadcastProducer();
+	const servingFirst = serve(first, "hello");
+	server.publish(Path.from("late"), first);
+
+	const active = await waitFor(watched.active, (b) => b !== undefined);
+	if (!active) throw new Error("expected an active broadcast");
+	expect(await active.subscribe("video").readString()).toBe("hello");
+
+	// It goes away.
+	first.close();
+	await servingFirst;
+	await waitFor(watched.active, (b) => b === undefined);
+
+	// And comes back under the same name: a fresh consumer, not the dead one.
+	const second = new BroadcastProducer();
+	const servingSecond = serve(second, "world");
+	server.publish(Path.from("late"), second);
+
+	const republished = await waitFor(watched.active, (b) => b !== undefined);
+	if (!republished) throw new Error("expected a republished broadcast");
+	expect(republished).not.toBe(active);
+	expect(await republished.subscribe("video").readString()).toBe("world");
+
+	// Closing the handle releases the broadcast it held.
+	watched.close();
+	expect(watched.active.peek()).toBeUndefined();
+	expect(republished.closed.peek()).not.toBeUndefined();
+
+	second.close();
+	await servingSecond;
+	client.close();
+	server.close();
+});
+
+test("integration: announcedBroadcast consumes blind without discovery", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06_WIP);
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client, discovery: false }),
+		accept(pair.server, url),
+	]);
+
+	const broadcast = new BroadcastProducer();
+	const serving = (async () => {
+		for (;;) {
+			const req = await broadcast.requested();
+			if (!req) break;
+			req.accept().writeString("blind");
+		}
+	})();
+	server.publish(Path.from("test"), broadcast);
+
+	// No announcement ever arrives, so waiting for one would hang. Subscribe anyway.
+	const watched = client.announcedBroadcast(Path.from("test"));
+	const active = await waitFor(watched.active, (b) => b !== undefined);
+	if (!active) throw new Error("expected an active broadcast");
+	expect(await active.subscribe("video").readString()).toBe("blind");
+
+	watched.close();
+	broadcast.close();
+	await serving;
+	client.close();
+	server.close();
+});
+
+test("integration: a republish is not served from the previous generation's cache", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06_WIP);
+	const [client, server] = await Promise.all([connect(url, { transport: pair.client }), accept(pair.server, url)]);
+
+	const serve = async (broadcast: BroadcastProducer, payload: string) => {
+		for (;;) {
+			const req = await broadcast.requested();
+			if (!req) break;
+			req.accept().writeString(payload);
+		}
+	};
+
+	const first = new BroadcastProducer();
+	const servingFirst = serve(first, "old");
+	server.publish(Path.from("shared"), first);
+
+	const watched = client.announcedBroadcast(Path.from("shared"));
+	const active = await waitFor(watched.active, (b) => b !== undefined);
+	if (!active) throw new Error("expected an active broadcast");
+	expect(await active.subscribe("video").readString()).toBe("old");
+
+	// A second holder of the same path, which is what makes the cache reachable: consumed
+	// broadcasts are reference-counted, so the handle closing its own copy below does not
+	// release the shared one.
+	const bystander = client.consume(Path.from("shared"));
+
+	first.close();
+	await servingFirst;
+	await waitFor(watched.active, (b) => b === undefined);
+
+	// The republish must subscribe fresh. Cloning the cached entry would resolve the previous
+	// generation's tracks, which the wire has already reset.
+	const second = new BroadcastProducer();
+	const servingSecond = serve(second, "new");
+	server.publish(Path.from("shared"), second);
+
+	const republished = await waitFor(watched.active, (b) => b !== undefined);
+	if (!republished) throw new Error("expected a republished broadcast");
+	expect(await republished.subscribe("video").readString()).toBe("new");
+
+	bystander.close();
+	watched.close();
+	second.close();
+	await servingSecond;
+	client.close();
+	server.close();
+});
+
+// #3363: an `invisible muted` <moq-publish> unpublishes and republishes the same path on one
+// session every time it is toggled. Each generation is a new producer under the old name, and the
+// gap between them can be a single microtask, so the announce loop has to key the path on which
+// producer holds it rather than on the path alone.
+async function runRepublishCycle(protocol: string, version?: number) {
+	const pair = createMockTransportPair(protocol);
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client }),
+		accept(pair.server, url, version !== undefined ? { version } : undefined),
+	]);
+
+	const serve = async (broadcast: BroadcastProducer, payload: string) => {
+		for (;;) {
+			const req = await broadcast.requested();
+			if (!req) break;
+			req.accept().writeString(payload);
+		}
+	};
+
+	const watched = client.announcedBroadcast(Path.from("toggle"));
+
+	let previous: BroadcastConsumer | undefined;
+	for (let generation = 0; generation < 3; generation++) {
+		const payload = `gen${generation}`;
+		const producer = new BroadcastProducer();
+		const serving = serve(producer, payload);
+		server.publish(Path.from("toggle"), producer);
+
+		// A dead consumer left in place would still satisfy `!== undefined`, so wait for the swap.
+		const active = await withTimeout(
+			waitFor(watched.active, (b) => b !== undefined && b !== previous),
+			1000,
+			`generation ${generation} never came online`,
+		);
+		if (!active) throw new Error("expected an active broadcast");
+		const frame = withTimeout(
+			active.subscribe("audio").readString(),
+			1000,
+			`generation ${generation} never served a frame`,
+		);
+		expect(await frame).toBe(payload);
+		previous = active;
+
+		// Unpublish, as the element does when it runs out of media, and go straight back around.
+		producer.close();
+		await serving;
+	}
+
+	watched.close();
+	client.close();
+	server.close();
+}
+
+test("integration: lite republish on one session swaps the handle every generation", async () => {
+	await runRepublishCycle(Lite.ALPN_06_WIP);
+});
+
+test("integration: ietf republish on one session swaps the handle every generation", async () => {
+	await runRepublishCycle("", Ietf.Version.DRAFT_14);
+});
+
+test("integration: a blind handle picks up a publisher that arrives late", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06_WIP);
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client, discovery: false }),
+		accept(pair.server, url),
+	]);
+
+	// Without discovery there is no announcement to wait for, so the handle consumes blind.
+	const watched = client.announcedBroadcast(Path.from("later"));
+	const blind = await waitFor(watched.active, (b) => b !== undefined);
+	if (!blind) throw new Error("expected a blind consumer");
+
+	// Nobody publishes the path yet, so a subscribe is how the caller finds out. That kills the
+	// track, not the handle: a consumed broadcast is scoped to the path, not to one publisher.
+	await expect(blind.subscribe("video").readString()).rejects.toThrow();
+	expect(watched.active.peek()).toBe(blind);
+
+	// So a subscribe made after the publisher finally shows up still works, on the same handle.
+	const producer = new BroadcastProducer();
+	const serving = (async () => {
+		for (;;) {
+			const req = await producer.requested();
+			if (!req) break;
+			req.accept().writeString("late");
+		}
+	})();
+	server.publish(Path.from("later"), producer);
+
+	expect(await blind.subscribe("video").readString()).toBe("late");
+
+	watched.close();
+	producer.close();
+	await serving;
+	client.close();
+	server.close();
+});
+
+test("integration: a blind handle goes offline when the session dies", async () => {
+	const pair = createMockTransportPair(Lite.ALPN_06_WIP);
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client, discovery: false }),
+		accept(pair.server, url),
+	]);
+
+	const watched = client.announcedBroadcast(Path.from("whatever"));
+	await waitFor(watched.active, (b) => b !== undefined);
+
+	// The gated path goes offline when the announcement stream ends with the session. There is
+	// no stream here, so the session itself is what has to clear it.
+	server.close();
+	client.close();
+	await waitFor(watched.active, (b) => b === undefined);
+
+	watched.close();
+});
+
+// The handle and the consume-cache eviction are protocol-agnostic, but their implementations
+// are not: each subscriber resolves announcements its own way. These mirror the lite cases.
+test("integration: ietf blind handle picks up a publisher that arrives late", async () => {
+	const pair = createMockTransportPair("");
+	const [client, server] = await Promise.all([
+		connect(url, { transport: pair.client, discovery: false }),
+		accept(pair.server, url, { version: Ietf.Version.DRAFT_14 }),
+	]);
+
+	const watched = client.announcedBroadcast(Path.from("later"));
+	const blind = await waitFor(watched.active, (b) => b !== undefined);
+	if (!blind) throw new Error("expected a blind consumer");
+
+	// Rejects with 404 rather than resetting the whole handle.
+	await expect(blind.subscribe("video").readString()).rejects.toThrow();
+	expect(watched.active.peek()).toBe(blind);
+
+	const producer = new BroadcastProducer();
+	const serving = (async () => {
+		for (;;) {
+			const req = await producer.requested();
+			if (!req) break;
+			req.accept().writeString("ietf-late");
+		}
+	})();
+	server.publish(Path.from("later"), producer);
+
+	expect(await blind.subscribe("video").readString()).toBe("ietf-late");
+
+	watched.close();
+	producer.close();
+	await serving;
 	client.close();
 	server.close();
 });

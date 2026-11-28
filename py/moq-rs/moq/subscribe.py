@@ -16,6 +16,8 @@ from moq_ffi import (
     MoqJsonStreamConfig,
     MoqJsonStreamConsumer,
     MoqMediaConsumer,
+    MoqMediaGroupConsumer,
+    MoqRouteWatch,
     MoqTrackConsumer,
 )
 
@@ -37,7 +39,11 @@ from .types import (
 
 
 class MediaConsumer:
-    """Wraps MoqMediaConsumer as an async iterator of MediaFrame."""
+    """Async-iterable stream of decoded :class:`MediaFrame` in decode order.
+
+    Built via :meth:`BroadcastConsumer.subscribe_media`. Iterate with ``async for``;
+    usable as an async context manager that cancels on exit.
+    """
 
     def __init__(self, inner: MoqMediaConsumer) -> None:
         self._inner = inner
@@ -58,6 +64,43 @@ class MediaConsumer:
         return frame
 
     def cancel(self) -> None:
+        """Cancel the subscription and stop delivering frames."""
+        self._inner.cancel()
+
+
+class MediaGroupConsumer:
+    """Async iterator of decoded :class:`MediaFrame` within a single fetched group.
+
+    Built via :meth:`BroadcastConsumer.fetch_media_group`. Finite: iteration ends
+    after the group's last frame. Usable as an async context manager that cancels
+    on exit.
+    """
+
+    def __init__(self, inner: MoqMediaGroupConsumer) -> None:
+        self._inner = inner
+
+    @property
+    def sequence(self) -> int:
+        """The sequence number of this group within the track."""
+        return self._inner.sequence()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        self.cancel()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> MediaFrame:
+        frame = await self._inner.next()
+        if frame is None:
+            raise StopAsyncIteration
+        return frame
+
+    def cancel(self) -> None:
+        """Cancel reading this group and stop delivering frames."""
         self._inner.cancel()
 
 
@@ -92,6 +135,7 @@ class GroupConsumer:
         return await self._inner.read_frame()
 
     def cancel(self) -> None:
+        """Cancel reading this group and stop delivering frames."""
         self._inner.cancel()
 
 
@@ -183,6 +227,7 @@ class TrackConsumer:
         self._inner.update(subscription)
 
     def cancel(self) -> None:
+        """Cancel the subscription and stop delivering groups."""
         self._inner.cancel()
 
 
@@ -213,6 +258,7 @@ class AudioConsumer:
         return frame
 
     def cancel(self) -> None:
+        """Cancel the subscription and stop delivering audio frames."""
         self._inner.cancel()
 
 
@@ -264,7 +310,11 @@ class JsonStreamConsumer:
 
 
 class CatalogConsumer:
-    """Wraps MoqCatalogConsumer as an async iterator of Catalog."""
+    """Async-iterable stream of :class:`Catalog` snapshots as the broadcast updates.
+
+    Built via :meth:`BroadcastConsumer.subscribe_catalog`. Each item is the latest
+    catalog describing the broadcast's tracks; usable as an async context manager.
+    """
 
     def __init__(self, inner: MoqCatalogConsumer) -> None:
         self._inner = inner
@@ -285,15 +335,51 @@ class CatalogConsumer:
         return catalog
 
     def cancel(self) -> None:
+        """Cancel the catalog subscription and stop delivering updates."""
+        self._inner.cancel()
+
+
+class RouteWatch:
+    """Async iterator of a broadcast's route changes.
+
+    Created by :meth:`BroadcastConsumer.route_updates`. The first item is the
+    current route, followed by each update. Iteration ends when the broadcast
+    ends. Usable as an async context manager that cancels on exit.
+    """
+
+    def __init__(self, inner: MoqRouteWatch) -> None:
+        self._inner = inner
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        self.cancel()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> Route:
+        route = await self._inner.next()
+        if route is None:
+            raise StopAsyncIteration
+        return route
+
+    def cancel(self) -> None:
+        """Cancel this watch and stop delivering route updates."""
         self._inner.cancel()
 
 
 class BroadcastConsumer:
-    """Wraps MoqBroadcastConsumer with convenience methods."""
+    """The consume side of one broadcast: subscribe to its tracks, catalog, and media.
+
+    Built by resolving an announcement or request. Read its :attr:`route`, then use
+    the ``subscribe_*`` / :meth:`fetch_group` methods to pull tracks and media.
+    """
 
     def __init__(self, inner: MoqBroadcastConsumer) -> None:
         self._inner = inner
-        self._route_watch = None
+        self._route_watch: RouteWatch | None = None
 
     @property
     def route(self) -> Route:
@@ -304,6 +390,14 @@ class BroadcastConsumer:
         """
         return self._inner.route()
 
+    def route_updates(self) -> RouteWatch:
+        """Watch the current route and each later update.
+
+        The returned async iterator has its own cursor. Cancel it directly or
+        use it as an async context manager to stop a pending wait.
+        """
+        return RouteWatch(self._inner.route_updates())
+
     async def route_changed(self) -> Route | None:
         """Wait for the broadcast's route to change.
 
@@ -312,10 +406,14 @@ class BroadcastConsumer:
         ``None`` once the broadcast ends.
         """
         if self._route_watch is None:
-            self._route_watch = self._inner.route_updates()
-        return await self._route_watch.next()
+            self._route_watch = self.route_updates()
+        try:
+            return await anext(self._route_watch)
+        except StopAsyncIteration:
+            return None
 
     async def subscribe_catalog(self) -> CatalogConsumer:
+        """Subscribe to the broadcast's catalog, async-iterating snapshots as it changes."""
         return CatalogConsumer(await self._inner.subscribe_catalog())
 
     async def subscribe_track(self, name: str, subscription: Subscription | None = None) -> TrackConsumer:
@@ -355,6 +453,23 @@ class BroadcastConsumer:
         """
         return GroupConsumer(await self._inner.fetch_group(name, sequence, options))
 
+    async def fetch_media_group(
+        self,
+        name: str,
+        sequence: int,
+        track: Video | Audio | Container,
+        options: FetchGroupOptions | None = None,
+    ) -> MediaGroupConsumer:
+        """Fetch one group by sequence and decode it into media frames.
+
+        Unlike :meth:`subscribe_media` this holds no live subscription and applies
+        no latency-based group skipping, so every frame in the group is delivered.
+        ``track`` is either the catalog entry for this track (e.g.
+        ``catalog.video[name]``) or a :class:`Container` directly.
+        """
+        container = track if isinstance(track, Container) else track.container
+        return MediaGroupConsumer(await self._inner.fetch_media_group(name, sequence, container, options))
+
     async def subscribe_media(
         self,
         name: str,
@@ -386,7 +501,8 @@ class BroadcastConsumer:
 
         ``catalog_audio`` comes from the catalog (e.g.
         ``await broadcast.catalog()`` followed by
-        ``catalog.audio[name]``). Only Opus tracks are currently supported.
+        ``catalog.audio[name]``). Only Opus and AAC-LC tracks are supported;
+        AAC is decode only, since nothing here encodes it.
         Use ``output.latency_max_ms`` to
         control how aggressively stalled groups get skipped. That's
         the congestion-control knob. (Named ``_max`` to leave room for

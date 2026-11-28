@@ -30,9 +30,9 @@ const CAPACITY: usize = 16;
 pub(crate) enum Item {
 	/// A new source group started; the frames that follow belong to it.
 	Group(u64),
-	/// A decoded frame of the current group. Cloning is cheap (`Arc`), and a
-	/// GPU frame stays on the GPU for every receiving rung.
-	Frame(Arc<moq_video::decode::Frame>),
+	/// A decoded frame of the current group. Cloning is cheap (`Arc`), and a GPU
+	/// frame stays on the GPU for every receiving rung.
+	Frame(Arc<moq_video::Frame>),
 	/// The current group ended cleanly.
 	End,
 	/// The source track ended cleanly; no more items follow.
@@ -168,7 +168,11 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 
 	let mut config = moq_video::decode::Config::new();
 	config.kind = inner.decoder.clone();
-	let mut decoder = moq_video::decode::Decoder::new(&inner.config, &config)?;
+	// A `Sink` rather than a bare `Decoder`: this loop is a spawned task holding
+	// the codec across every `.await` below, so on a multi-thread runtime it would
+	// migrate workers and unbalance the per-thread COM apartment the Windows
+	// backend opens.
+	let mut decoder = moq_video::decode::Sink::open(&inner.config, &config).await?;
 
 	// The feed serves whichever rungs are active, so there is no single
 	// downstream subscription to mirror; live-edge defaults fit every rung.
@@ -183,14 +187,22 @@ async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), E
 		while let Some(frames) = container.read(&mut group).await? {
 			for frame in frames {
 				let timestamp = frame.timestamp;
-				// The first frame of a group is a keyframe by construction.
+				// The first frame of a group is a keyframe by construction. This drives
+				// the decoder's gating and parameter-set injection; each rung asks its
+				// own encoder for an output IDR when it opens a group.
 				let keyframe = frame.keyframe || first;
 				first = false;
 
-				for decoded in decoder.decode(&frame.payload, timestamp, keyframe)? {
+				for decoded in decoder.decode(frame.payload, timestamp, keyframe).await? {
 					let _ = sender.send(Item::Frame(Arc::new(decoded)));
 				}
 			}
+		}
+		// A buffered decoder still owns this group's tail. Drain it before the
+		// boundary so those frames stay in this group rather than appearing after
+		// the next group's keyframe.
+		for decoded in decoder.flush().await? {
+			let _ = sender.send(Item::Frame(Arc::new(decoded)));
 		}
 		let _ = sender.send(Item::End);
 	}

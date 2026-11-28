@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { OriginSchema } from "../origin.ts";
 import { Reader, Writer } from "../stream.ts";
 import * as Varint from "../varint.ts";
 import { ProbeLevel, Role, Setup } from "./setup.ts";
@@ -9,6 +10,7 @@ import { Version } from "./version.ts";
 const PARAM_PROBE = 0x1n;
 const PARAM_PATH = 0x2n;
 const PARAM_ROLE = 0x3n;
+const PARAM_ORIGIN = 0x5n;
 
 function concat(chunks: Uint8Array[]): Uint8Array {
 	const total = chunks.reduce((sum, c) => sum + c.byteLength, 0);
@@ -125,6 +127,18 @@ test("unknown probe level saturates to Increase", async () => {
 	expect(got.probe).toBe(ProbeLevel.Increase);
 });
 
+test("SETUP with origin round-trips", async () => {
+	const origin = OriginSchema.parse(42n);
+	const got = await roundTrip(new Setup({ origin }));
+	expect(got.origin).toBe(origin);
+});
+
+test("origin 0 decodes as absent", async () => {
+	// 0 carries no identity (it cannot be excluded), so it decodes as undefined.
+	const got = await decodeParam(PARAM_ORIGIN, Varint.encode(0));
+	expect(got.origin).toBeUndefined();
+});
+
 test("SETUP is rejected before draft-05", async () => {
 	await expect(bytes((w) => new Setup().encode(w, Version.DRAFT_04))).rejects.toThrow();
 });
@@ -138,4 +152,8 @@ test("empty path decodes as the root", async () => {
 	// Valid on the wire and equivalent to omitting the parameter.
 	const got = await decodeParam(PARAM_PATH, new Uint8Array());
 	expect(got.path).toBe("");
+});
+
+test("SETUP rejects a path with malformed UTF-8", async () => {
+	await expect(decodeParam(PARAM_PATH, new Uint8Array([0xc3, 0x28]))).rejects.toThrow();
 });

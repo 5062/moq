@@ -76,6 +76,11 @@ func (b *BroadcastProducer) SetAnnounce(live bool) error {
 	return b.inner.SetAnnounce(live)
 }
 
+// SetVideoProperties replaces the catalog properties shared by every video rendition.
+func (b *BroadcastProducer) SetVideoProperties(properties VideoProperties) error {
+	return b.inner.SetVideoProperties(properties)
+}
+
 // PublishMedia publishes a media track from an init segment, fed frame by
 // frame with explicit timestamps.
 func (b *BroadcastProducer) PublishMedia(format string, init []byte, opts ...MediaOption) (*MediaProducer, error) {
@@ -116,6 +121,20 @@ func (b *BroadcastProducer) PublishAudio(name string, input AudioEncoderInput, o
 		return nil, err
 	}
 	return &AudioProducer{inner: inner}, nil
+}
+
+// PublishVideo publishes a raw-video track with an in-process H.264/H.265
+// encoder.
+//
+// Set output.Track to choose the track name; otherwise one is derived from the
+// codec (.avc3 / .hev1). The catalog rendition is published immediately so
+// subscribers can discover it before the first frame exists.
+func (b *BroadcastProducer) PublishVideo(input VideoEncoderInput, output VideoEncoderOutput) (*VideoProducer, error) {
+	inner, err := b.inner.PublishVideo(input, output)
+	if err != nil {
+		return nil, err
+	}
+	return &VideoProducer{inner: inner}, nil
 }
 
 // PublishTrack creates a track that carries arbitrary byte payloads with no
@@ -442,6 +461,28 @@ type AudioProducer struct {
 	inner *ffi.MoqAudioProducer
 }
 
+// Name returns the audio track's name.
+func (a *AudioProducer) Name() (string, error) {
+	return a.inner.Name()
+}
+
+// Used blocks until the audio track has at least one active subscriber. See
+// MediaProducer.Used regarding cancellation.
+func (a *AudioProducer) Used(ctx context.Context) error {
+	return runErr(ctx, nil, a.inner.Used)
+}
+
+// Unused blocks until the audio track has no active subscribers. See
+// MediaProducer.Used regarding cancellation.
+func (a *AudioProducer) Unused(ctx context.Context) error {
+	return runErr(ctx, nil, a.inner.Unused)
+}
+
+// ResetEpoch re-anchors the timeline to the next frame after an idle gap.
+func (a *AudioProducer) ResetEpoch() error {
+	return a.inner.ResetEpoch()
+}
+
 // Write pushes one frame of PCM in the configured input format.
 func (a *AudioProducer) Write(frame AudioFrame) error {
 	return a.inner.Write(frame)
@@ -450,4 +491,57 @@ func (a *AudioProducer) Write(frame AudioFrame) error {
 // Finish flushes pending samples and finalizes the track.
 func (a *AudioProducer) Finish() error {
 	return a.inner.Finish()
+}
+
+// VideoProducer pushes raw pictures and lets a native encoder compress them on
+// the way out.
+type VideoProducer struct {
+	inner *ffi.MoqVideoProducer
+}
+
+// Name returns the video track's name.
+func (v *VideoProducer) Name() (string, error) {
+	return v.inner.Name()
+}
+
+// Used blocks until the video track has at least one active subscriber. See
+// MediaProducer.Used regarding cancellation.
+func (v *VideoProducer) Used(ctx context.Context) error {
+	return runErr(ctx, nil, v.inner.Used)
+}
+
+// Unused blocks until the video track has no active subscribers. See
+// MediaProducer.Used regarding cancellation.
+func (v *VideoProducer) Unused(ctx context.Context) error {
+	return runErr(ctx, nil, v.inner.Unused)
+}
+
+// Write encodes and publishes one frame in the configured input format. A
+// hardware encoder pipelines, so a call that puts nothing on the wire is normal
+// rather than an error.
+func (v *VideoProducer) Write(frame VideoFrame) error {
+	return v.inner.Write(frame)
+}
+
+// Cut starts a new group at the next written frame.
+//
+// Optional: the encoder keyframes every Gop frames on its own, and each of
+// those cuts a group, so a subscriber can always join without this. Reach for it
+// only to place the boundaries yourself, aligning groups with something the
+// encoder can't see such as a scene change.
+func (v *VideoProducer) Cut() error {
+	return v.inner.Cut()
+}
+
+// SetBitrate retunes the live encoder, in bits per second. Cheap enough to drive
+// from a congestion controller: no keyframe is forced. An error means this
+// backend can't retune while running, which is not fatal; the encoder keeps its
+// current rate.
+func (v *VideoProducer) SetBitrate(bitrate uint64) error {
+	return v.inner.SetBitrate(bitrate)
+}
+
+// Finish flushes any frames the codec is holding and finalizes the track.
+func (v *VideoProducer) Finish() error {
+	return v.inner.Finish()
 }

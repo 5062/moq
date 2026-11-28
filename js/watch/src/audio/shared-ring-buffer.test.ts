@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Time } from "@moq/net";
-import { allocSharedRingBuffer, SharedRingBuffer } from "./shared-ring-buffer";
+import { allocSharedRingBuffer, SharedRingBuffer, type SharedRingBufferInit } from "./shared-ring-buffer";
 
 function create(props?: { rate?: number; channels?: number; capacity?: number; latency?: number }) {
 	const rate = props?.rate ?? 1000;
@@ -47,12 +47,21 @@ function read(buffer: SharedRingBuffer, samples: number, channelCount?: number):
 
 describe("initialization", () => {
 	it("should allocate correct SAB sizes", () => {
-		const init = allocSharedRingBuffer(2, 100, 1000);
+		const init = allocSharedRingBuffer(2, 128, 1000);
 		expect(init.channels).toBe(2);
-		expect(init.capacity).toBe(100);
+		expect(init.capacity).toBe(128);
 		expect(init.rate).toBe(1000);
-		expect(init.samples.byteLength).toBe(2 * 100 * 4); // 2 channels * 100 samples * Float32
+		expect(init.samples.byteLength).toBe(2 * 128 * 4); // 2 channels * 128 samples * Float32
 		expect(init.control.byteLength).toBe(4 * 4); // 4 control slots * Int32
+		expect(init.state.byteLength).toBe(8); // packed epoch + read cursor
+	});
+
+	it("rounds capacity up to a power of two", () => {
+		// slot() masks rather than taking a remainder, which is what keeps it wrap-invariant.
+		expect(allocSharedRingBuffer(1, 100, 1000).capacity).toBe(128);
+		expect(allocSharedRingBuffer(1, 128, 1000).capacity).toBe(128);
+		expect(allocSharedRingBuffer(1, 129, 1000).capacity).toBe(256);
+		expect(allocSharedRingBuffer(1, 1, 1000).capacity).toBe(1);
 	});
 
 	it("should start stalled", () => {
@@ -283,30 +292,30 @@ describe("stall behavior", () => {
 
 describe("ring wrapping", () => {
 	it("should wrap around when buffer is full", () => {
-		const buffer = create({ rate: 1000, channels: 1, capacity: 100, latency: 100 });
+		const buffer = create({ rate: 1000, channels: 1, capacity: 128, latency: 128 });
 
 		// Fill buffer
-		insert(buffer, 0, 100, { channels: 1, value: 1.0 });
+		insert(buffer, 0, 128, { channels: 1, value: 1.0 });
 		expect(buffer.stalled).toBe(false);
 
-		// Read 50 to make room
-		read(buffer, 50, 1);
+		// Read 64 to make room
+		read(buffer, 64, 1);
 
-		// Write 50 more
-		insert(buffer, 100, 50, { channels: 1, value: 2.0 });
-		expect(buffer.length).toBe(100);
+		// Write 64 more
+		insert(buffer, 128, 64, { channels: 1, value: 2.0 });
+		expect(buffer.length).toBe(128);
 
-		// Write 50 more — wraps around
-		insert(buffer, 150, 50, { channels: 1, value: 3.0 });
-		expect(buffer.length).toBe(100);
+		// Write 64 more — wraps around
+		insert(buffer, 192, 64, { channels: 1, value: 3.0 });
+		expect(buffer.length).toBe(128);
 
-		const output = read(buffer, 100, 1);
-		expect(output[0].length).toBe(100);
+		const output = read(buffer, 128, 1);
+		expect(output[0].length).toBe(128);
 
-		for (let i = 0; i < 50; i++) {
+		for (let i = 0; i < 64; i++) {
 			expect(output[0][i]).toBe(2.0);
 		}
-		for (let i = 50; i < 100; i++) {
+		for (let i = 64; i < 128; i++) {
 			expect(output[0][i]).toBe(3.0);
 		}
 	});
@@ -371,27 +380,27 @@ describe("edge cases", () => {
 
 describe("overflow", () => {
 	it("should advance READ when exceeding capacity", () => {
-		const buffer = create({ rate: 1000, channels: 1, capacity: 100, latency: 50 });
+		const buffer = create({ rate: 1000, channels: 1, capacity: 128, latency: 64 });
 
-		// Fill buffer to 50 (LATENCY) to un-stall
-		insert(buffer, 0, 50, { channels: 1, value: 1.0 });
+		// Fill buffer to 64 (LATENCY) to un-stall
+		insert(buffer, 0, 64, { channels: 1, value: 1.0 });
 		expect(buffer.stalled).toBe(false);
 
 		// Write way past capacity — should advance READ
-		insert(buffer, 0, 200, { channels: 1, value: 2.0 });
+		insert(buffer, 0, 256, { channels: 1, value: 2.0 });
 
 		// Buffer should still have <= capacity samples
-		expect(buffer.length).toBeLessThanOrEqual(100);
+		expect(buffer.length).toBeLessThanOrEqual(buffer.capacity);
 		expect(buffer.stalled).toBe(false);
 	});
 
 	it("should handle oversized frames", () => {
-		const buffer = create({ rate: 1000, channels: 1, capacity: 100, latency: 50 });
+		const buffer = create({ rate: 1000, channels: 1, capacity: 128, latency: 64 });
 
 		// Write a frame larger than the buffer capacity
-		insert(buffer, 0, 150, { channels: 1, value: 1.0 });
+		insert(buffer, 0, 192, { channels: 1, value: 1.0 });
 
-		expect(buffer.length).toBeLessThanOrEqual(100);
+		expect(buffer.length).toBeLessThanOrEqual(buffer.capacity);
 		// Should un-stall due to overflow advancing READ
 		expect(buffer.stalled).toBe(false);
 	});
@@ -495,6 +504,73 @@ describe("length getter", () => {
 	});
 });
 
+describe("i32 wrap epoch", () => {
+	// WRITE is an Int32Array slot and the read cursor is the low half of the packed state word,
+	// so both wrap every ~13.5h at 44.1kHz. The modular comparisons cope; these cover the two
+	// places that used to read the raw signed value as a magnitude.
+	const WRITE = 0;
+
+	/** Move the read cursor without disturbing the epoch it is packed with. */
+	function seek(init: SharedRingBufferInit, read: number): void {
+		const state = new BigInt64Array(init.state);
+		const epoch = Atomics.load(state, 0) >> 32n;
+		Atomics.store(state, 0, (epoch << 32n) | BigInt(read >>> 0));
+	}
+
+	it("keeps the playhead advancing across the i32 wrap", () => {
+		const init = allocSharedRingBuffer(1, 64, 1000);
+		const buffer = new SharedRingBuffer(init);
+		buffer.setLatency(32);
+
+		insert(buffer, 0, 32, { channels: 1, value: 0.5 });
+		expect(Time.Milli.fromMicro(buffer.timestamp)).toBe(0 as Time.Milli);
+
+		// Step READ up to the boundary and over it, observing each time. Production gets these
+		// observations from the 50ms poll in `buffer.ts`.
+		seek(init, (0x7fffffff - 1) | 0);
+		const before = buffer.timestamp;
+		seek(init, 0x7fffffff | 0);
+		const at = buffer.timestamp;
+		seek(init, -0x80000000);
+		const after = buffer.timestamp;
+
+		// One sample at 1000Hz is 1ms. Reading the negative half as a magnitude used to report
+		// the playhead jumping back 2^32 samples here. The loose tolerance is double rounding
+		// in the micro/second conversion at this magnitude, not drift in the position.
+		expect(at - before).toBeCloseTo(1000, 2);
+		expect(after - at).toBeCloseTo(1000, 2);
+		expect(after).toBeGreaterThan(0);
+	});
+
+	it("reads back a frame that straddles the i32 wrap", () => {
+		// Ask for 100, get 128: a power-of-two capacity divides 2^32, so the slot mapping stays
+		// continuous across the boundary. At 100 the frame below aliased onto unread slots.
+		const init = allocSharedRingBuffer(1, 100, 1000);
+		expect(init.capacity).toBe(128);
+
+		const control = new Int32Array(init.control);
+		const buffer = new SharedRingBuffer(init);
+		buffer.setLatency(16);
+
+		insert(buffer, 0, 16, { channels: 1, value: 0.25 });
+		read(buffer, 16, 1);
+
+		// Park both cursors 8 samples below the boundary so the next frame straddles it.
+		const edge = 0x7fffffff - 8;
+		seek(init, edge | 0);
+		control[WRITE] = edge | 0;
+
+		insert(buffer, edge, 16, { channels: 1, value: 0.75 });
+		expect(buffer.length).toBe(16);
+
+		const out = read(buffer, 16, 1);
+		expect(out[0].length).toBe(16);
+		for (let i = 0; i < 16; i++) {
+			expect(out[0][i]).toBe(0.75);
+		}
+	});
+});
+
 describe("i32 wrapping", () => {
 	it("should handle modular arithmetic with large sample indices", () => {
 		const buffer = create({ rate: 1000, channels: 1, capacity: 100, latency: 100 });
@@ -509,6 +585,27 @@ describe("i32 wrapping", () => {
 		for (let i = 0; i < 100; i++) {
 			expect(output[0][i]).toBe(42.0);
 		}
+	});
+
+	it("plays a stream whose sample index truncates to a negative i32", () => {
+		// Regression: an unanchored index from a long-running stream truncates to a negative
+		// Int32, which pinned WRITE at 0 and left the ring silent forever.
+		const rate = 44100;
+		const buffer = create({ rate, channels: 1, capacity: rate, latency: 4410 });
+
+		// 743975s in: sample 32_809_297_500, negative as an i32.
+		const startMs = 743_975_000;
+		expect(Math.round((startMs / 1000) * rate) | 0).toBeLessThan(0);
+
+		insert(buffer, startMs, 4410, { channels: 1, value: 0.5 });
+		insert(buffer, startMs + 100, 4410, { channels: 1, value: 0.5 });
+
+		expect(buffer.stalled).toBe(false);
+		// The anchor is preserved, so media time survives the wrap rather than reading negative.
+		expect(buffer.timestamp).toBe(Time.Micro.fromMilli(startMs as Time.Milli));
+		const output = read(buffer, 128, 1);
+		expect(output[0].length).toBe(128);
+		expect(output[0][0]).toBeCloseTo(0.5, 5);
 	});
 
 	it("should handle slot indexing past capacity boundary", () => {
@@ -528,12 +625,12 @@ describe("i32 wrapping", () => {
 
 describe("SharedRingBuffer.resize", () => {
 	it("preserves the unread window when growing capacity", () => {
-		const src = create({ rate: 1000, channels: 2, capacity: 50, latency: 30 });
+		const src = create({ rate: 1000, channels: 2, capacity: 64, latency: 30 });
 		insert(src, 0, 30, { value: 3.5 });
 		expect(src.stalled).toBe(false);
 
-		const dst = src.resize(200);
-		expect(dst.capacity).toBe(200);
+		const dst = src.resize(256);
+		expect(dst.capacity).toBe(256);
 		expect(dst.channels).toBe(2);
 		expect(dst.rate).toBe(1000);
 
@@ -549,17 +646,17 @@ describe("SharedRingBuffer.resize", () => {
 	});
 
 	it("truncates to the newest samples when shrinking below the unread span", () => {
-		const src = create({ rate: 1000, channels: 1, capacity: 50, latency: 40 });
-		// Fill [0, 30) with value 1, then [30, 40) with value 2.
-		insert(src, 0, 30, { channels: 1, value: 1.0 });
-		insert(src, 30, 10, { channels: 1, value: 2.0 });
+		const src = create({ rate: 1000, channels: 1, capacity: 64, latency: 64 });
+		// Fill [0, 48) with value 1, then [48, 64) with value 2.
+		insert(src, 0, 48, { channels: 1, value: 1.0 });
+		insert(src, 48, 16, { channels: 1, value: 2.0 });
 
-		const dst = src.resize(10);
-		expect(dst.capacity).toBe(10);
+		const dst = src.resize(16);
+		expect(dst.capacity).toBe(16);
 
-		// Only the most recent 10 samples fit.
-		const out = read(dst, 10, 1);
-		for (let i = 0; i < 10; i++) {
+		// Only the most recent 16 samples fit.
+		const out = read(dst, 16, 1);
+		for (let i = 0; i < 16; i++) {
 			expect(out[0][i]).toBe(2.0);
 		}
 	});
@@ -615,18 +712,350 @@ describe("buffered mode", () => {
 	});
 
 	it("drops the oldest samples once the buffer exceeds the cap", () => {
-		// 200-sample capacity at 1000Hz = a 200ms cap.
-		const init = allocSharedRingBuffer(1, 200, 1000, true);
+		// 256-sample capacity at 1000Hz = a 256ms cap.
+		const init = allocSharedRingBuffer(1, 256, 1000, true);
 		const buffer = new SharedRingBuffer(init);
 		buffer.setLatency(50);
 
-		insert(buffer, 0, 100, { channels: 1, value: 0.1 }); // [0, 100)
-		insert(buffer, 100, 100, { channels: 1, value: 0.2 }); // [100, 200)
-		insert(buffer, 200, 100, { channels: 1, value: 0.3 }); // exceeds cap; drops [0, 100)
+		insert(buffer, 0, 128, { channels: 1, value: 0.1 }); // [0, 128)
+		insert(buffer, 128, 128, { channels: 1, value: 0.2 }); // [128, 256)
+		insert(buffer, 256, 128, { channels: 1, value: 0.3 }); // exceeds cap; drops [0, 128)
 
 		// READ skipped forward to stay within the cap; oldest frame is gone.
-		expect(Time.Milli.fromMicro(buffer.timestamp)).toBe(100 as Time.Milli);
-		expect(read(buffer, 100, 1)[0][0]).toBeCloseTo(0.2, 5);
-		expect(read(buffer, 100, 1)[0][0]).toBeCloseTo(0.3, 5);
+		expect(Time.Milli.fromMicro(buffer.timestamp)).toBe(128 as Time.Milli);
+		expect(read(buffer, 128, 1)[0][0]).toBeCloseTo(0.2, 5);
+		expect(read(buffer, 128, 1)[0][0]).toBeCloseTo(0.3, 5);
+	});
+
+	it("truncate drops the write-ahead tail a successor supersedes", () => {
+		const buffer = createBuffered(50);
+		for (let i = 0; i < 10; i++) {
+			insert(buffer, 2000 + i * 100, 100, { channels: 1, value: 0.1 });
+		}
+		read(buffer, 100, 1); // playhead at 2100
+
+		// A successor track takes over at 2200 with 100ms of its own audio. Writing it only overwrites
+		// [2200, 2300); without the truncate, [2300, 3000) of the old track still plays after it.
+		buffer.truncate(Time.Micro.fromMilli(2200 as Time.Milli));
+		insert(buffer, 2200, 100, { channels: 1, value: 0.9 });
+
+		expect(buffer.stalled).toBe(false); // truncate keeps playing, unlike reset()
+		expect(read(buffer, 100, 1)[0][0]).toBeCloseTo(0.1, 5); // [2100, 2200) was already due
+		expect(read(buffer, 100, 1)[0][0]).toBeCloseTo(0.9, 5); // the successor
+		expect(read(buffer, 100, 1)[0].length).toBe(0); // and nothing after it
+	});
+
+	it("truncate never rewinds past the playhead", () => {
+		const buffer = createBuffered(50);
+		insert(buffer, 2000, 1000, { channels: 1, value: 0.1 });
+		read(buffer, 100, 1); // playhead at 2100
+
+		// A successor whose first frame predates the playhead: those samples are already due, so WRITE
+		// floors there rather than going backwards.
+		buffer.truncate(Time.Micro.fromMilli(1000 as Time.Milli));
+		expect(buffer.length).toBe(0);
+		expect(read(buffer, 100, 1)[0].length).toBe(0);
+	});
+});
+
+describe("truncate races the reader", () => {
+	// The worklet snapshots WRITE, copies, and only then publishes, so a `truncate` on the main
+	// thread lands mid-read whenever the two threads overlap. Driving the retreat from inside one
+	// of the read's own atomics is the only way to put it there on purpose.
+	const WRITE = 0;
+	const LATENCY = 1;
+
+	// A successor takes over at 2100: [2000, 2100) is already due, [2100, 2200) is the tail the
+	// truncate drops. The output is sized to the whole buffered span, so a read that copies the
+	// tail fills every slot the assertions look at.
+	function stage(): { main: SharedRingBuffer; worklet: SharedRingBuffer; out: Float32Array[] } {
+		const init = allocSharedRingBuffer(1, 512, 1000, true);
+		const main = new SharedRingBuffer(init);
+		main.setLatency(50);
+		insert(main, 2000, 100, { channels: 1, value: 0.1 });
+		insert(main, 2100, 100, { channels: 1, value: 0.9 });
+
+		// Pre-filled with a sentinel and checked at full length: the `read` helper slices to the
+		// sample count, so an empty slice would pass whatever the ring left behind.
+		return { main, worklet: new SharedRingBuffer(init), out: [new Float32Array(200).fill(-1)] };
+	}
+
+	it("silences a quantum whose tail a concurrent truncate drops", () => {
+		const { main, worklet, out } = stage();
+
+		let fired = false;
+		const realLoad = Atomics.load;
+		const atomics = Atomics as { load: unknown };
+		atomics.load = (arr: Int32Array | BigInt64Array, idx: number) => {
+			const value = realLoad(arr as Int32Array, idx);
+			// The last load before the copy: WRITE is already snapshotted, so the retreat lands in
+			// exactly the window where the reader would otherwise copy the tail it drops.
+			if (!fired && arr instanceof Int32Array && idx === LATENCY) {
+				fired = true;
+				main.truncate(Time.Micro.fromMilli(2100 as Time.Milli));
+			}
+			return value;
+		};
+
+		let result = 0;
+		try {
+			result = worklet.read(out);
+		} finally {
+			atomics.load = realLoad;
+		}
+		expect(fired).toBe(true);
+
+		// The quantum raced the retreat, so none of it is published or rendered.
+		expect(result).toBe(0);
+		expect(out[0]).toEqual(new Float32Array(200));
+
+		// The playhead never moved, so what survived the truncate still plays.
+		expect(read(worklet, 100, 1)[0]).toEqual(new Float32Array(100).fill(0.1));
+		expect(read(worklet, 100, 1)[0].length).toBe(0);
+	});
+
+	it("renders nothing while a truncate is mid-retreat", () => {
+		const { main, worklet, out } = stage();
+
+		let result = -1;
+		let fired = false;
+		const realExchange = Atomics.compareExchange;
+		const atomics = Atomics as { compareExchange: unknown };
+		atomics.compareExchange = (
+			arr: Int32Array | BigInt64Array,
+			idx: number,
+			expected: never,
+			replacement: never,
+		) => {
+			// Caught between the truncate's two epoch steps, with WRITE still describing the tail.
+			if (!fired && arr instanceof Int32Array && idx === WRITE) {
+				fired = true;
+				result = worklet.read(out);
+			}
+			return realExchange(arr as Int32Array, idx, expected, replacement);
+		};
+
+		try {
+			main.truncate(Time.Micro.fromMilli(2100 as Time.Milli));
+		} finally {
+			atomics.compareExchange = realExchange;
+		}
+		expect(fired).toBe(true);
+
+		// The reader could not tell the tail apart from the audio still due, so it copied nothing.
+		expect(result).toBe(0);
+		expect(out[0]).toEqual(new Float32Array(200).fill(-1));
+
+		// And the window closes: the next quantum plays what the truncate kept.
+		expect(read(worklet, 100, 1)[0]).toEqual(new Float32Array(100).fill(0.1));
+		expect(read(worklet, 100, 1)[0].length).toBe(0);
+	});
+});
+
+describe("packed state", () => {
+	it("does not replay samples consumed while the replacement message is in flight", () => {
+		// What the resize handoff exists for: the reader keeps draining the source until the
+		// message arrives, and the replacement must not start where the snapshot left off.
+		const src = create({ rate: 1000, channels: 1, capacity: 64, latency: 64 });
+		insert(src, 0, 64, { channels: 1, value: 1 });
+
+		const dst = src.resize(256);
+		read(src, 16, 1);
+
+		const replacement = new SharedRingBuffer(dst.init, src);
+		expect(replacement.length).toBe(48);
+	});
+
+	it("carries the consumed cursor across a replacement truncate", () => {
+		const src = create({ rate: 1000, channels: 1, capacity: 64, latency: 64 });
+		src.insert(0 as Time.Micro, [Float32Array.from({ length: 64 }, (_, i) => i + 1)]);
+		const dst = src.resize(256);
+		expect(read(src, 16, 1)[0]).toEqual(Float32Array.from({ length: 16 }, (_, i) => i + 1));
+		dst.truncate(Time.Micro.fromMilli(48 as Time.Milli));
+
+		const replacement = new SharedRingBuffer(dst.init, src);
+		expect(replacement.length).toBe(32);
+		expect(read(replacement, 64, 1)[0]).toEqual(Float32Array.from({ length: 32 }, (_, i) => i + 17));
+		expect(read(replacement, 64, 1)[0].length).toBe(0);
+	});
+
+	for (const operation of ["truncate", "re-anchor"] as const) {
+		for (const point of ["state", "timeline", "exchange"] as const) {
+			it(`preserves the timeline when ${operation} races handoff at ${point}`, () => {
+				const src = create({ rate: 1000, channels: 1, capacity: 64, latency: 64 });
+				insert(src, 0, 64, { channels: 1, value: 1 });
+				const dst = src.resize(256);
+				read(src, 16, 1);
+				let fired = false;
+				const mutate = () => {
+					fired = true;
+					if (operation === "truncate") {
+						dst.truncate(Time.Micro.fromMilli(48 as Time.Milli));
+					} else {
+						dst.reset();
+						insert(dst, 1000, 64, { channels: 1, value: 2 });
+					}
+				};
+				const realLoad = Atomics.load;
+				const realExchange = Atomics.compareExchange;
+				const atomics = Atomics as { load: unknown; compareExchange: unknown };
+				atomics.load = (arr: Int32Array | BigInt64Array, idx: number) => {
+					const value = realLoad(arr as Int32Array, idx);
+					if (
+						!fired &&
+						((point === "state" && arr.buffer === dst.init.state) ||
+							(point === "timeline" && arr.buffer === dst.init.control && idx === 3))
+					)
+						mutate();
+					return value;
+				};
+				atomics.compareExchange = (arr: BigInt64Array, idx: number, expected: bigint, next: bigint) => {
+					if (!fired && point === "exchange" && arr.buffer === dst.init.state) mutate();
+					return realExchange(arr, idx, expected, next);
+				};
+				let replacement: SharedRingBuffer;
+				try {
+					replacement = new SharedRingBuffer(dst.init, src);
+				} finally {
+					atomics.load = realLoad;
+					atomics.compareExchange = realExchange;
+				}
+				expect(fired).toBe(true);
+				const count = operation === "truncate" ? 32 : 64;
+				expect(replacement.length).toBe(count);
+				expect(read(replacement, 64, 1)[0]).toEqual(
+					new Float32Array(count).fill(operation === "truncate" ? 1 : 2),
+				);
+				expect(read(replacement, 64, 1)[0].length).toBe(0);
+			});
+		}
+	}
+
+	it("drops the carried cursor when the replacement re-anchored first", () => {
+		// A different timeline: the cursor describes audio the replacement has never played.
+		const src = create({ rate: 1000, channels: 1, capacity: 64, latency: 64 });
+		insert(src, 10_000, 64, { channels: 1, value: 1 });
+		const worklet = new SharedRingBuffer(src.init);
+		read(worklet, 64, 1);
+
+		const dst = src.resize(256);
+		dst.setLatency(64);
+		dst.reset();
+		insert(dst, 30_000, 64, { channels: 1, value: 2 });
+
+		const replacement = new SharedRingBuffer(dst.init, worklet);
+		expect(replacement.length).toBe(64);
+		expect(read(replacement, 64, 1)[0]).toEqual(new Float32Array(64).fill(2));
+	});
+
+	// The reader samples the word, copies, then publishes, and the writer can rebase anywhere in
+	// between. Sweeping the re-anchor across every load covers the windows a fixed pause point
+	// misses. Because the publish is one exchange over epoch and cursor together, a rebase makes
+	// it fail rather than land: there is no ordering left to get wrong.
+	for (let trigger = 1; trigger <= 10; trigger++) {
+		it(`survives a re-anchor at load ${trigger} of a read`, () => {
+			const init = allocSharedRingBuffer(1, 64, 1000, true);
+			const main = new SharedRingBuffer(init);
+			main.setLatency(16);
+
+			const worklet = new SharedRingBuffer(init);
+			const out = [new Float32Array(16)];
+			for (let t = 0; t < 2000; t += 16) {
+				insert(main, 10_000 + t, 16, { channels: 1, value: 1 });
+				worklet.read(out);
+			}
+			insert(main, 12_000, 32, { channels: 1, value: 1 });
+
+			let calls = 0;
+			let fired = false;
+			const realLoad = Atomics.load;
+			const atomics = Atomics as { load: unknown };
+			atomics.load = (arr: Int32Array | BigInt64Array, idx: number) => {
+				const value = realLoad(arr as Int32Array, idx);
+				if (!fired && ++calls === trigger) {
+					fired = true;
+					main.reset();
+					insert(main, 30_000, 32, { channels: 1, value: 2 });
+				}
+				return value;
+			};
+
+			out[0].fill(-1);
+			let result = 0;
+			try {
+				result = worklet.read(out);
+			} finally {
+				atomics.load = realLoad;
+			}
+
+			if (!fired) return; // read() took a shorter path than this trigger
+
+			// Nothing from the discarded timeline renders, and the new utterance plays in full.
+			if (result === 0) expect(out[0].some((sample) => sample === 1)).toBe(false);
+
+			let played = 0;
+			for (let i = 0; i < 20; i++) {
+				insert(main, 30_032 + i * 16, 16, { channels: 1, value: 2 });
+				played += worklet.read(out);
+			}
+			expect(played).toBe(320);
+		});
+	}
+});
+
+describe("re-anchor store ordering", () => {
+	// `insert` publishes the new state word and only then clears WRITE. A reader resuming between
+	// those two stores would otherwise pair the fresh epoch with the previous timeline's WRITE, so
+	// its exchange succeeds and it publishes a cursor past the new WRITE. Driving the writer's two
+	// stores by hand is the only way to pause between them.
+	it("does not let a read pair the new epoch with the old WRITE", () => {
+		const init = allocSharedRingBuffer(1, 64, 1000, true);
+		const main = new SharedRingBuffer(init);
+		main.setLatency(16);
+
+		const worklet = new SharedRingBuffer(init);
+		const out = [new Float32Array(16)];
+		for (let t = 0; t < 2000; t += 16) {
+			insert(main, 10_000 + t, 16, { channels: 1, value: 1 });
+			worklet.read(out);
+		}
+		insert(main, 12_000, 32, { channels: 1, value: 1 });
+
+		const state = new BigInt64Array(init.state);
+		let halfway = false;
+		const realLoad = Atomics.load;
+		const atomics = Atomics as { load: unknown };
+		atomics.load = (arr: Int32Array | BigInt64Array, idx: number) => {
+			const value = realLoad(arr as Int32Array, idx);
+			if (!halfway) {
+				halfway = true;
+				// The first half of a re-anchor: new epoch and a zeroed cursor, WRITE untouched.
+				// Stepping by two matches `insert`, which leaves odd epochs to `truncate`.
+				const epoch = (Number(realLoad(state, 0) >> 32n) | 0) + 2;
+				Atomics.store(state, 0, BigInt(epoch >>> 0) << 32n);
+			}
+			return value;
+		};
+
+		out[0].fill(-1);
+		let result = 0;
+		try {
+			result = worklet.read(out);
+		} finally {
+			atomics.load = realLoad;
+		}
+
+		// The read raced a rebase, so it must publish nothing and render nothing.
+		expect(result).toBe(0);
+		expect(out[0].some((sample) => sample === 1)).toBe(false);
+
+		// Now finish the re-anchor and play the next utterance through.
+		Atomics.store(new Int32Array(init.control), 0, 0);
+		let played = 0;
+		for (let i = 0; i < 20; i++) {
+			insert(main, 30_000 + i * 16, 16, { channels: 1, value: 2 });
+			played += worklet.read(out);
+		}
+		expect(played).toBe(320);
 	});
 });

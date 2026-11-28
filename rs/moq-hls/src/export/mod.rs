@@ -19,6 +19,7 @@
 mod master;
 mod playlist;
 mod rendition;
+mod upstream;
 
 pub mod renditions;
 pub mod segments;
@@ -27,12 +28,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use moq_mux::catalog::{self, CatalogFormat, Stream};
+use rand::RngExt;
 
 pub(crate) use playlist::render_media;
 pub use rendition::{Kind, Rendition};
+pub(crate) use upstream::Upstream;
 
-/// How long to wait before retrying the initial catalog subscription.
-const CATALOG_RETRY: Duration = Duration::from_millis(250);
+/// Backoff bounds for the initial catalog subscription.
+///
+/// The usual failure is a publisher that has announced its broadcast but not yet written its
+/// catalog track, so this waits for external state rather than repeating a failed request.
+/// Escalating for that reason: a source that stays silent for an hour must not be polled four times
+/// a second for an hour.
+///
+/// Deliberately no give-up budget, and no attempt to judge which failures are worth waiting on. The
+/// broadcast closing is what ends the wait, and a relay-side broadcast outlives its publisher's
+/// session, so any deadline here is a window in which a publisher outage leaves the broadcaster
+/// permanently empty with nothing to recover it.
+const CATALOG_RETRY_MIN: Duration = Duration::from_millis(250);
+const CATALOG_RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// Export tuning shared across renditions.
 ///
@@ -73,15 +87,19 @@ impl Broadcaster {
 	/// Resolve `source`'s catalog broadcast and start tracking its renditions.
 	pub async fn new(source: moq_mux::Source, config: Config) -> crate::Result<Arc<Self>> {
 		let broadcast = source.broadcast().await?;
+		let upstream = Upstream {
+			source,
+			broadcast: broadcast.clone(),
+		};
 		let renditions = renditions::Producer::new();
 		let broadcaster = Arc::new(Self {
-			broadcast: broadcast.clone(),
+			broadcast,
 			renditions: renditions.clone(),
 			watcher: Mutex::new(None),
 		});
 		// The watcher owns its own producer clone; the `Broadcaster`'s `Drop` aborts it so the
 		// standing catalog subscription stops when nobody's serving from this broadcaster.
-		let watcher = tokio::spawn(watch_catalog(source, broadcast, config, renditions));
+		let watcher = tokio::spawn(watch_catalog(upstream, config, renditions));
 		*broadcaster.watcher.lock().unwrap() = Some(watcher);
 		Ok(broadcaster)
 	}
@@ -118,7 +136,14 @@ impl Broadcaster {
 	}
 
 	/// Render the multivariant (master) playlist from the current renditions.
-	pub fn master_playlist(&self) -> String {
+	///
+	/// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
+	/// appended to every child media-playlist URL, so a credential the master was fetched
+	/// with propagates to the rendition playlists a stock player loads next. It is an
+	/// argument rather than a [`Config`] field because one broadcaster fans out to viewers
+	/// holding different tokens; a credential in `Config` would embed one viewer's in
+	/// another's playlist.
+	pub fn master_playlist(&self, query: Option<&str>) -> String {
 		let mut video = Vec::new();
 		let mut audio = Vec::new();
 		for rendition in self.renditions.snapshot() {
@@ -137,7 +162,7 @@ impl Broadcaster {
 				}),
 			}
 		}
-		master::render_master(&video, &audio)
+		master::render_master(&video, &audio, query)
 	}
 
 	/// Whether the current catalog contains no servable renditions (serve path).
@@ -160,19 +185,19 @@ impl Drop for Broadcaster {
 	}
 }
 
-async fn watch_catalog(
-	source: moq_mux::Source,
-	broadcast: moq_net::broadcast::Consumer,
-	config: Config,
-	renditions: renditions::Producer,
-) {
+async fn watch_catalog(upstream: Upstream, config: Config, renditions: renditions::Producer) {
+	let broadcast = &upstream.broadcast;
+	let mut delay = CATALOG_RETRY_MIN;
+
 	let mut consumer = loop {
-		match catalog::Consumer::<()>::new(&broadcast, CatalogFormat::Hang).await {
+		match catalog::Consumer::<()>::new(broadcast, CatalogFormat::Hang).await {
 			Ok(consumer) => break consumer,
 			Err(err) => {
 				tracing::warn!(%err, "failed to subscribe to broadcast catalog, retrying");
+				let wait = delay.mul_f64(0.5 + rand::rng().random::<f64>() / 2.0);
+				delay = (delay * 2).min(CATALOG_RETRY_MAX);
 				tokio::select! {
-					_ = tokio::time::sleep(CATALOG_RETRY) => {}
+					_ = tokio::time::sleep(wait) => {}
 					_ = kio::wait(|waiter| broadcast.poll_closed(waiter)) => {
 						renditions.close();
 						return;
@@ -184,7 +209,7 @@ async fn watch_catalog(
 
 	loop {
 		match kio::wait(|waiter| consumer.poll_next(waiter)).await {
-			Ok(Some(catalog)) => renditions.sync(&source, &config, &catalog),
+			Ok(Some(catalog)) => renditions.sync(&upstream, &config, &catalog),
 			Ok(None) => break,
 			Err(err) => {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
@@ -202,12 +227,40 @@ mod tests {
 	use super::*;
 
 	fn frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
+		payload_frame(micros, keyframe, &[0xDE, 0xAD, 0xBE, 0xEF])
+	}
+
+	fn payload_frame(micros: u64, keyframe: bool, payload: &'static [u8]) -> moq_mux::container::Frame {
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
-			payload: bytes::Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
+			payload: bytes::Bytes::from_static(payload),
 			keyframe,
 			duration: None,
 		}
+	}
+
+	fn vp8_frame(micros: u64, keyframe: bool) -> moq_mux::container::Frame {
+		let payload = if keyframe {
+			// Key frame tag, start code, and 320x240 geometry.
+			&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00][..]
+		} else {
+			&[0x31, 0x00, 0x00][..]
+		};
+		moq_mux::container::Frame {
+			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+			payload: bytes::Bytes::copy_from_slice(payload),
+			keyframe,
+			duration: None,
+		}
+	}
+
+	fn video_config(catalog: &moq_mux::catalog::Producer) -> hang::catalog::VideoConfig {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		config.coded_width = Some(320);
+		config.coded_height = Some(240);
+		config.framerate = Some(30.0);
+		config.timeline = Some(catalog.timeline("video0").unwrap().section());
+		config
 	}
 
 	// Let the origin's spawned attach task run so a created broadcast is routable.
@@ -215,6 +268,29 @@ mod tests {
 		for _ in 0..10 {
 			tokio::task::yield_now().await;
 		}
+	}
+
+	#[tokio::test]
+	async fn escaping_broadcast_reference_is_not_advertised() {
+		let origin = moq_net::Origin::random().produce();
+		let _broadcast = origin
+			.create_broadcast("a/pub", moq_net::broadcast::Route::new().with_announce(true))
+			.expect("publish allowed");
+		settle().await;
+		let source = moq_mux::Source::new(origin.consume(), "a/pub");
+		let upstream = Upstream {
+			broadcast: source.broadcast().await.unwrap(),
+			source,
+		};
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		config.broadcast = Some(moq_net::PathRelative::new("../../source").to_owned());
+		config.timeline = Some(hang::catalog::Timeline::new("video.timeline"));
+		let mut catalog = moq_mux::catalog::hang::Catalog::default();
+		catalog.video.renditions.insert("video".to_string(), config);
+
+		let renditions = renditions::Producer::new();
+		renditions.sync(&upstream, &Config::default(), &catalog);
+		assert!(renditions.get(Kind::Video, "video").is_none());
 	}
 
 	// The whole fetch-on-demand path in process: a broadcast publishes media through the
@@ -231,20 +307,22 @@ mod tests {
 
 		let reserved = catalog.reserve();
 		let mut registration = reserved.video("video0");
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
-		config.framerate = Some(30.0);
-		config.timeline = Some(catalog.timeline("video0").section());
+		let mut config = video_config(&catalog);
+		config.coded_width = None;
+		config.coded_height = None;
 		registration.set(config);
 		drop(reserved);
 
 		// Three GOPs, 2s apart: groups 0 and 1 are complete, group 2 is the live edge.
 		let track = broadcast.create_track("video0", None).unwrap();
-		let mut media = catalog.media_producer(track, moq_mux::catalog::hang::Container::Legacy);
-		media.write(frame(0, true)).unwrap();
-		media.write(frame(1_000_000, false)).unwrap();
-		media.write(frame(2_000_000, true)).unwrap();
-		media.write(frame(3_000_000, false)).unwrap();
-		media.write(frame(4_000_000, true)).unwrap();
+		let mut media = catalog
+			.media_producer(track, moq_mux::catalog::hang::Container::Legacy)
+			.unwrap();
+		media.write(vp8_frame(0, true)).unwrap();
+		media.write(vp8_frame(1_000_000, false)).unwrap();
+		media.write(vp8_frame(2_000_000, true)).unwrap();
+		media.write(vp8_frame(3_000_000, false)).unwrap();
+		media.write(vp8_frame(4_000_000, true)).unwrap();
 
 		let source = moq_mux::Source::new(origin.consume(), "live");
 		let broadcaster = Broadcaster::new(source, Config::default()).await.unwrap();
@@ -254,7 +332,7 @@ mod tests {
 			.expect("rendition discovered from the catalog");
 		let _ = tokio::time::timeout(Duration::from_secs(5), rendition.playable()).await;
 
-		let master = broadcaster.master_playlist();
+		let master = broadcaster.master_playlist(None);
 		assert!(master.contains("video/video0/media.m3u8"), "master lists the rendition");
 
 		let playlist = rendition.playlist();
@@ -265,10 +343,15 @@ mod tests {
 		assert_eq!(playlist.target_duration, 2, "ceil of the longest timeline gap");
 		assert!(!playlist.finished);
 
-		let rendered = render_media(&playlist);
+		let rendered = rendition.media_playlist(None).expect("playable");
 		assert!(rendered.contains("#EXT-X-MAP:URI=\"init.mp4\"\n"));
 		assert!(rendered.contains("seg/0.m4s\n"));
 		assert!(rendered.contains("seg/1.m4s\n"));
+
+		// The same render, but carrying a credential into every child URL.
+		let signed = rendition.media_playlist(Some("jwt=abc.def")).expect("playable");
+		assert!(signed.contains("#EXT-X-MAP:URI=\"init.mp4?jwt=abc.def\"\n"));
+		assert!(signed.contains("seg/0.m4s?jwt=abc.def\n"));
 
 		let init = rendition.init().await.unwrap().expect("init segment");
 		assert_eq!(&init[4..8], b"ftyp");
@@ -300,16 +383,16 @@ mod tests {
 
 		let reserved = catalog.reserve();
 		let mut registration = reserved.video("video0");
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
-		config.framerate = Some(30.0);
-		config.timeline = Some(catalog.timeline("video0").section());
+		let config = video_config(&catalog);
 		registration.set(config);
 		drop(reserved);
 
 		// Two GOPs: group 0 is complete, while group 1 stays at the live edge until the
 		// publisher finishes.
 		let track = broadcast.create_track("video0", None).unwrap();
-		let mut media = catalog.media_producer(track, moq_mux::catalog::hang::Container::Legacy);
+		let mut media = catalog
+			.media_producer(track, moq_mux::catalog::hang::Container::Legacy)
+			.unwrap();
 		media.write(frame(0, true)).unwrap();
 		media.write(frame(2_000_000, true)).unwrap();
 
@@ -345,6 +428,114 @@ mod tests {
 		drop((catalog, media, registration, broadcast, rendition));
 	}
 
+	// A same-path republish takes the origin leaf over with a brand new broadcast (an ordinary
+	// publisher is `Origin::UNKNOWN`, which never counts as the same publisher, so even a plain
+	// reconnect qualifies). Renditions derived from the old broadcast's catalog must not serve the
+	// replacement's media: its group numbering restarts, so those bytes would be served under the
+	// replaced broadcast's segment number, duration, and PROGRAM-DATE-TIME.
+	#[tokio::test]
+	async fn a_replacement_publisher_is_not_served_under_the_replaced_catalog() {
+		const OLD: &[u8] = b"OLDOLDOLDOLDOLDO";
+		const NEW: &[u8] = b"NEWNEWNEWNEWNEWN";
+
+		// Publish broadcast "live": a `video0` rendition with a timeline, plus three keyframe
+		// groups whose frames carry `payload` so the two epochs' media differs byte for byte.
+		// The returned handle keeps the publisher alive until it is dropped.
+		fn publish(
+			origin: &moq_net::origin::Producer,
+			payload: &'static [u8],
+		) -> (Box<dyn std::any::Any>, hang::catalog::VideoConfig) {
+			let mut broadcast = origin
+				.create_broadcast("live", moq_net::broadcast::Route::new().with_announce(true))
+				.expect("publish allowed");
+			let catalog = moq_mux::catalog::Producer::new(&mut broadcast).unwrap();
+
+			let reserved = catalog.reserve();
+			let mut registration = reserved.video("video0");
+			let config = video_config(&catalog);
+			registration.set(config.clone());
+			drop(reserved);
+
+			let track = broadcast.create_track("video0", None).unwrap();
+			let mut media = catalog
+				.media_producer(track, moq_mux::catalog::hang::Container::Legacy)
+				.unwrap();
+			media.write(payload_frame(0, true, payload)).unwrap();
+			media.write(payload_frame(2_000_000, true, payload)).unwrap();
+			media.write(payload_frame(4_000_000, true, payload)).unwrap();
+
+			(Box::new((broadcast, catalog, registration, media)), config)
+		}
+
+		fn contains(haystack: &bytes::Bytes, needle: &[u8]) -> bool {
+			haystack.windows(needle.len()).any(|window| window == needle)
+		}
+
+		let origin = moq_net::Origin::random().produce();
+		let (old, config) = publish(&origin, OLD);
+		settle().await;
+
+		// The export binds to the broadcast it reads the catalog from.
+		let source = moq_mux::Source::new(origin.consume(), "live");
+		let upstream = Upstream {
+			broadcast: source.broadcast().await.unwrap(),
+			source,
+		};
+		let mut catalog = moq_mux::catalog::hang::Catalog::default();
+		catalog.video.renditions.insert("video0".to_string(), config);
+
+		// The publisher reconnects before the catalog snapshot is reconciled. That gap is wide in
+		// practice: `watch_catalog` retries a not-yet-written catalog track with backoff, so
+		// seconds can pass between resolving the broadcast and syncing its first snapshot.
+		drop(old);
+		let (new, _) = publish(&origin, NEW);
+		settle().await;
+
+		// Reconcile by hand, which is what the catalog watcher does with each snapshot.
+		let renditions = renditions::Producer::new();
+		renditions.sync(&upstream, &Config::default(), &catalog);
+		let rendition = renditions.get(Kind::Video, "video0").expect("rendition synced");
+
+		let _ = tokio::time::timeout(Duration::from_secs(1), rendition.playable()).await;
+		let served = rendition.segment(0).await.unwrap();
+		if let Some(served) = &served {
+			assert!(
+				!contains(served, NEW),
+				"the replacement publisher's media was served under the replaced broadcast's catalog"
+			);
+		}
+		assert!(
+			served.is_none(),
+			"the replaced broadcast is closed, so it serves nothing"
+		);
+
+		// Control: an export started after the takeover does serve the new publisher's media, so
+		// the assertion above is about which epoch a rendition is bound to, not about a broadcast
+		// that happens to be unreadable.
+		let source = moq_mux::Source::new(origin.consume(), "live");
+		let fresh = Upstream {
+			broadcast: source.broadcast().await.unwrap(),
+			source,
+		};
+		let renditions = renditions::Producer::new();
+		renditions.sync(&fresh, &Config::default(), &catalog);
+		let rendition = renditions.get(Kind::Video, "video0").expect("rendition synced");
+		tokio::time::timeout(Duration::from_secs(5), rendition.playable())
+			.await
+			.expect("the new publisher's timeline arrives");
+		let served = rendition
+			.segment(0)
+			.await
+			.unwrap()
+			.expect("the new publisher is servable on its own catalog");
+		assert!(
+			contains(&served, NEW),
+			"the new export serves the new publisher's media"
+		);
+
+		drop(new);
+	}
+
 	// A rendition the catalog drops must end its segment cursors. The cursor holds an
 	// `Arc<Rendition>`, so without an explicit close the rendition (and its timeline
 	// subscription) would stay alive and the cursor would park at the live edge forever.
@@ -355,6 +546,11 @@ mod tests {
 			.create_broadcast("live", moq_net::broadcast::Route::new().with_announce(true))
 			.expect("publish allowed");
 		let source = moq_mux::Source::new(origin.consume(), "live");
+		settle().await;
+		let upstream = Upstream {
+			broadcast: source.broadcast().await.unwrap(),
+			source,
+		};
 
 		// Drive the producer directly so the catalog can be reconciled synchronously.
 		let renditions = renditions::Producer::new();
@@ -362,13 +558,17 @@ mod tests {
 		media.timeline = Some(hang::catalog::Timeline::new("video.timeline"));
 		let mut catalog = moq_mux::catalog::hang::Catalog::default();
 		catalog.video.renditions.insert("video".to_string(), media);
-		renditions.sync(&source, &Config::default(), &catalog);
+		renditions.sync(&upstream, &Config::default(), &catalog);
 
 		let rendition = renditions.get(Kind::Video, "video").expect("rendition synced");
 		let mut segments = rendition.segments();
 
 		// The catalog drops the rendition: its cursor must run dry rather than park.
-		renditions.sync(&source, &Config::default(), &moq_mux::catalog::hang::Catalog::default());
+		renditions.sync(
+			&upstream,
+			&Config::default(),
+			&moq_mux::catalog::hang::Catalog::default(),
+		);
 		let ended = tokio::time::timeout(Duration::from_secs(5), segments.next())
 			.await
 			.expect("a removed rendition's cursor ends instead of parking")
@@ -393,14 +593,14 @@ mod tests {
 
 		let reserved = catalog.reserve();
 		let mut registration = reserved.video("video0");
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
-		config.framerate = Some(30.0);
-		config.timeline = Some(catalog.timeline("video0").section());
+		let config = video_config(&catalog);
 		registration.set(config);
 		drop(reserved);
 
 		let track = broadcast.create_track("video0", None).unwrap();
-		let mut media = catalog.media_producer(track, moq_mux::catalog::hang::Container::Legacy);
+		let mut media = catalog
+			.media_producer(track, moq_mux::catalog::hang::Container::Legacy)
+			.unwrap();
 		media.write(frame(0, true)).unwrap();
 		media.write(frame(2_000_000, true)).unwrap();
 
@@ -450,15 +650,15 @@ mod tests {
 
 		let reserved = catalog.reserve();
 		let mut registration = reserved.video("video0");
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
-		config.framerate = Some(30.0);
-		config.timeline = Some(catalog.timeline("video0").section());
+		let config = video_config(&catalog);
 		registration.set(config);
 		drop(reserved);
 
 		// Groups 0 and 1 are complete; group 2 is the live edge until the publisher drops.
 		let track = broadcast.create_track("video0", None).unwrap();
-		let mut media = catalog.media_producer(track, moq_mux::catalog::hang::Container::Legacy);
+		let mut media = catalog
+			.media_producer(track, moq_mux::catalog::hang::Container::Legacy)
+			.unwrap();
 		media.write(frame(0, true)).unwrap();
 		media.write(frame(2_000_000, true)).unwrap();
 		media.write(frame(4_000_000, true)).unwrap();

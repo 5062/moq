@@ -191,9 +191,9 @@ discovery.run((effect) => {
 			const entry = await Promise.race([effect.cancel, announced.next()]);
 			if (!entry) break;
 			const path = Net.Path.join(prefix, entry.path);
-			// Only `.hang` broadcasts are watchable streams; this skips the relay's
+			// Only catalog-backed broadcasts are watchable streams; this skips the relay's
 			// `.stats` broadcast (see the stats dashboard demo for that one).
-			if (!path.endsWith(".hang")) continue;
+			if (!path.endsWith(".hang") && !path.endsWith(".msf")) continue;
 			if (entry.active) live.add(path);
 			else live.delete(path);
 			broadcasts.set([...live].sort());
@@ -536,8 +536,7 @@ viz.interval(() => {
 	fpsGraph.push(fps);
 	throughputGraph.push(throughput);
 
-	const conn = watch.connection.established.peek();
-	const rtt = conn?.rtt?.peek() as unknown as number | undefined;
+	const rtt = watch.connection.probe.peek()?.rtt as unknown as number | undefined;
 	rttGraph.push(rtt && rtt > 0 ? rtt : undefined);
 
 	prev = { frames, videoBytes, audioBytes, when: now };

@@ -7,6 +7,13 @@
 //! already Annex-B inline) and AV1 OBU temporal units untouched. Gates output
 //! until the first keyframe so the backend never sees a delta frame it can't
 //! decode.
+//!
+//! A track that says avc1 and carries no description is read as Annex-B rather
+//! than refused. A browser encoding with WebCodecs' `annexb` output keeps the
+//! avc1 label while putting its parameter sets in band, which is what
+//! `@moq/publish` does today. Length-prefixed payloads without their parameter
+//! sets could not be decoded anyway, so the lenient reading only ever turns an
+//! error into a picture.
 
 use std::time::Duration;
 
@@ -15,9 +22,8 @@ use hang::catalog::{AV1, VideoCodec, VideoConfig};
 use moq_mux::codec::{annexb, h264, h265};
 use moq_net::Timestamp;
 
-use super::Frame;
 use super::backend::{self, Backend, Codec};
-use crate::{Error, Size};
+use crate::{Error, Frame, Size};
 
 /// Which decoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
@@ -31,9 +37,35 @@ pub enum Kind {
 	Hardware,
 	/// Software (openh264) only.
 	Software,
-	/// A specific backend by name, e.g. `"videotoolbox"`, `"nvdec"`,
-	/// `"openh264"`.
+	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
+	/// `"nvdec"`, `"vaapi"`, `"v4l2"`, or `"openh264"`.
 	Named(String),
+}
+
+/// Where a decoder starts on a track that already holds groups.
+///
+/// A track keeps its groups for a while after they are read, so a decoder does
+/// not always open on an empty one: a player rebuilding its decoder subscribes
+/// while its predecessor still holds groups, and a rendition switched away from
+/// and back to stays warm for the track's idle linger. What to do with that
+/// backlog depends on the consumer, and the two answers are opposites, so it is
+/// asked rather than guessed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Start {
+	/// The oldest group the track still holds, decoding everything cached.
+	///
+	/// What a recorder, an export, or anything reading a complete track wants,
+	/// and the default because dropping media a caller has not asked to drop is
+	/// the worse mistake.
+	#[default]
+	Oldest,
+	/// The newest group, skipping whatever is already cached.
+	///
+	/// What a live player wants. Without it a rebuilt decoder walks the whole
+	/// backlog at decode speed before reaching live media, which a viewer sees
+	/// as playback jumping backwards and then sprinting to catch up.
+	Latest,
 }
 
 /// Decoder configuration.
@@ -49,12 +81,31 @@ pub struct Config {
 	/// the moq-mux default (skip aggressively); set it to your playout buffer for
 	/// a softer skip. Forwarded to the container consumer's `with_latency`.
 	pub latency_max: Option<Duration>,
+	/// Where to start on a track that already holds groups.
+	pub start: Start,
 	/// Ask the decoder to emit frames at this size (both dimensions even) instead
 	/// of the stream's native one. Best effort: a hardware decoder with a
 	/// built-in scaler (NVDEC) honors it for free, other backends ignore it.
-	/// Check each [`Frame`](super::Frame)'s dimensions and scale the remainder
+	/// Check each [`Frame`](crate::Frame)'s dimensions and scale the remainder
 	/// yourself.
 	pub resize: Option<Size>,
+	/// Ask the decoder to leave each picture on the GPU, as the surface the
+	/// hardware decoded it into, rather than downloading it to CPU memory.
+	///
+	/// For a consumer that draws the frames, `render::Renderer` imports such a
+	/// surface directly, so the picture never touches system memory. Off by
+	/// default because it is not free to a consumer that does not draw: handing a
+	/// surface out retires it from the decoder's recycling pool, which costs an
+	/// allocation per picture, and a CPU consumer then pays the download it would
+	/// have paid anyway.
+	///
+	/// Best effort, like [`resize`](Self::resize): only the VAAPI backend honors
+	/// it today and the others ignore it, so match on each
+	/// [`Frame`](crate::Frame)'s surface rather than assuming. A frame that does
+	/// come back GPU-resident still answers
+	/// [`Surface::into_i420`](crate::Surface::into_i420), so nothing downstream
+	/// breaks on it.
+	pub gpu_frames: bool,
 }
 
 impl Config {
@@ -94,17 +145,19 @@ impl Decoder {
 	pub fn new(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
 		let (codec, conversion) = match &catalog.codec {
 			VideoCodec::H264(h264) => {
-				let conversion = if h264.inline {
-					Conversion::Passthrough
-				} else {
-					let avcc = catalog.description.as_ref().ok_or_else(|| {
-						Error::Codec(anyhow::anyhow!("avc1 H.264 track is missing its avcC description"))
-					})?;
-					let params = h264::Avcc::parse(avcc).map_err(moq_mux::Error::from)?;
-					let keyframe_prefix = annexb::build_prefix(params.sps.iter().chain(params.pps.iter()));
-					Conversion::LengthPrefixed {
-						length_size: params.length_size,
-						keyframe_prefix,
+				let conversion = match (h264.inline, catalog.description.as_ref()) {
+					(true, _) => Conversion::Passthrough,
+					(false, Some(avcc)) => {
+						let params = h264::Avcc::parse(avcc).map_err(moq_mux::Error::from)?;
+						let keyframe_prefix = annexb::build_prefix(params.sps.iter().chain(params.pps.iter()));
+						Conversion::LengthPrefixed {
+							length_size: params.length_size,
+							keyframe_prefix,
+						}
+					}
+					(false, None) => {
+						tracing::warn!("avc1 track has no avcC description; reading it as Annex-B");
+						Conversion::Passthrough
 					}
 				};
 				(Codec::H264, conversion)
@@ -171,16 +224,17 @@ impl Decoder {
 			}
 		};
 
-		Ok(self
-			.backend
-			.decode(access_unit, timestamp, keyframe)?
-			.into_iter()
-			.map(|decoded| Frame {
-				timestamp: decoded.timestamp,
-				size: Size::new(decoded.frame.width(), decoded.frame.height()),
-				inner: decoded.frame,
-			})
-			.collect())
+		self.backend.decode(access_unit, timestamp, keyframe)
+	}
+
+	/// Return the frames the backend still holds once the stream has ended.
+	///
+	/// Call this after the last access unit and before dropping the decoder. The
+	/// decoder remains reusable and waits for a keyframe before accepting the
+	/// next stream.
+	pub fn flush(&mut self) -> Result<Vec<Frame>, Error> {
+		self.got_keyframe = false;
+		self.backend.flush()
 	}
 }
 
@@ -195,10 +249,19 @@ mod tests {
 	use super::backend::{self, Codec};
 	use crate::encode::{Config as EncodeConfig, Encoder, Kind as EncodeKind};
 	use crate::frame::I420;
+	use crate::{Frame, Surface};
 
-	/// A mid-gray RGBA frame: encodable without a camera.
-	fn gray_rgba(width: u32, height: u32) -> Vec<u8> {
-		vec![0x80u8; width as usize * height as usize * 4]
+	/// The `index`th frame of a flat `size` stream at 30fps, every pixel at RGB
+	/// `level`.
+	fn flat_frame(index: u64, level: u8, size: crate::Size) -> Frame {
+		let rgba = vec![level; size.pixels() as usize * 4];
+		let surface = Surface::rgba(&rgba, size).unwrap();
+		Frame::new(surface, Timestamp::from_micros(index * 33_333).unwrap())
+	}
+
+	/// The `index`th frame of a mid-gray 320x240 stream, at 30fps.
+	fn gray_frame(index: u64) -> Frame {
+		flat_frame(index, 0x80, gray_size())
 	}
 
 	/// Assert a decoded picture is the expected size and looks like the gray frame
@@ -227,28 +290,27 @@ mod tests {
 	fn round_trip(mut encoder: Encoder, mut decoder: Box<dyn backend::Backend>, expect_name: &str) {
 		assert_eq!(decoder.name(), expect_name);
 
-		let frame = gray_rgba(320, 240);
 		let mut decoded = Vec::new();
 		for i in 0..10u64 {
 			let keyframe = i == 0;
+			if keyframe {
+				encoder.keyframe();
+			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
-			let timestamp = Timestamp::from_micros(i * 33_333).unwrap();
-			for packet in encoder
-				.encode_rgba(&frame, crate::Size::new(320, 240), keyframe)
-				.unwrap()
-			{
-				decoded.extend(decoder.decode(packet, timestamp, keyframe).unwrap());
+			for encoded in encoder.encode(&gray_frame(i)).unwrap() {
+				decoded.extend(decoder.decode(encoded.payload, encoded.timestamp, keyframe).unwrap());
 			}
 		}
+		decoded.extend(decoder.flush().unwrap());
 
 		assert!(!decoded.is_empty(), "decoder produced no frames");
 		for out in &decoded {
-			assert_gray(&out.frame.to_i420().unwrap(), 320, 240);
+			assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
 		}
 
-		// The timestamp rides through the codec and comes back on each picture. These
-		// backends don't reorder, so it returns in feed order: strictly increasing and
-		// drawn from the values we fed.
+		// The timestamp rides through the codec and comes back on each picture,
+		// including any tail released by the drain. It returns in presentation order:
+		// strictly increasing and drawn from the values we fed.
 		let micros: Vec<u128> = decoded.iter().map(|d| d.timestamp.as_micros()).collect();
 		assert!(
 			micros.windows(2).all(|w| w[0] < w[1]),
@@ -268,19 +330,71 @@ mod tests {
 		}
 	}
 
-	/// An openh264 (software H.264) encoder for the gray test stream.
-	fn h264_software_encoder() -> Encoder {
+	/// An openh264 (software H.264) encoder for a `size` test stream at 30fps.
+	fn h264_software_encoder(size: crate::Size) -> Encoder {
 		Encoder::new(&EncodeConfig {
 			kind: EncodeKind::Software,
-			..EncodeConfig::new(320, 240, 30)
+			..EncodeConfig::new(size.width, size.height, 30)
 		})
 		.expect("openh264 encoder")
+	}
+
+	/// The size the gray test stream is encoded at.
+	fn gray_size() -> crate::Size {
+		crate::Size::new(320, 240)
 	}
 
 	#[test]
 	fn openh264_round_trip() {
 		let decoder = backend::open(Codec::H264, &decode_config(super::Kind::Software)).expect("openh264 decoder");
-		round_trip(h264_software_encoder(), decoder, "openh264");
+		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
+	}
+
+	/// A description-less avc1 track from WebCodecs carries Annex-B payloads with
+	/// its parameter sets in band, the only framing that can decode without avcC.
+	#[test]
+	fn avc1_without_avcc_decodes_as_annexb() {
+		// The catalog shape observed from @moq/publish: `"codec": "avc1.640028"`
+		// and no `description`.
+		let h264 = hang::catalog::H264 {
+			inline: false,
+			profile: 0x64,
+			constraints: 0x00,
+			level: 0x28,
+		};
+		let catalog = hang::catalog::VideoConfig::new(h264);
+		assert_eq!(catalog.codec.to_string(), "avc1.640028");
+		assert!(catalog.description.is_none());
+
+		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Kind::Software))
+			.expect("a description-less avc1 track opens rather than erroring");
+		assert!(
+			matches!(decoder.conversion, super::Conversion::Passthrough),
+			"a description-less avc1 track is read as Annex-B"
+		);
+
+		// openh264 emits Annex-B access units with SPS/PPS inline ahead of each
+		// IDR, which is the bitstream WebCodecs produces in `annexb` format.
+		let mut encoder = h264_software_encoder(gray_size());
+		let mut decoded = Vec::new();
+		for i in 0..5u64 {
+			let keyframe = i == 0;
+			if keyframe {
+				encoder.keyframe();
+			}
+			for encoded in encoder.encode(&gray_frame(i)).unwrap() {
+				assert!(
+					encoded.payload.starts_with(&[0, 0, 0, 1]) || encoded.payload.starts_with(&[0, 0, 1]),
+					"the test feeds Annex-B, not length-prefixed NALs"
+				);
+				decoded.extend(decoder.decode(&encoded.payload, encoded.timestamp, keyframe).unwrap());
+			}
+		}
+
+		assert!(!decoded.is_empty(), "decoder produced no frames");
+		for out in &decoded {
+			assert_gray(&out.surface.to_i420().unwrap(), 320, 240);
+		}
 	}
 
 	#[test]
@@ -312,7 +426,85 @@ mod tests {
 	fn videotoolbox_round_trip() {
 		let decoder = backend::open(Codec::H264, &decode_config(super::Kind::Named("videotoolbox".into())))
 			.expect("videotoolbox decoder");
-		round_trip(h264_software_encoder(), decoder, "videotoolbox");
+		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
+	}
+
+	/// Encode `count` gray frames and decode them, returning the decoded pictures.
+	/// The shared setup for the residency and re-encode tests below.
+	#[cfg(target_os = "macos")]
+	fn decode_gray(count: u64) -> Vec<Frame> {
+		let mut encoder = h264_software_encoder(gray_size());
+		let mut decoder = backend::open(Codec::H264, &decode_config(super::Kind::Named("videotoolbox".into())))
+			.expect("videotoolbox decoder");
+
+		let mut decoded = Vec::new();
+		for i in 0..count {
+			let keyframe = i == 0;
+			if keyframe {
+				encoder.keyframe();
+			}
+			for encoded in encoder.encode(&gray_frame(i)).unwrap() {
+				decoded.extend(decoder.decode(encoded.payload, encoded.timestamp, keyframe).unwrap());
+			}
+		}
+
+		assert!(!decoded.is_empty(), "decoder produced no frames");
+		decoded
+	}
+
+	/// VideoToolbox hands back its `CVPixelBuffer` rather than packing to I420 in
+	/// the output callback, which is what leaves a render or re-encode path free of
+	/// a CPU round trip. `round_trip` above only checks the pixels, so it passes
+	/// either way: this is the test that pins the frame's residency.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn videotoolbox_decode_stays_gpu_resident() {
+		for out in &decode_gray(3) {
+			assert!(
+				matches!(out.surface, Surface::PixelBuffer(_)),
+				"VideoToolbox decode downloaded to the CPU instead of keeping its surface"
+			);
+		}
+	}
+
+	/// The multi-rung transcode path stays on hardware through decode, resize, and
+	/// encode. The residency assertion catches a CPU fallback even when the pixels
+	/// and dimensions still look right.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn videotoolbox_resized_surface_reencodes_in_place() {
+		let decoded = decode_gray(3);
+		let resized: Vec<_> = decoded
+			.iter()
+			.map(|frame| frame.resize(crate::Size::new(160, 120)).unwrap())
+			.collect();
+		for frame in &resized {
+			assert_eq!(frame.size(), crate::Size::new(160, 120));
+			assert!(
+				matches!(frame.surface, Surface::PixelBuffer(_)),
+				"VideoToolbox resize downloaded to the CPU"
+			);
+		}
+
+		let encoder = Encoder::new(&EncodeConfig {
+			kind: EncodeKind::Named("videotoolbox".into()),
+			..EncodeConfig::new(160, 120, 30)
+		});
+		let Ok(mut encoder) = encoder else {
+			eprintln!("skipping: no VideoToolbox H.264 hardware encoder available");
+			return;
+		};
+
+		let mut packets = 0;
+		for (i, out) in resized.iter().enumerate() {
+			if i == 0 {
+				encoder.keyframe();
+			}
+			packets += encoder.encode(out).unwrap().len();
+		}
+		packets += encoder.finish().unwrap().len();
+
+		assert!(packets > 0, "re-encoding decoded surfaces produced no packets");
 	}
 
 	/// H.265 has no software path, so the HEVC round-trip rides VideoToolbox on
@@ -348,7 +540,275 @@ mod tests {
 			eprintln!("skipping: no Media Foundation H.264 hardware decoder available");
 			return;
 		};
-		round_trip(h264_software_encoder(), decoder, "mediafoundation");
+		round_trip(h264_software_encoder(gray_size()), decoder, "mediafoundation");
+	}
+
+	/// A distinct RGB level per frame index, so a caller holding several decoded
+	/// pictures at once can tell them apart. Spaced far enough apart that lossy
+	/// coding can't blur two of them together, which caps how long a stream this
+	/// builds.
+	#[cfg(target_os = "windows")]
+	fn level(index: u64) -> u8 {
+		u8::try_from(0x20 + index * 0x10).expect("test stream is short enough to keep its levels distinct")
+	}
+
+	/// The limited-range BT.601 luma a flat [`level`] frame decodes to.
+	#[cfg(target_os = "windows")]
+	fn expected_luma(level: u8) -> u32 {
+		16 + (219 * level as u32) / 255
+	}
+
+	/// Decode `count` frames of a `size` [`level`] stream through the Media
+	/// Foundation hardware decoder, holding every picture rather than consuming it
+	/// as it arrives. `None` when this machine has no hardware decoder.
+	#[cfg(target_os = "windows")]
+	fn decode_levels(count: u64, size: crate::Size) -> Option<(Vec<Frame>, Box<dyn backend::Backend>)> {
+		let mut encoder = h264_software_encoder(size);
+		let decoder = backend::open(
+			Codec::H264,
+			&decode_config(super::Kind::Named("mediafoundation".into())),
+		);
+		let Ok(mut decoder) = decoder else {
+			eprintln!("skipping: no Media Foundation H.264 hardware decoder available");
+			return None;
+		};
+
+		let mut decoded = Vec::new();
+		for i in 0..count {
+			let keyframe = i == 0;
+			if keyframe {
+				encoder.keyframe();
+			}
+			for encoded in encoder.encode(&flat_frame(i, level(i), size)).unwrap() {
+				decoded.extend(decoder.decode(encoded.payload, encoded.timestamp, keyframe).unwrap());
+			}
+		}
+
+		assert!(!decoded.is_empty(), "decoder produced no frames");
+		// The decoder goes back to the caller rather than being dropped here: its
+		// `ComGuard` tears Media Foundation down for the whole thread, and a test
+		// that keeps working with the frames afterwards would be doing so in a
+		// process no application resembles.
+		Some((decoded, decoder))
+	}
+
+	/// Every plane of a decoded flat frame: its average luma, and its average U and
+	/// V, which stay neutral because the source is gray. Chroma is the half that
+	/// catches a bad plane split, since the UV plane sits after the *texture's* luma
+	/// rows rather than the frame's.
+	#[cfg(target_os = "windows")]
+	fn plane_averages(frame: &Frame) -> (u32, u32, u32) {
+		let i420 = frame.surface.to_i420().unwrap();
+		let average = |plane: &[u8]| plane.iter().map(|&b| b as u32).sum::<u32>() / plane.len() as u32;
+		(average(i420.y()), average(i420.u()), average(i420.v()))
+	}
+
+	/// A decoded frame comes back as a GPU texture rather than downloaded pixels,
+	/// which is what leaves a render or re-encode path free of a CPU round trip.
+	/// `round_trip` above only checks the pixels, so it passes either way: this is
+	/// the test that pins the frame's residency.
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn mediafoundation_decode_stays_gpu_resident() {
+		let Some((decoded, _decoder)) = decode_levels(3, gray_size()) else {
+			return;
+		};
+		for out in &decoded {
+			assert!(
+				matches!(out.surface, Surface::Texture(_)),
+				"Media Foundation decode downloaded to the CPU instead of keeping its picture on the GPU"
+			);
+		}
+	}
+
+	/// Held frames keep their own pixels. The decoder decodes into a short array of
+	/// picture buffers and recycles a slice as soon as its sample is released, so
+	/// handing that slice out as the frame would let later pictures overwrite
+	/// frames a consumer is still holding: the decoder's texture has to be copied
+	/// into one of ours on the way out.
+	///
+	/// A distinct level per frame is what makes that visible; a fixed test picture
+	/// looks identical either way.
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn mediafoundation_held_frames_keep_their_pixels() {
+		// More frames than the decoder's pool has slices (8 on the hardware this
+		// was written against, one per picture), so it has to recycle the slices
+		// the earliest frames came out of.
+		let Some((decoded, _decoder)) = decode_levels(12, gray_size()) else {
+			return;
+		};
+
+		for (i, out) in decoded.iter().enumerate() {
+			let (luma, _, _) = plane_averages(out);
+			let want = expected_luma(level(i as u64));
+			// Half the gap between adjacent levels, so a frame showing a neighbour's
+			// picture fails rather than squeaking through.
+			assert!(
+				luma.abs_diff(want) <= 6,
+				"frame {i} decoded to luma {luma}, expected about {want}: the decoder recycled its picture buffer"
+			);
+		}
+	}
+
+	/// A height that isn't a whole number of macroblocks is coded padded (180 rows
+	/// become 192), and the frame has to be the picture rather than the padding.
+	///
+	/// Chroma is the assertion that bites: the interleaved UV plane starts after
+	/// the *texture's* luma rows, so reading a padded texture as if it were the
+	/// frame lands in the last luma rows and colors the picture with them.
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn mediafoundation_decode_crops_coded_padding() {
+		let size = crate::Size::new(320, 180);
+		let Some((decoded, _decoder)) = decode_levels(3, size) else {
+			return;
+		};
+
+		for (i, out) in decoded.iter().enumerate() {
+			assert_eq!(out.size(), size, "frame {i} came back at the coded size");
+			let (luma, u, v) = plane_averages(out);
+			assert!(
+				luma.abs_diff(expected_luma(level(i as u64))) <= 6,
+				"frame {i} luma {luma} is not its own picture"
+			);
+			// Gray in, so both chroma planes stay neutral.
+			assert!(
+				u.abs_diff(128) <= 4 && v.abs_diff(128) <= 4,
+				"frame {i} chroma ({u}, {v}) is not neutral: the plane split read into the padding"
+			);
+		}
+	}
+
+	/// The transcode path stays on hardware from decode through re-encode: the
+	/// hardware encoder MFT takes the decoded texture on the same Direct3D11
+	/// device, no download and no upload. The residency assertion catches a CPU
+	/// fallback even when the pixels and dimensions still look right.
+	///
+	/// Decoding what comes back is the other half, and the one that pins the blit:
+	/// the encoder reads the texture on its own timeline, so a copy that never
+	/// landed still produces packets, just of the wrong picture.
+	#[cfg(target_os = "windows")]
+	#[test]
+	fn mediafoundation_decoded_texture_reencodes_in_place() {
+		let size = gray_size();
+		let Some((decoded, _decoder)) = decode_levels(3, size) else {
+			return;
+		};
+		for out in &decoded {
+			assert!(
+				matches!(out.surface, Surface::Texture(_)),
+				"Media Foundation decode downloaded to the CPU"
+			);
+		}
+
+		let encoder = Encoder::new(&EncodeConfig {
+			kind: EncodeKind::Named("mediafoundation".into()),
+			..EncodeConfig::new(size.width, size.height, 30)
+		});
+		let Ok(mut encoder) = encoder else {
+			eprintln!("skipping: no Media Foundation H.264 hardware encoder available");
+			return;
+		};
+
+		let mut reencoded = Vec::new();
+		for (i, out) in decoded.iter().enumerate() {
+			if i == 0 {
+				encoder.keyframe();
+			}
+			reencoded.extend(encoder.encode(out).unwrap());
+		}
+		reencoded.extend(encoder.finish().unwrap());
+		assert!(
+			!reencoded.is_empty(),
+			"re-encoding decoded textures produced no packets"
+		);
+
+		// Back to pixels through the software decoder, so this leans on nothing the
+		// hardware path just did.
+		let mut decoder = backend::open(Codec::H264, &decode_config(super::Kind::Software)).expect("openh264 decoder");
+		let mut out = Vec::new();
+		for (i, encoded) in reencoded.iter().enumerate() {
+			out.extend(
+				decoder
+					.decode(encoded.payload.clone(), encoded.timestamp, i == 0)
+					.unwrap(),
+			);
+		}
+
+		// Every frame, not merely some: a hardware encoder holding its tail back is
+		// what this file's flush exists to stop, and a per-frame check alone cannot
+		// see a stream that came back one short.
+		assert_eq!(out.len(), decoded.len(), "the re-encoded stream lost frames");
+		for (i, frame) in out.iter().enumerate() {
+			assert_eq!(frame.size(), size, "re-encoded frame {i} changed size");
+			let (luma, _, _) = plane_averages(frame);
+			let want = expected_luma(level(i as u64));
+			assert!(
+				luma.abs_diff(want) <= 6,
+				"re-encoded frame {i} came back as luma {luma}, expected about {want}"
+			);
+		}
+	}
+
+	/// The multi-rung transcode path stays on hardware through decode, resize, and
+	/// encode: the Direct3D11 video processor scales the decoded texture on its own
+	/// device and the encoder MFT reads the result in place. The residency
+	/// assertion catches a CPU fallback even when the pixels and dimensions still
+	/// look right, which is what a ladder pays for once per rung.
+	#[cfg(target_os = "windows")]
+	#[test]
+	#[ignore = "explicit live-DXVA GPU probe; VideoProcessorBlt can hang on affected drivers"]
+	fn mediafoundation_resized_texture_reencodes_in_place() {
+		let target = crate::Size::new(160, 120);
+		let resize = crate::resize::Config {
+			acceleration: crate::resize::Acceleration::Gpu,
+			..Default::default()
+		};
+		let Some((decoded, _decoder)) = decode_levels(3, gray_size()) else {
+			return;
+		};
+		let Some(device) = decoded.iter().find_map(|frame| match &frame.surface {
+			Surface::Texture(texture) => Some(texture.device()),
+			_ => None,
+		}) else {
+			panic!("Media Foundation decode did not return a Direct3D11 texture");
+		};
+		if !crate::frame::d3d11::supports_nv12_render_target(device) {
+			eprintln!("skipping: driver cannot render to NV12");
+			return;
+		}
+		let resized: Vec<_> = decoded
+			.iter()
+			.map(|frame| frame.resize_with(target, &resize).unwrap())
+			.collect();
+		for frame in &resized {
+			assert_eq!(frame.size(), target);
+			assert!(
+				matches!(frame.surface, Surface::Texture(_)),
+				"Direct3D11 resize downloaded to the CPU"
+			);
+		}
+
+		let encoder = Encoder::new(&EncodeConfig {
+			kind: EncodeKind::Named("mediafoundation".into()),
+			..EncodeConfig::new(target.width, target.height, 30)
+		});
+		let Ok(mut encoder) = encoder else {
+			eprintln!("skipping: no Media Foundation H.264 hardware encoder available");
+			return;
+		};
+
+		let mut packets = 0;
+		for (i, out) in resized.iter().enumerate() {
+			if i == 0 {
+				encoder.keyframe();
+			}
+			packets += encoder.encode(out).unwrap().len();
+		}
+		packets += encoder.finish().unwrap().len();
+
+		assert!(packets > 0, "re-encoding resized textures produced no packets");
 	}
 
 	/// H.265 has no software encoder or decoder, so the HEVC round-trip rides the

@@ -1,10 +1,15 @@
-use std::{ffi::c_char, future::Future, pin::Pin, task::Poll};
+use std::{
+	ffi::c_char,
+	future::Future,
+	pin::Pin,
+	task::{Poll, ready},
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ffi::OnStatus;
 use crate::{
 	Error, Id, NonZeroSlab, State, moq_audio_config, moq_datagram, moq_frame, moq_json_value, moq_section, moq_string,
-	moq_video_config,
+	moq_video_config, moq_video_properties,
 };
 
 struct ConsumeCatalog {
@@ -213,6 +218,38 @@ impl Consume {
 				.as_ref()
 				.map(|height| height as *const u32)
 				.unwrap_or(std::ptr::null()),
+			container: crate::api::borrow_container(&config.container),
+		};
+
+		Ok(())
+	}
+
+	/// Return whether the publisher recommends temporarily avoiding a video rendition.
+	pub fn video_stalled(&self, catalog: Id, index: usize) -> Result<bool, Error> {
+		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
+		let (_, config) = consume
+			.catalog
+			.video
+			.renditions
+			.iter()
+			.nth(index)
+			.ok_or(Error::NoIndex)?;
+		Ok(config.stalled.unwrap_or(false))
+	}
+
+	/// Fill `dst` with the properties shared by every video rendition.
+	pub fn video_properties(&self, catalog: Id, dst: &mut moq_video_properties) -> Result<(), Error> {
+		let consume = self.catalog.get(catalog).ok_or(Error::CatalogNotFound)?;
+		let display = consume.catalog.video.display.as_ref();
+
+		*dst = moq_video_properties {
+			display_width: display.map_or(0, |display| display.width),
+			display_height: display.map_or(0, |display| display.height),
+			has_display: display.is_some(),
+			rotation: consume.catalog.video.rotation.unwrap_or_default(),
+			has_rotation: consume.catalog.video.rotation.is_some(),
+			flip: consume.catalog.video.flip.unwrap_or_default(),
+			has_flip: consume.catalog.video.flip.is_some(),
 		};
 
 		Ok(())
@@ -243,6 +280,7 @@ impl Consume {
 			description_len: config.description.as_ref().map(|desc| desc.len()).unwrap_or(0),
 			sample_rate: config.sample_rate,
 			channel_count: config.channel_count,
+			container: crate::api::borrow_container(&config.container),
 		};
 
 		Ok(())
@@ -548,11 +586,9 @@ impl Consume {
 					if Self::poll_raw_control(&mut close, &mut updates, &mut track, waiter) {
 						return Poll::Ready(Ok(RawStep::Stop));
 					}
-					match track.poll_next_group(waiter) {
-						Poll::Ready(Ok(Some(group))) => Poll::Ready(Ok(RawStep::Item(group))),
-						Poll::Ready(Ok(None)) => Poll::Ready(Ok(RawStep::End)),
-						Poll::Ready(Err(err)) => Poll::Ready(Err(err.into())),
-						Poll::Pending => Poll::Pending,
+					match ready!(track.poll_next_group(waiter))? {
+						Some(group) => Poll::Ready(Ok(RawStep::Item(group))),
+						None => Poll::Ready(Ok(RawStep::End)),
 					}
 				})
 				.await?
@@ -567,11 +603,9 @@ impl Consume {
 					if Self::poll_raw_control(&mut close, &mut updates, &mut track, waiter) {
 						return Poll::Ready(Ok(RawStep::Stop));
 					}
-					match group.poll_read_frame(waiter) {
-						Poll::Ready(Ok(Some(frame))) => Poll::Ready(Ok(RawStep::Item(frame))),
-						Poll::Ready(Ok(None)) => Poll::Ready(Ok(RawStep::End)),
-						Poll::Ready(Err(err)) => Poll::Ready(Err(err.into())),
-						Poll::Pending => Poll::Pending,
+					match ready!(group.poll_read_frame(waiter))? {
+						Some(frame) => Poll::Ready(Ok(RawStep::Item(frame))),
+						None => Poll::Ready(Ok(RawStep::End)),
 					}
 				})
 				.await?

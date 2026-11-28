@@ -1,8 +1,9 @@
 //! Legacy broadcast audio (MP2, AC-3, E-AC-3) carried verbatim.
 //!
 //! These codecs share one model: every frame is whole and self-describing
-//! (framing header included), published as one hang frame in its own group,
-//! never decoded. Verbatim is byte-exact for complete, well-formed frames;
+//! (framing header included), never decoded. [`decode`](Import::decode) marks only the first frame of
+//! each group a keyframe (the rest extend it); the caller bounds groups via [`cut`](Import::cut) /
+//! [`seek`](Import::seek). Verbatim is byte-exact for complete, well-formed frames;
 //! malformed or out-of-scope input is rejected, never mis-described. Each
 //! codec contributes only a header parser and a [`Descriptor`]; this module
 //! owns the track lifecycle.
@@ -97,6 +98,9 @@ pub(crate) struct Descriptor {
 	pub codec: hang::catalog::AudioCodec,
 	/// Bytes needed to attempt a header parse.
 	pub min_header_len: usize,
+	/// First byte of the frame sync word, so a demuxer that lost sync can scan for the
+	/// next candidate instead of parsing at every offset.
+	pub sync_byte: u8,
 	/// Parse one frame header at the start of the slice.
 	pub parse: fn(&[u8]) -> Result<Header>,
 }
@@ -106,6 +110,7 @@ pub(crate) struct Descriptor {
 pub(crate) struct Config {
 	pub sample_rate: u32,
 	pub channel_count: u32,
+	pub container: hang::catalog::Container,
 }
 
 /// Legacy audio importer.
@@ -119,18 +124,18 @@ pub(crate) struct Import<E: CatalogExt = ()> {
 }
 
 impl<E: CatalogExt> Import<E> {
-	/// Publish on an existing track, reserving the rendition from `reserved`. Mint the
-	/// track at the descriptor's suffix with [`hang::container::track_info`] (e.g. via
-	/// [`crate::import::unique_track`]).
+	/// Publish on an existing track, reserving the rendition from `reserved`. Mint the track at
+	/// the descriptor's suffix with the catalog's
+	/// [`track_info`](crate::catalog::Producer::track_info).
 	pub fn new(
 		descriptor: &'static Descriptor,
 		track: moq_net::track::Producer,
 		reserved: crate::catalog::Reserved<E>,
 		config: Config,
-	) -> Self {
+	) -> crate::Result<Self> {
 		let mut audio_config =
 			hang::catalog::AudioConfig::new(descriptor.codec.clone(), config.sample_rate, config.channel_count);
-		audio_config.container = hang::catalog::Container::Legacy;
+		audio_config.container = config.container.clone();
 		// description stays None: legacy frames are self-describing and no in-repo
 		// consumer needs out-of-band config (TS export self-describes; WebCodecs
 		// cannot decode these codecs). Fill it only if a real consumer ever needs it.
@@ -138,16 +143,20 @@ impl<E: CatalogExt> Import<E> {
 		tracing::debug!(name = ?track.name(), config = ?audio_config, "starting track");
 
 		// Advertise this rendition's timeline before publishing (the generic set() no longer does).
-		audio_config.timeline = Some(reserved.producer().timeline(track.name()).section());
-		let mut rendition = reserved.audio(track.name());
+		audio_config.timeline = Some(reserved.producer().timeline(track.name())?.section());
+		let wire = crate::catalog::hang::Container::try_from(&audio_config.container)?;
+		let name = track.name().to_string();
+		// Build the writer before advertising the rendition: it is fallible (its timeline track can
+		// collide), and a rendition published for a track we then fail to produce would be
+		// advertised to consumers but never served.
+		let media = reserved.producer().media_producer(track, wire)?;
+		let mut rendition = reserved.audio(name);
 		rendition.set(audio_config);
 
-		Self {
-			track: reserved
-				.producer()
-				.media_producer(track, crate::catalog::hang::Container::Legacy),
+		Ok(Self {
+			track: media,
 			rendition,
-		}
+		})
 	}
 
 	/// The MoQ track name.
@@ -157,45 +166,64 @@ impl<E: CatalogExt> Import<E> {
 
 	/// Finish the track, flushing the current group.
 	pub fn finish(&mut self) -> crate::Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.finish()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Abort the track with `err` instead of finishing it cleanly, so subscribers
-	/// see the real cause rather than [`moq_net::Error::Dropped`].
-	pub fn abort(&mut self, err: moq_net::Error) {
+	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
+	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
 	}
 
+	/// Publish what the track measured (bitrate, jitter) into the catalog rendition, filling only
+	/// the fields its config didn't supply.
+	fn estimate(&mut self) {
+		self.rendition.estimate(self.track.estimate());
+	}
+
 	/// Cut the current group at `end` without finishing the track.
-	#[allow(dead_code)]
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
-		self.rendition.record_group_end(end);
 		self.track.cut(end)?;
+		self.estimate();
+		Ok(())
+	}
+
+	/// Mark a break in the timeline by publishing an empty group. To bound the closing
+	/// group's final frame first, [`cut(end)`](Self::cut) before this. See
+	/// [`Producer::discontinuity`](crate::container::Producer::discontinuity).
+	pub fn discontinuity(&mut self) -> crate::Result<()> {
+		self.track.discontinuity()?;
+		self.estimate();
 		Ok(())
 	}
 
 	/// Close the current group and open the next one at `sequence`.
 	pub fn seek(&mut self, sequence: u64) -> crate::Result<()> {
-		self.rendition.record_group_end(None);
 		self.track.seek(sequence)?;
+		self.estimate();
 		Ok(())
 	}
 
-	/// Publish one whole frame as a hang frame in its own group.
+	/// Publish one whole frame, stamping `pts` or a wall clock when absent.
+	///
+	/// Legacy frames are self-describing and independently decodable, so the frame is marked a
+	/// keyframe only when it starts a group (see
+	/// [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it extends
+	/// the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<Timestamp>) -> crate::Result<()> {
 		let timestamp = self.rendition.timestamp(pts)?;
-		self.rendition.record_group_end(Some(timestamp));
-		let bytes = frame.as_ref().len();
+		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts
+		// instead of opening one group (one QUIC stream) per packet.
+		let keyframe = self.track.needs_keyframe();
 		self.track.write(Frame {
 			timestamp,
 			duration: None,
 			payload: frame.into_bytes(),
-			keyframe: true,
+			keyframe,
 		})?;
-		self.track.cut(None)?;
-		self.rendition.record_frame(timestamp, bytes);
+		self.estimate();
 		Ok(())
 	}
 }

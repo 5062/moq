@@ -22,7 +22,7 @@
 //!      each plane pitched, which works for any (even) width.
 //!
 //! The session's input format is NV12 (NVENC's native layout). A CPU I420 frame
-//! is interleaved into an NVENC input buffer; a CUDA frame ([`Frame::Cuda`],
+//! is interleaved into an NVENC input buffer; a CUDA frame ([`Surface::Cuda`],
 //! NVDEC output, already NV12) is registered as an external resource and encoded
 //! in place, so the NVDEC -> NVENC transcode path never touches the CPU.
 
@@ -30,19 +30,17 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cudarc::driver::CudaContext;
-// The CUDA zero-copy input path only exists when NVDEC (its producer) is on.
-#[cfg(feature = "nvdec")]
-use moq_nvenc::sys::nvEncodeAPI::NV_ENC_INPUT_RESOURCE_TYPE;
 use moq_nvenc::sys::nvEncodeAPI::{
-	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_PARAMS_RC_MODE,
-	NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO,
+	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE,
+	NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO, NV_ENC_VUI_COLOR_PRIMARIES,
+	NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
 };
 use moq_nvenc::{Encoder, EncoderInitParams, Session};
 
 use super::super::encoder::{Codec, Config};
-use super::Backend;
-use crate::Error;
-use crate::frame::{Frame, interleave_uv};
+use super::{Backend, Encoded};
+use crate::frame::{Surface, interleave_uv};
+use crate::{Color, Error, Frame};
 
 pub(crate) const NAME: &str = "nvenc";
 
@@ -99,7 +97,20 @@ impl Nvenc {
 		cfg.gopLength = config.gop;
 		cfg.frameIntervalP = 1; // no B-frames
 		cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-		cfg.rcParams.averageBitRate = config.resolved_bitrate().min(u32::MAX as u64) as u32;
+		let bitrate = config.resolved_bitrate().min(u32::MAX as u64) as u32;
+		cfg.rcParams.averageBitRate = bitrate;
+		// A single-frame VBV, NVIDIA's own low-latency recipe. The preset's default
+		// buffer is about a second of bitrate, and CBR spends it on every IDR: a
+		// 720p keyframe came out at 20+ frames' worth of bits (see
+		// `nvenc_h264_idr_burst_is_bounded`), which the wire, the decoder, and a
+		// one-frame jitter buffer all pay for once per GOP as a visible hitch. With
+		// the buffer sized to one frame the IDR is capped near
+		// `lowDelayKeyFrameScale` (2x) P-frame bits, and P-frames get the bits the
+		// keyframe no longer hoards. `reconfigure` keeps the buffer at one frame
+		// when the bitrate moves.
+		let vbv = bitrate / config.framerate.max(1);
+		cfg.rcParams.vbvBufferSize = vbv;
+		cfg.rcParams.vbvInitialDelay = vbv;
 
 		// Two codec-specific knobs the importer relies on, verified on hardware:
 		//   - repeatSPSPPS: emit the parameter sets in-band ahead of *every* IDR,
@@ -109,18 +120,57 @@ impl Nvenc {
 		//     undecodable for late joiners.
 		//   - idrPeriod == gopLength: make every periodic I-frame an IDR (a clean
 		//     random-access point), so each GOP boundary is joinable.
-		//
+
+		// State the color space in the SPS so a decoder doesn't fall back to
+		// guessing it from the frame height. BT.601 goes out as SMPTE 170M primaries
+		// and matrix (code point 6) with the BT.709 transfer curve (1): the two
+		// curves are defined identically, and 1 is the only one CoreVideo and Media
+		// Foundation can name, so every backend emits the same triple.
+		let color = config.resolved_color();
+		let (primaries, transfer, matrix) = match color {
+			Color::Bt601Limited | Color::Bt601Full => (
+				NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_SMPTE170M,
+				NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
+				NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M,
+			),
+			Color::Bt709Limited | Color::Bt709Full => (
+				NV_ENC_VUI_COLOR_PRIMARIES::NV_ENC_VUI_COLOR_PRIMARIES_BT709,
+				NV_ENC_VUI_TRANSFER_CHARACTERISTIC::NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
+				NV_ENC_VUI_MATRIX_COEFFS::NV_ENC_VUI_MATRIX_COEFFS_BT709,
+			),
+		};
+
 		// SAFETY: the preset config's codec union was initialized by
 		// `get_preset_config` for `codec_guid`, so we write the matching arm.
 		unsafe {
+			// The two codecs' VUI structs are distinct types with identical fields,
+			// so the assignments are written per-arm rather than shared.
 			match config.codec {
 				Codec::H264 => {
 					cfg.encodeCodecConfig.h264Config.set_repeatSPSPPS(1);
 					cfg.encodeCodecConfig.h264Config.idrPeriod = config.gop;
+
+					let vui = &mut cfg.encodeCodecConfig.h264Config.h264VUIParameters;
+					vui.videoSignalTypePresentFlag = 1;
+					vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+					vui.videoFullRangeFlag = u32::from(!color.limited());
+					vui.colourDescriptionPresentFlag = 1;
+					vui.colourPrimaries = primaries;
+					vui.transferCharacteristics = transfer;
+					vui.colourMatrix = matrix;
 				}
 				Codec::H265 => {
 					cfg.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
 					cfg.encodeCodecConfig.hevcConfig.idrPeriod = config.gop;
+
+					let vui = &mut cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters;
+					vui.videoSignalTypePresentFlag = 1;
+					vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT::NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+					vui.videoFullRangeFlag = u32::from(!color.limited());
+					vui.colourDescriptionPresentFlag = 1;
+					vui.colourPrimaries = primaries;
+					vui.transferCharacteristics = transfer;
+					vui.colourMatrix = matrix;
 				}
 			}
 		}
@@ -157,7 +207,7 @@ impl Nvenc {
 }
 
 impl Backend for Nvenc {
-	fn encode(&mut self, frame: &Frame, keyframe: bool) -> Result<Vec<Bytes>, Error> {
+	fn encode(&mut self, frame: &Frame, keyframe: bool) -> Result<Vec<Encoded>, Error> {
 		let mut output = self
 			.session
 			.create_output_bitstream()
@@ -174,12 +224,11 @@ impl Backend for Nvenc {
 		// resource / input buffer): the synchronous bitstream lock is what
 		// guarantees NVENC is done reading the input, so releasing the input
 		// first would race the encoder.
-		let data = match frame {
+		let data = match &frame.surface {
 			// A CUDA frame is already NV12 in device memory (NVDEC output):
 			// register its buffer as an external NVENC resource and encode in
 			// place, no CPU round trip and no GPU copy.
-			#[cfg(feature = "nvdec")]
-			Frame::Cuda(cuda) => {
+			Surface::Cuda(cuda) => {
 				// Registration keeps a raw pointer into the frame; the frame
 				// (borrowed) outlives the registration.
 				let mut resource = self
@@ -236,14 +285,20 @@ impl Backend for Nvenc {
 			}
 		};
 
+		// The bitstream lock above is synchronous, so this is that frame's output.
 		Ok(if data.is_empty() {
 			Vec::new()
 		} else {
-			vec![Bytes::from(data)]
+			vec![Encoded::new(Bytes::from(data), frame.timestamp)]
 		})
 	}
 
-	fn finish(&mut self) -> Result<Vec<Bytes>, Error> {
+	fn flush(&mut self) -> Result<Vec<Encoded>, Error> {
+		// Each encode locks its own output synchronously, so nothing is buffered.
+		Ok(Vec::new())
+	}
+
+	fn finish(&mut self) -> Result<Vec<Encoded>, Error> {
 		// Each encode locks its own output synchronously, so nothing is buffered.
 		Ok(Vec::new())
 	}
@@ -315,6 +370,12 @@ mod tests {
 		vec![0x80u8; width as usize * height as usize * 4]
 	}
 
+	/// Wrap a 320x240 gray RGBA buffer as the `index`th frame of a 30fps stream.
+	fn gray_frame(rgba: &[u8], index: u64) -> crate::Frame {
+		let surface = crate::Surface::rgba(rgba, crate::Size::new(320, 240)).unwrap();
+		crate::Frame::new(surface, moq_net::Timestamp::from_micros(index * 33_333).unwrap())
+	}
+
 	/// H.264 NAL unit types in an Annex-B buffer, found via 3-byte start codes (a
 	/// 4-byte `00 00 00 01` code contains `00 00 01` too, so this catches both).
 	fn h264_nal_types(annexb: &[u8]) -> Vec<u8> {
@@ -372,11 +433,11 @@ mod tests {
 		let mut first = Vec::new();
 		let mut forced = Vec::new();
 		for i in 0..10u32 {
-			let keyframe = i == 0 || i == 5;
-			let packets = encoder
-				.encode_rgba(&frame, crate::Size::new(320, 240), keyframe)
-				.unwrap();
-			let joined: Vec<u8> = packets.iter().flatten().copied().collect();
+			if i == 0 || i == 5 {
+				encoder.keyframe();
+			}
+			let encoded = encoder.encode(&gray_frame(&frame, i.into())).unwrap();
+			let joined: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
 			if i == 0 {
 				first = joined;
 			} else if i == 5 {
@@ -419,11 +480,11 @@ mod tests {
 		let mut first = Vec::new();
 		let mut forced = Vec::new();
 		for i in 0..10u32 {
-			let keyframe = i == 0 || i == 5;
-			let packets = encoder
-				.encode_rgba(&frame, crate::Size::new(320, 240), keyframe)
-				.unwrap();
-			let joined: Vec<u8> = packets.iter().flatten().copied().collect();
+			if i == 0 || i == 5 {
+				encoder.keyframe();
+			}
+			let encoded = encoder.encode(&gray_frame(&frame, i.into())).unwrap();
+			let joined: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
 			if i == 0 {
 				first = joined;
 			} else if i == 5 {
@@ -466,8 +527,8 @@ mod tests {
 		// Never force a keyframe (only frame 0 would be); the backend must insert
 		// IDRs at frames 3 and 6 on its own.
 		for i in 0..7u32 {
-			let packets = encoder.encode_rgba(&frame, crate::Size::new(320, 240), false).unwrap();
-			let joined: Vec<u8> = packets.iter().flatten().copied().collect();
+			let encoded = encoder.encode(&gray_frame(&frame, i.into())).unwrap();
+			let joined: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
 			let types = h264_nal_types(&joined);
 			if types.contains(&5) {
 				assert!(types.contains(&7), "periodic IDR at frame {i} missing SPS: {types:?}");
@@ -528,10 +589,14 @@ mod tests {
 		// decoder latency or frame reordering.
 		let mut decoded = None;
 		for i in 0..10u64 {
-			let timestamp = moq_net::Timestamp::from_micros(i * 33_333).unwrap();
-			for packet in encoder.encode_rgba(&rgba, crate::Size::new(w, h), i == 0).unwrap() {
-				for out in decoder.decode(packet, timestamp, i == 0).unwrap() {
-					decoded = Some(out.frame.to_i420().unwrap().into_owned());
+			if i == 0 {
+				encoder.keyframe();
+			}
+			let surface = crate::Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
+			let frame = crate::Frame::new(surface, moq_net::Timestamp::from_micros(i * 33_333).unwrap());
+			for encoded in encoder.encode(&frame).unwrap() {
+				for out in decoder.decode(encoded.payload, encoded.timestamp, i == 0).unwrap() {
+					decoded = Some(out.surface.to_i420().unwrap().into_owned());
 				}
 			}
 		}
@@ -544,5 +609,80 @@ mod tests {
 		assert!(mae(decoded.y(), expected.y()) < 8, "Y plane corrupt (pitch?)");
 		assert!(mae(decoded.u(), expected.u()) < 8, "U plane corrupt (pitch?)");
 		assert!(mae(decoded.v(), expected.v()) < 8, "V plane corrupt (pitch?)");
+	}
+
+	/// A detailed pattern translated by `shift` pixels, so P-frames are cheap
+	/// (pure motion) while an I-frame has to code every texel from scratch: the
+	/// IDR-versus-P size ratio this produces is the one a real camera sees.
+	fn textured_rgba(width: u32, height: u32, shift: usize) -> Vec<u8> {
+		let (w, h) = (width as usize, height as usize);
+		let mut buf = vec![0u8; w * h * 4];
+		for y in 0..h {
+			for x in 0..w {
+				let (sx, i) = (x + shift, (y * w + x) * 4);
+				buf[i] = ((sx * 7) ^ (y * 13)) as u8;
+				buf[i + 1] = ((sx / 3) ^ (y * 5)) as u8;
+				buf[i + 2] = ((sx * 3 + y * 11) % 251) as u8;
+				buf[i + 3] = 255;
+			}
+		}
+		buf
+	}
+
+	/// Encode `frames` of scrolling texture at 720p30 / 4 Mbit/s with a 30-frame
+	/// GOP and return the periodic IDR sizes with the mean P-frame size, so a
+	/// rate-control change can be judged by the burst it puts on the wire.
+	fn idr_burst(frames: u64) -> Option<(Vec<usize>, usize)> {
+		if !driver_libs_present() {
+			return None;
+		}
+		let (w, h) = (1280u32, 720u32);
+		let mut config = crate::encode::Config::new(w, h, 30);
+		config.kind = crate::encode::Kind::Named(NAME.into());
+		config.bitrate = Some(4_000_000);
+		config.gop = 30;
+		let mut encoder = crate::encode::Encoder::new(&config).ok()?;
+
+		let mut idrs = Vec::new();
+		let (mut p_total, mut p_count) = (0usize, 0usize);
+		for i in 0..frames {
+			let rgba = textured_rgba(w, h, (i * 4) as usize);
+			let surface = crate::Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
+			let frame = crate::Frame::new(surface, moq_net::Timestamp::from_micros(i * 33_333).unwrap());
+			for encoded in encoder.encode(&frame).unwrap() {
+				// Skip the first GOP: rate control is still converging there.
+				if i < 30 {
+					continue;
+				}
+				if h264_nal_types(&encoded.payload).contains(&5) {
+					idrs.push(encoded.payload.len());
+				} else {
+					p_total += encoded.payload.len();
+					p_count += 1;
+				}
+			}
+		}
+		Some((idrs, p_total / p_count.max(1)))
+	}
+
+	/// The single-frame VBV keeps a periodic IDR to a small multiple of a
+	/// P-frame. Without it the same stream produced 300+ KB keyframes against
+	/// 5 KB P-frames (a 60x burst); with it the ratio sits around 3-4x, so the
+	/// bounds here are loose enough not to flake on rate-control noise and still
+	/// an order of magnitude below the preset default. The absolute cap is what
+	/// a subscriber's one-frame jitter buffer has to absorb at the configured
+	/// 4 Mbit/s / 30 fps.
+	#[test]
+	fn nvenc_h264_idr_burst_is_bounded() {
+		let Some((idrs, p_mean)) = idr_burst(120) else { return };
+		assert_eq!(idrs.len(), 3, "expected one IDR per 30-frame GOP after the first");
+		let frame_budget = 4_000_000 / 8 / 30;
+		for idr in &idrs {
+			assert!(
+				*idr < 8 * p_mean,
+				"IDR {idr} bytes is more than 8x the mean P-frame ({p_mean})"
+			);
+			assert!(*idr < 5 * frame_budget, "IDR {idr} bytes exceeds 5 frames of bitrate");
+		}
 	}
 }

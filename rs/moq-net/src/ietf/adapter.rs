@@ -1,6 +1,6 @@
 use std::{
 	collections::{HashMap, VecDeque},
-	sync::{Arc, Mutex},
+	sync::{Arc, Mutex, Weak},
 	task::Poll,
 };
 
@@ -115,14 +115,20 @@ pub struct VirtualRecvStream {
 	buffer: Bytes,
 	rx: Queue<Bytes>,
 	closed: bool,
+	shared: Weak<Shared>,
+	/// The request this stream serves, known up front when the peer opened it and
+	/// filled in by the first write when we did.
+	request_id: Arc<Mutex<Option<RequestId>>>,
 }
 
 impl VirtualRecvStream {
-	fn new(initial: Bytes, rx: Queue<Bytes>) -> Self {
+	fn new(initial: Bytes, rx: Queue<Bytes>, shared: Arc<Shared>, request_id: Arc<Mutex<Option<RequestId>>>) -> Self {
 		Self {
 			buffer: initial,
 			rx,
 			closed: false,
+			shared: Arc::downgrade(&shared),
+			request_id,
 		}
 	}
 
@@ -206,6 +212,14 @@ impl Drop for VirtualRecvStream {
 		// The reader is gone: close the queue so routed follow-ups are discarded
 		// instead of buffering forever while the map entry lingers.
 		self.rx.close();
+
+		// Release the routing entries too, so a request torn down locally gives its
+		// namespace back and the same one can be advertised again.
+		if let Some(request_id) = *self.request_id.lock().unwrap()
+			&& let Some(shared) = self.shared.upgrade()
+		{
+			shared.forget(request_id);
+		}
 	}
 }
 
@@ -227,6 +241,9 @@ struct OutgoingRegistration {
 	shared: Arc<Shared>,
 	version: Version,
 	buf: BytesMut,
+	/// Shared with the matching [`VirtualRecvStream`] so it can release this request's
+	/// routing entries once the reader is dropped.
+	request_id: Arc<Mutex<Option<RequestId>>>,
 }
 
 impl OutgoingRegistration {
@@ -258,11 +275,7 @@ impl OutgoingRegistration {
 				let _ = u64::decode(&mut cursor, self.version);
 			}
 			if let Ok(ns) = crate::ietf::namespace::decode_namespace(&mut cursor, self.version) {
-				self.shared
-					.namespaces
-					.lock()
-					.unwrap()
-					.insert(ns.into_owned(), request_id);
+				self.shared.namespaces.register(Direction::Outgoing, ns, request_id);
 			}
 		}
 
@@ -270,7 +283,16 @@ impl OutgoingRegistration {
 	}
 
 	fn register(self, request_id: RequestId) {
-		self.shared.streams.lock().unwrap().insert(request_id, self.follow_tx);
+		// Serialize publication with receive-half cleanup, including a drop before
+		// the first write supplied the request id.
+		let mut registered = self.request_id.lock().unwrap();
+		*registered = Some(request_id);
+		let closed = self.follow_tx.0.0.lock().closed;
+		if closed {
+			self.shared.forget(request_id);
+		} else {
+			self.shared.streams.lock().unwrap().insert(request_id, self.follow_tx);
+		}
 	}
 }
 
@@ -481,6 +503,137 @@ impl<S: web_transport_trait::Session> web_transport_trait::RecvStream for Adapte
 
 // === Control Stream Adapter ===
 
+/// Which side of the session advertised a namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+	/// We advertised it to the peer, on a stream from `open_bi`.
+	Outgoing,
+	/// The peer advertised it to us, on a stream handed to `accept_bi`.
+	Incoming,
+}
+
+/// Namespace → request_id reverse lookup for the v14/v15 messages that name a
+/// namespace instead of a request id.
+///
+/// Direction is part of the key because a cluster mesh has both endpoints
+/// advertising the same namespace to each other. One map would let the second
+/// advertisement overwrite the first, and a terminal message would then tear
+/// down the stream travelling the other way while its real target stayed open.
+#[derive(Default)]
+struct Namespaces {
+	state: Mutex<NamespacesState>,
+}
+
+#[derive(Default)]
+struct NamespacesState {
+	outgoing: HashMap<PathOwned, NamespaceRequests>,
+	incoming: HashMap<PathOwned, NamespaceRequests>,
+
+	/// request_id → the namespace that request advertised, one entry per request
+	/// including queued duplicates, so [`Namespaces::forget`] removes only that
+	/// request from its namespace. The two directions share this map because
+	/// moq-transport gives each peer its own request id space.
+	by_request: HashMap<RequestId, NamespaceRegistration>,
+}
+
+struct NamespaceRequests {
+	first: RequestId,
+	last: RequestId,
+}
+
+struct NamespaceRegistration {
+	direction: Direction,
+	namespace: PathOwned,
+	previous: Option<RequestId>,
+	next: Option<RequestId>,
+}
+
+impl NamespacesState {
+	fn map(&mut self, direction: Direction) -> &mut HashMap<PathOwned, NamespaceRequests> {
+		match direction {
+			Direction::Outgoing => &mut self.outgoing,
+			Direction::Incoming => &mut self.incoming,
+		}
+	}
+}
+
+impl Namespaces {
+	/// Record a request's namespace, leaving a live advertisement of the same name alone.
+	///
+	/// The first request in a direction owns the name until it ends. A peer that
+	/// advertises the same namespace twice would otherwise move the name onto the second
+	/// request, and the withdrawal it eventually names would close that one while the
+	/// first stayed open, advertised for the life of the session.
+	fn register(&self, direction: Direction, namespace: PathOwned, request_id: RequestId) {
+		let mut state = self.state.lock().unwrap();
+		if state.by_request.contains_key(&request_id) {
+			return;
+		}
+		let previous = match state.map(direction).entry(namespace.clone()) {
+			std::collections::hash_map::Entry::Occupied(mut entry) => {
+				Some(std::mem::replace(&mut entry.get_mut().last, request_id))
+			}
+			std::collections::hash_map::Entry::Vacant(entry) => {
+				entry.insert(NamespaceRequests {
+					first: request_id,
+					last: request_id,
+				});
+				None
+			}
+		};
+		if let Some(previous) = previous {
+			state.by_request.get_mut(&previous).unwrap().next = Some(request_id);
+		}
+		state.by_request.insert(
+			request_id,
+			NamespaceRegistration {
+				direction,
+				namespace,
+				previous,
+				next: None,
+			},
+		);
+	}
+
+	fn get(&self, direction: Direction, namespace: &PathOwned) -> Option<RequestId> {
+		self.state
+			.lock()
+			.unwrap()
+			.map(direction)
+			.get(namespace)
+			.map(|requests| requests.first)
+	}
+
+	/// Release whatever a finished request holds, so its namespace can be advertised again.
+	fn forget(&self, request_id: RequestId) {
+		let mut state = self.state.lock().unwrap();
+		let Some(registration) = state.by_request.remove(&request_id) else {
+			return;
+		};
+
+		// Link around the removed request without scanning a burst of duplicates.
+		if let Some(previous) = registration.previous {
+			state.by_request.get_mut(&previous).unwrap().next = registration.next;
+		}
+		if let Some(next) = registration.next {
+			state.by_request.get_mut(&next).unwrap().previous = registration.previous;
+		}
+		let map = state.map(registration.direction);
+		if registration.previous.is_none() && registration.next.is_none() {
+			map.remove(&registration.namespace);
+		} else {
+			let requests = map.get_mut(&registration.namespace).unwrap();
+			if requests.first == request_id {
+				requests.first = registration.next.unwrap();
+			}
+			if requests.last == request_id {
+				requests.last = registration.previous.unwrap();
+			}
+		}
+	}
+}
+
+#[derive(Default)]
 struct Shared {
 	/// New virtual streams for accept_bi; any caller can pop directly.
 	incoming: Queue<(VirtualSendStream, VirtualRecvStream)>,
@@ -494,7 +647,67 @@ struct Shared {
 	streams: Mutex<HashMap<RequestId, QueueWriter<Bytes>>>,
 
 	/// Namespace → request_id reverse lookup (for v14/v15 namespace-keyed messages).
-	namespaces: Mutex<HashMap<PathOwned, RequestId>>,
+	namespaces: Namespaces,
+}
+
+impl Shared {
+	/// Mint the local half of a request we're about to send. Registration waits
+	/// until the first write reveals the request_id.
+	fn open_outgoing(self: &Arc<Self>, version: Version) -> (VirtualSendStream, VirtualRecvStream) {
+		let follow = Queue::new();
+		let request_id = Arc::new(Mutex::new(None));
+		let recv = VirtualRecvStream::new(Bytes::new(), follow.clone(), Arc::clone(self), Arc::clone(&request_id));
+		let send = VirtualSendStream::with_registration(
+			self.control.clone(),
+			OutgoingRegistration {
+				follow_tx: follow.writer(),
+				shared: Arc::clone(self),
+				version,
+				buf: BytesMut::new(),
+				request_id,
+			},
+		);
+		(send, recv)
+	}
+
+	/// Register the peer's new request and queue its stream for accept_bi.
+	fn open_incoming(self: &Arc<Self>, request_id: RequestId, raw: Bytes) -> Result<(), Error> {
+		let follow = Queue::new();
+		let recv = VirtualRecvStream::new(
+			raw,
+			follow.clone(),
+			Arc::clone(self),
+			Arc::new(Mutex::new(Some(request_id))),
+		);
+		let send = VirtualSendStream::new(self.control.clone());
+		self.streams.lock().unwrap().insert(request_id, follow.writer());
+		if !self.incoming.push((send, recv)) {
+			return Err(Error::Closed);
+		}
+		Ok(())
+	}
+
+	/// Deliver a message to an open virtual stream, dropping it if the stream is gone.
+	fn push(&self, request_id: RequestId, raw: Bytes) {
+		if let Some(tx) = self.streams.lock().unwrap().get(&request_id) {
+			tx.push(raw);
+		}
+	}
+
+	/// Deliver a final message and FIN the stream: the removed writer drops after it.
+	fn close(&self, request_id: RequestId, raw: Bytes) {
+		let tx = self.streams.lock().unwrap().remove(&request_id);
+		self.namespaces.forget(request_id);
+		if let Some(tx) = tx {
+			tx.push(raw);
+		}
+	}
+
+	/// Drop every routing entry a request owns, whether or not its stream is still around.
+	fn forget(&self, request_id: RequestId) {
+		self.streams.lock().unwrap().remove(&request_id);
+		self.namespaces.forget(request_id);
+	}
 }
 
 #[derive(Clone)]
@@ -509,12 +722,7 @@ impl<S: web_transport_trait::Session> ControlStreamAdapter<S> {
 	pub fn new(inner: S, control: Control, version: Version) -> Self {
 		Self {
 			inner,
-			shared: Arc::new(Shared {
-				incoming: Queue::new(),
-				control: Queue::new(),
-				streams: Mutex::new(HashMap::new()),
-				namespaces: Mutex::new(HashMap::new()),
-			}),
+			shared: Arc::new(Shared::default()),
 			control,
 			version,
 		}
@@ -584,241 +792,225 @@ impl<S: web_transport_trait::Session> ControlStreamAdapter<S> {
 			let raw = encode_raw(type_id, size, &body, self.version);
 
 			// Classify and route
-			let route = self.classify(type_id, &body)?;
-
-			match route {
-				Route::NewRequest(request_id) => {
-					let follow = Queue::new();
-					let recv = VirtualRecvStream::new(raw, follow.clone());
-					let send = VirtualSendStream::new(self.shared.control.clone());
-					self.shared.streams.lock().unwrap().insert(request_id, follow.writer());
-					if !self.shared.incoming.push((send, recv)) {
-						return Err(Error::Closed);
-					}
-				}
-				Route::Response(request_id) => {
-					if let Some(tx) = self.shared.streams.lock().unwrap().get(&request_id) {
-						tx.push(raw);
-					}
-				}
-				Route::FollowUp(request_id) => {
-					if let Some(tx) = self.shared.streams.lock().unwrap().get(&request_id) {
-						tx.push(raw);
-					}
-				}
-				Route::CloseStream(request_id) => {
-					// The removed writer drops after the final message, FINing the stream.
-					if let Some(tx) = self.shared.streams.lock().unwrap().remove(&request_id) {
-						tx.push(raw);
-					}
-				}
-				Route::MaxRequestId(max) => {
-					self.control.max_request_id(max);
-				}
-				Route::GoAway => {
-					return Err(Error::Unsupported);
-				}
+			match classify(type_id, &body, self.version, &self.shared.namespaces)? {
+				Route::NewRequest(request_id) => self.shared.open_incoming(request_id, raw)?,
+				Route::Response(request_id) | Route::FollowUp(request_id) => self.shared.push(request_id, raw),
+				Route::CloseStream(request_id) => self.shared.close(request_id, raw),
+				Route::MaxRequestId(max) => self.control.max_request_id(max),
+				Route::Ignore => {}
+				Route::GoAway => return Err(Error::Unsupported),
 			}
 		}
 	}
+}
 
-	/// Classify a control message and extract its request_id for routing.
-	/// This is a method (not a free function) because v14/v15 namespace-keyed
-	/// messages need access to the namespace→request_id map.
-	fn classify(&self, type_id: u64, body: &Bytes) -> Result<Route, Error> {
-		match type_id {
-			// New requests: these create new virtual streams
-			ietf::Subscribe::ID => {
-				let id = decode_request_id(body, self.version)?;
+/// Classify a control message and extract its request_id for routing.
+///
+/// Takes the namespace map rather than reading it off the adapter so the routing
+/// rules can be tested without a session behind them.
+fn classify(type_id: u64, body: &Bytes, version: Version, namespaces: &Namespaces) -> Result<Route, Error> {
+	match type_id {
+		// New requests: these create new virtual streams
+		ietf::Subscribe::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::NewRequest(id))
+		}
+		ietf::Fetch::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::NewRequest(id))
+		}
+		ietf::Publish::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::NewRequest(id))
+		}
+		ietf::PublishNamespace::ID => {
+			let id = decode_request_id(body, version)?;
+			// Decode the namespace and store the mapping for v14/v15 reverse lookup
+			if let Ok(ns) = decode_publish_namespace_body(body, version) {
+				namespaces.register(Direction::Incoming, ns, id);
+			}
+			Ok(Route::NewRequest(id))
+		}
+		ietf::TrackStatus::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::NewRequest(id))
+		}
+		// SubscribeNamespace on control stream (v14/v15 only)
+		ietf::SubscribeNamespaceLegacy::ID => match version {
+			Version::Draft14 | Version::Draft15 => {
+				let id = decode_request_id(body, version)?;
 				Ok(Route::NewRequest(id))
 			}
-			ietf::Fetch::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::NewRequest(id))
-			}
-			ietf::Publish::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::NewRequest(id))
-			}
-			ietf::PublishNamespace::ID => {
-				let id = decode_request_id(body, self.version)?;
-				// Decode the namespace and store the mapping for v14/v15 reverse lookup
-				if let Ok(ns) = decode_publish_namespace_body(body, self.version) {
-					self.shared.namespaces.lock().unwrap().insert(ns, id);
-				}
-				Ok(Route::NewRequest(id))
-			}
-			ietf::TrackStatus::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::NewRequest(id))
-			}
-			// SubscribeNamespace on control stream (v14/v15 only)
-			ietf::SubscribeNamespaceLegacy::ID => match self.version {
-				Version::Draft14 | Version::Draft15 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::NewRequest(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-
-			// SUBSCRIBE_TRACKS (draft-18+, #1542): the half of the SUBSCRIBE_NAMESPACE split
-			// that subscribes to all tracks under a prefix. We don't implement PUBLISH
-			// replication, so this is impossible to honor. Reject loudly.
-			ietf::SUBSCRIBE_TRACKS_ID => {
-				tracing::error!(
-					version = ?self.version,
-					"received SUBSCRIBE_TRACKS (0x51); not supported in moq-lite (no PUBLISH replication)"
-				);
-				Err(Error::Unsupported)
-			}
-
-			// Responses: route to the virtual stream waiting for a reply
-			ietf::SubscribeOk::ID => {
-				let id = decode_response_request_id(body, self.version)?;
-				Ok(Route::Response(id))
-			}
-			// 0x05: SubscribeError in v14, RequestError in v15+
-			ietf::SubscribeError::ID => {
-				let id = decode_response_request_id(body, self.version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::FetchOk::ID => {
-				let id = decode_response_request_id(body, self.version)?;
-				Ok(Route::Response(id))
-			}
-			// 0x19: FetchError in v14 only
-			ietf::FetchError::ID => match self.version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			// PublishOk (0x1E)
-			ietf::PublishOk::ID => {
-				let id = decode_response_request_id(body, self.version)?;
-				Ok(Route::Response(id))
-			}
-			// PublishError (0x1F) - v14 only
-			ietf::PublishError::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::CloseStream(id))
-			}
-			// 0x07: PublishNamespaceOk in v14, RequestOk in v15+
-			ietf::PublishNamespaceOk::ID => match self.version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::Response(id))
-				}
-				Version::Draft15 | Version::Draft16 => {
-					// RequestOk - route to stream
-					let id = decode_response_request_id(body, self.version)?;
-					Ok(Route::Response(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			// 0x08: PublishNamespaceError in v14 only
-			ietf::PublishNamespaceError::ID => match self.version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			// SubscribeNamespaceOk (v14 only)
-			ietf::SubscribeNamespaceOk::ID => match self.version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::Response(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			// SubscribeNamespaceError (v14 only)
-			ietf::SubscribeNamespaceError::ID => match self.version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-
-			// Follow-up messages: route to existing stream
-			ietf::SubscribeUpdate::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::FollowUp(id))
-			}
-
-			// Close stream messages
-			ietf::Unsubscribe::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::PublishDone::ID => {
-				let id = decode_response_request_id(body, self.version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::FetchCancel::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::PublishNamespaceDone::ID => match self.version {
-				Version::Draft16 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::CloseStream(id))
-				}
-				// v14/v15: namespace-keyed, so decode namespace and look up request_id
-				Version::Draft14 | Version::Draft15 => {
-					let id = self.lookup_namespace_request_id(body)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::PublishNamespaceCancel::ID => match self.version {
-				Version::Draft16 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::CloseStream(id))
-				}
-				// v14/v15: namespace-keyed
-				Version::Draft14 | Version::Draft15 => {
-					let id = self.lookup_namespace_request_id(body)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::UnsubscribeNamespace::ID => match self.version {
-				Version::Draft14 | Version::Draft15 => {
-					let id = decode_request_id(body, self.version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-
-			// Utility
-			ietf::MaxRequestId::ID => {
-				let id = decode_request_id(body, self.version)?;
-				Ok(Route::MaxRequestId(id))
-			}
-			ietf::RequestsBlocked::ID => Err(Error::UnexpectedMessage),
-
-			// Terminal
-			ietf::GoAway::ID => Ok(Route::GoAway),
-
 			_ => Err(Error::UnexpectedMessage),
-		}
-	}
+		},
 
-	/// Decode namespace from a v14/v15 namespace-keyed message body and look up the request_id.
-	fn lookup_namespace_request_id(&self, body: &Bytes) -> Result<RequestId, Error> {
-		let mut cursor = std::io::Cursor::new(body);
-		let ns = crate::ietf::namespace::decode_namespace(&mut cursor, self.version)?;
-		self.shared
-			.namespaces
-			.lock()
-			.unwrap()
-			.get(&ns)
-			.copied()
-			.ok_or(Error::NotFound)
+		// SUBSCRIBE_TRACKS (draft-18+, #1542): the half of the SUBSCRIBE_NAMESPACE split
+		// that subscribes to all tracks under a prefix. We don't implement PUBLISH
+		// replication, so this is impossible to honor. Reject loudly.
+		ietf::SUBSCRIBE_TRACKS_ID => {
+			tracing::error!(
+				version = ?version,
+				"received SUBSCRIBE_TRACKS (0x51); not supported in moq-lite (no PUBLISH replication)"
+			);
+			Err(Error::Unsupported)
+		}
+
+		// Responses: route to the virtual stream waiting for a reply
+		ietf::SubscribeOk::ID => {
+			let id = decode_response_request_id(body, version)?;
+			Ok(Route::Response(id))
+		}
+		// 0x05: SubscribeError in v14, RequestError in v15+
+		ietf::SubscribeError::ID => {
+			let id = decode_response_request_id(body, version)?;
+			Ok(Route::CloseStream(id))
+		}
+		ietf::FetchOk::ID => {
+			let id = decode_response_request_id(body, version)?;
+			Ok(Route::Response(id))
+		}
+		// 0x19: FetchError in v14 only
+		ietf::FetchError::ID => match version {
+			Version::Draft14 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::CloseStream(id))
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+		// PublishOk (0x1E)
+		ietf::PublishOk::ID => {
+			let id = decode_response_request_id(body, version)?;
+			Ok(Route::Response(id))
+		}
+		// PublishError (0x1F) - v14 only
+		ietf::PublishError::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::CloseStream(id))
+		}
+		// 0x07: PublishNamespaceOk in v14, RequestOk in v15+
+		ietf::PublishNamespaceOk::ID => match version {
+			Version::Draft14 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::Response(id))
+			}
+			Version::Draft15 | Version::Draft16 => {
+				// RequestOk - route to stream
+				let id = decode_response_request_id(body, version)?;
+				Ok(Route::Response(id))
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+		// 0x08: PublishNamespaceError in v14 only
+		ietf::PublishNamespaceError::ID => match version {
+			Version::Draft14 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::CloseStream(id))
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+		// SubscribeNamespaceOk (v14 only)
+		ietf::SubscribeNamespaceOk::ID => match version {
+			Version::Draft14 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::Response(id))
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+		// SubscribeNamespaceError (v14 only)
+		ietf::SubscribeNamespaceError::ID => match version {
+			Version::Draft14 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::CloseStream(id))
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+
+		// Follow-up messages: route to existing stream
+		ietf::SubscribeUpdate::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::FollowUp(id))
+		}
+
+		// Close stream messages
+		ietf::Unsubscribe::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::CloseStream(id))
+		}
+		ietf::PublishDone::ID => {
+			let id = decode_response_request_id(body, version)?;
+			Ok(Route::CloseStream(id))
+		}
+		ietf::FetchCancel::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::CloseStream(id))
+		}
+		ietf::PublishNamespaceDone::ID => match version {
+			Version::Draft16 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::CloseStream(id))
+			}
+			// v14/v15: namespace-keyed, so decode namespace and look up request_id.
+			// DONE withdraws the advertisement its sender made, so it names an
+			// inbound one.
+			Version::Draft14 | Version::Draft15 => {
+				match lookup_namespace_request_id(body, version, namespaces, Direction::Incoming)? {
+					Some(id) => Ok(Route::CloseStream(id)),
+					None => Ok(Route::Ignore),
+				}
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+		ietf::PublishNamespaceCancel::ID => match version {
+			Version::Draft16 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::CloseStream(id))
+			}
+			// v14/v15: namespace-keyed. CANCEL rejects an advertisement its sender
+			// received, so it names an outbound one.
+			Version::Draft14 | Version::Draft15 => {
+				match lookup_namespace_request_id(body, version, namespaces, Direction::Outgoing)? {
+					Some(id) => Ok(Route::CloseStream(id)),
+					None => Ok(Route::Ignore),
+				}
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+		ietf::UnsubscribeNamespace::ID => match version {
+			Version::Draft14 | Version::Draft15 => {
+				let id = decode_request_id(body, version)?;
+				Ok(Route::CloseStream(id))
+			}
+			_ => Err(Error::UnexpectedMessage),
+		},
+
+		// Utility
+		ietf::MaxRequestId::ID => {
+			let id = decode_request_id(body, version)?;
+			Ok(Route::MaxRequestId(id))
+		}
+		ietf::RequestsBlocked::ID => Err(Error::UnexpectedMessage),
+
+		// Terminal
+		ietf::GoAway::ID => Ok(Route::GoAway),
+
+		_ => Err(Error::UnexpectedMessage),
 	}
+}
+
+/// Decode the namespace from a v14/v15 namespace-keyed message body and look up the
+/// request_id of the advertisement it terminates, travelling in the given direction.
+///
+/// `None` when nothing holds that name: the request it named is already gone. There is
+/// nothing left to close, so the message is dropped rather than ending the session.
+fn lookup_namespace_request_id(
+	body: &Bytes,
+	version: Version,
+	namespaces: &Namespaces,
+	direction: Direction,
+) -> Result<Option<RequestId>, Error> {
+	let mut cursor = std::io::Cursor::new(body);
+	let ns = crate::ietf::namespace::decode_namespace(&mut cursor, version)?;
+	Ok(namespaces.get(direction, &ns))
 }
 
 impl<S: web_transport_trait::Session> web_transport_trait::Session for ControlStreamAdapter<S> {
@@ -860,17 +1052,7 @@ impl<S: web_transport_trait::Session> web_transport_trait::Session for ControlSt
 	}
 
 	async fn open_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Self::Error> {
-		let follow = Queue::new();
-		let recv = VirtualRecvStream::new(Bytes::new(), follow.clone());
-		let send = VirtualSendStream::with_registration(
-			self.shared.control.clone(),
-			OutgoingRegistration {
-				follow_tx: follow.writer(),
-				shared: Arc::clone(&self.shared),
-				version: self.version,
-				buf: BytesMut::new(),
-			},
-		);
+		let (send, recv) = self.shared.open_outgoing(self.version);
 		Ok((AdapterSend::Virtual(send), AdapterRecv::Virtual(recv)))
 	}
 
@@ -919,6 +1101,8 @@ enum Route {
 	FollowUp(RequestId),
 	CloseStream(RequestId),
 	MaxRequestId(RequestId),
+	/// Nothing to route: the message named a request that is already gone.
+	Ignore,
 	GoAway,
 }
 
@@ -961,6 +1145,7 @@ fn decode_publish_namespace_body(body: &Bytes, version: Version) -> Result<PathO
 mod tests {
 	use super::*;
 	use bytes::BytesMut;
+	use futures::FutureExt as _;
 	use web_transport_trait::{RecvStream as _, SendStream as _};
 
 	fn make_body_with_request_id(id: u64, version: Version) -> Bytes {
@@ -969,188 +1154,14 @@ mod tests {
 		buf.freeze()
 	}
 
-	/// Helper to create a classify-only test adapter without needing a real session.
-	/// We only need classify(), which doesn't touch the session at all.
+	/// Classify against an empty namespace map, for the messages that don't use it.
 	fn classify_msg(version: Version, type_id: u64, body: &Bytes) -> Result<Route, Error> {
-		// Build a minimal adapter just for the classify method.
-		// classify() only reads self.version and self.shared.namespaces.
-		let shared = Arc::new(Shared {
-			incoming: Queue::new(),
-			control: Queue::new(),
-			streams: Mutex::new(HashMap::new()),
-			namespaces: Mutex::new(HashMap::new()),
-		});
-		// We need a dummy inner session, but classify doesn't use it.
-		// Use a struct that satisfies the trait bound. We can't easily construct one,
-		// so we'll test via a free function wrapper instead.
-
-		// Actually, classify is &self, so we need a ControlStreamAdapter<S>.
-		// Let's just test the classification logic directly.
-		let route = classify_with_state(type_id, body, version, &shared.namespaces)?;
-		Ok(route)
+		classify(type_id, body, version, &Namespaces::default())
 	}
 
-	/// Standalone classify for testing (mirrors the adapter's classify method).
-	fn classify_with_state(
-		type_id: u64,
-		body: &Bytes,
-		version: Version,
-		namespaces: &Mutex<HashMap<PathOwned, RequestId>>,
-	) -> Result<Route, Error> {
-		match type_id {
-			ietf::Subscribe::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::NewRequest(id))
-			}
-			ietf::Fetch::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::NewRequest(id))
-			}
-			ietf::Publish::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::NewRequest(id))
-			}
-			ietf::PublishNamespace::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::NewRequest(id))
-			}
-			ietf::TrackStatus::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::NewRequest(id))
-			}
-			ietf::SubscribeNamespaceLegacy::ID => match version {
-				Version::Draft14 | Version::Draft15 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::NewRequest(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::SUBSCRIBE_TRACKS_ID => {
-				tracing::error!(?version, "received SUBSCRIBE_TRACKS (0x51); not supported in moq-lite");
-				Err(Error::Unsupported)
-			}
-			ietf::SubscribeOk::ID => {
-				let id = decode_response_request_id(body, version)?;
-				Ok(Route::Response(id))
-			}
-			ietf::SubscribeError::ID => {
-				let id = decode_response_request_id(body, version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::FetchOk::ID => {
-				let id = decode_response_request_id(body, version)?;
-				Ok(Route::Response(id))
-			}
-			ietf::FetchError::ID => match version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::PublishOk::ID => {
-				let id = decode_response_request_id(body, version)?;
-				Ok(Route::Response(id))
-			}
-			ietf::PublishError::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::PublishNamespaceOk::ID => match version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::Response(id))
-				}
-				Version::Draft15 | Version::Draft16 => {
-					let id = decode_response_request_id(body, version)?;
-					Ok(Route::Response(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::PublishNamespaceError::ID => match version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::SubscribeNamespaceOk::ID => match version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::Response(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::SubscribeNamespaceError::ID => match version {
-				Version::Draft14 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::SubscribeUpdate::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::FollowUp(id))
-			}
-			ietf::Unsubscribe::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::PublishDone::ID => {
-				let id = decode_response_request_id(body, version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::FetchCancel::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::CloseStream(id))
-			}
-			ietf::PublishNamespaceDone::ID => match version {
-				Version::Draft16 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::CloseStream(id))
-				}
-				Version::Draft14 | Version::Draft15 => {
-					let mut cursor = std::io::Cursor::new(body);
-					if let Ok(ns) = crate::ietf::namespace::decode_namespace(&mut cursor, version)
-						&& let Some(id) = namespaces.lock().unwrap().get(&ns).copied()
-					{
-						return Ok(Route::CloseStream(id));
-					}
-					Err(Error::UnexpectedMessage)
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::PublishNamespaceCancel::ID => match version {
-				Version::Draft16 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::CloseStream(id))
-				}
-				Version::Draft14 | Version::Draft15 => {
-					let mut cursor = std::io::Cursor::new(body);
-					if let Ok(ns) = crate::ietf::namespace::decode_namespace(&mut cursor, version)
-						&& let Some(id) = namespaces.lock().unwrap().get(&ns).copied()
-					{
-						return Ok(Route::CloseStream(id));
-					}
-					Err(Error::UnexpectedMessage)
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::UnsubscribeNamespace::ID => match version {
-				Version::Draft14 | Version::Draft15 => {
-					let id = decode_request_id(body, version)?;
-					Ok(Route::CloseStream(id))
-				}
-				_ => Err(Error::UnexpectedMessage),
-			},
-			ietf::MaxRequestId::ID => {
-				let id = decode_request_id(body, version)?;
-				Ok(Route::MaxRequestId(id))
-			}
-			ietf::RequestsBlocked::ID => Err(Error::UnexpectedMessage),
-			ietf::GoAway::ID => Ok(Route::GoAway),
-			_ => Err(Error::UnexpectedMessage),
-		}
+	/// A receive stream with no request behind it, for exercising the reader alone.
+	fn detached_recv(initial: Bytes, rx: Queue<Bytes>) -> VirtualRecvStream {
+		VirtualRecvStream::new(initial, rx, Arc::new(Shared::default()), Arc::new(Mutex::new(None)))
 	}
 
 	#[test]
@@ -1263,7 +1274,7 @@ mod tests {
 		let initial = Bytes::from_static(b"initial");
 		let follow = Queue::new();
 		let tx = follow.writer();
-		let mut stream = VirtualRecvStream::new(initial, follow);
+		let mut stream = detached_recv(initial, follow);
 
 		// Read initial data
 		let mut buf = [0u8; 32];
@@ -1284,7 +1295,7 @@ mod tests {
 	#[tokio::test]
 	async fn test_virtual_recv_stream_partial_reads() {
 		let initial = Bytes::from_static(b"hello world");
-		let mut stream = VirtualRecvStream::new(initial, Queue::new());
+		let mut stream = detached_recv(initial, Queue::new());
 
 		// Read small chunks
 		let mut buf = [0u8; 5];
@@ -1314,7 +1325,7 @@ mod tests {
 		// Dropping the reader closes the queue, so late routed messages are
 		// discarded instead of accumulating while the map entry lingers.
 		let follow = Queue::new();
-		let stream = VirtualRecvStream::new(Bytes::new(), follow.clone());
+		let stream = detached_recv(Bytes::new(), follow.clone());
 		drop(stream);
 		assert!(!follow.push(Bytes::from_static(b"late")));
 	}
@@ -1331,20 +1342,365 @@ mod tests {
 		assert_eq!(data, &b"hello"[..]);
 	}
 
+	/// Encode a message body (no type_id/size header).
+	fn encode_body<M: Message>(msg: &M, version: Version) -> Bytes {
+		let mut buf = BytesMut::new();
+		msg.encode_msg(&mut buf, version).unwrap();
+		buf.freeze()
+	}
+
+	/// Encode a full control message: [type_id][size][body].
+	fn encode_msg<M: Message>(msg: &M, version: Version) -> Bytes {
+		let body = encode_body(msg, version);
+		encode_raw(M::ID, body.len() as u16, &body, version)
+	}
+
+	fn publish_namespace(request_id: RequestId, namespace: &str) -> ietf::PublishNamespace<'_> {
+		ietf::PublishNamespace {
+			request_id,
+			track_namespace: crate::Path::new(namespace),
+			cluster: None,
+		}
+	}
+
+	/// Advertise `namespace` to the peer on `request_id`, as `open_bi` + a write would.
+	async fn advertise(
+		shared: &Arc<Shared>,
+		namespace: &str,
+		version: Version,
+		request_id: RequestId,
+	) -> VirtualRecvStream {
+		let (mut send, recv) = shared.open_outgoing(version);
+		send.write_chunk(encode_msg(&publish_namespace(request_id, namespace), version))
+			.await
+			.unwrap();
+		recv
+	}
+
+	/// Receive the peer's advertisement of `namespace` on `request_id`, as the read loop would.
+	async fn receive(
+		shared: &Arc<Shared>,
+		namespace: &str,
+		version: Version,
+		request_id: RequestId,
+	) -> VirtualRecvStream {
+		let msg = publish_namespace(request_id, namespace);
+		let route = classify(
+			ietf::PublishNamespace::ID,
+			&encode_body(&msg, version),
+			version,
+			&shared.namespaces,
+		)
+		.unwrap();
+		assert!(matches!(route, Route::NewRequest(id) if id == request_id));
+		shared.open_incoming(request_id, encode_msg(&msg, version)).unwrap();
+
+		let (_, mut recv) = shared.incoming.pop().await.unwrap();
+
+		// Drain the advertisement the stream opened with, so both halves are quiescent
+		// and a later read only sees what the terminal message routes.
+		assert_eq!(
+			recv.read_chunk(usize::MAX).await.unwrap(),
+			Some(encode_msg(&msg, version))
+		);
+		recv
+	}
+
+	/// Two relays meshed together, each advertising `namespace` to the other: ours on
+	/// request 4, theirs on request 7. Returns their receive halves.
+	///
+	/// `last` is the advertisement registered second, which is the one a single map
+	/// would leave as the sole entry. Each test passes the direction it must *not*
+	/// match, so a direction-blind lookup lands on the wrong stream.
+	async fn mesh(
+		namespace: &str,
+		version: Version,
+		last: Direction,
+	) -> (Arc<Shared>, VirtualRecvStream, VirtualRecvStream) {
+		let shared = Arc::new(Shared::default());
+
+		let (ours, theirs) = match last {
+			Direction::Outgoing => {
+				let theirs = receive(&shared, namespace, version, RequestId(7)).await;
+				(advertise(&shared, namespace, version, RequestId(4)).await, theirs)
+			}
+			Direction::Incoming => {
+				let ours = advertise(&shared, namespace, version, RequestId(4)).await;
+				(ours, receive(&shared, namespace, version, RequestId(7)).await)
+			}
+		};
+
+		(shared, ours, theirs)
+	}
+
+	/// Read until the stream FINs, returning whether it did so within `limit` reads.
+	async fn drained(stream: &mut VirtualRecvStream, limit: usize) -> bool {
+		for _ in 0..limit {
+			if stream.read_chunk(usize::MAX).await.unwrap().is_none() {
+				return true;
+			}
+		}
+		false
+	}
+
 	#[test]
 	fn test_namespace_reverse_lookup_v14() {
-		let namespaces = Mutex::new(HashMap::new());
-		namespaces
-			.lock()
-			.unwrap()
-			.insert(crate::Path::new("test/ns").into_owned(), RequestId(42));
+		let namespaces = Namespaces::default();
+		namespaces.register(Direction::Incoming, crate::Path::new("test/ns"), RequestId(42));
 
-		// Build a v14 PublishNamespaceDone body (namespace-keyed)
-		let mut buf = BytesMut::new();
-		crate::ietf::namespace::encode_namespace(&mut buf, &crate::Path::new("test/ns"), Version::Draft14).unwrap();
-		let body = buf.freeze();
+		let body = encode_body(
+			&ietf::PublishNamespaceDone {
+				track_namespace: crate::Path::new("test/ns"),
+				request_id: RequestId(0),
+			},
+			Version::Draft14,
+		);
 
-		let route = classify_with_state(ietf::PublishNamespaceDone::ID, &body, Version::Draft14, &namespaces).unwrap();
+		let route = classify(ietf::PublishNamespaceDone::ID, &body, Version::Draft14, &namespaces).unwrap();
 		assert!(matches!(route, Route::CloseStream(RequestId(42))));
+	}
+
+	#[tokio::test]
+	async fn test_publish_namespace_done_closes_only_inbound() {
+		// The peer withdraws the advertisement it made, so its own stream closes and
+		// ours keeps running.
+		let version = Version::Draft14;
+		let (shared, mut ours, mut theirs) = mesh("cluster/ns", version, Direction::Outgoing).await;
+
+		let done = ietf::PublishNamespaceDone {
+			track_namespace: crate::Path::new("cluster/ns"),
+			request_id: RequestId(0),
+		};
+		let route = classify(
+			ietf::PublishNamespaceDone::ID,
+			&encode_body(&done, version),
+			version,
+			&shared.namespaces,
+		)
+		.unwrap();
+		assert!(matches!(route, Route::CloseStream(RequestId(7))));
+
+		shared.close(RequestId(7), encode_msg(&done, version));
+		assert!(drained(&mut theirs, 4).await);
+		assert!(shared.streams.lock().unwrap().contains_key(&RequestId(4)));
+		assert!(ours.read_chunk(usize::MAX).now_or_never().is_none());
+	}
+
+	#[tokio::test]
+	async fn test_publish_namespace_cancel_closes_only_outbound() {
+		// The peer rejects the advertisement we made, so ours closes and the one it
+		// sent us keeps running.
+		let version = Version::Draft14;
+		let (shared, mut ours, mut theirs) = mesh("cluster/ns", version, Direction::Incoming).await;
+
+		let cancel = ietf::PublishNamespaceCancel {
+			track_namespace: crate::Path::new("cluster/ns"),
+			request_id: RequestId(0),
+			error_code: 0,
+			reason_phrase: "".into(),
+		};
+		let route = classify(
+			ietf::PublishNamespaceCancel::ID,
+			&encode_body(&cancel, version),
+			version,
+			&shared.namespaces,
+		)
+		.unwrap();
+		assert!(matches!(route, Route::CloseStream(RequestId(4))));
+
+		shared.close(RequestId(4), encode_msg(&cancel, version));
+		assert!(drained(&mut ours, 4).await);
+		assert!(shared.streams.lock().unwrap().contains_key(&RequestId(7)));
+		assert!(theirs.read_chunk(usize::MAX).now_or_never().is_none());
+	}
+
+	/// Classify the peer withdrawing its own advertisement of `namespace`.
+	fn done(shared: &Arc<Shared>, namespace: &str, version: Version) -> Route {
+		let msg = ietf::PublishNamespaceDone {
+			track_namespace: crate::Path::new(namespace),
+			request_id: RequestId(0),
+		};
+		classify(
+			ietf::PublishNamespaceDone::ID,
+			&encode_body(&msg, version),
+			version,
+			&shared.namespaces,
+		)
+		.unwrap()
+	}
+
+	/// Classify the peer rejecting our advertisement of `namespace`.
+	fn cancel(shared: &Arc<Shared>, namespace: &str, version: Version) -> Route {
+		let msg = ietf::PublishNamespaceCancel {
+			track_namespace: crate::Path::new(namespace),
+			request_id: RequestId(0),
+			error_code: 0,
+			reason_phrase: "".into(),
+		};
+		classify(
+			ietf::PublishNamespaceCancel::ID,
+			&encode_body(&msg, version),
+			version,
+			&shared.namespaces,
+		)
+		.unwrap()
+	}
+
+	#[tokio::test]
+	async fn test_duplicate_publish_namespace_keeps_the_first() {
+		// The peer advertises the same namespace twice. The session refuses the second, so
+		// the first still owns the name and its withdrawal must reach the first's stream.
+		let version = Version::Draft14;
+		let shared = Arc::new(Shared::default());
+		let first = receive(&shared, "cluster/ns", version, RequestId(7)).await;
+		let duplicate = receive(&shared, "cluster/ns", version, RequestId(11)).await;
+
+		assert!(matches!(
+			done(&shared, "cluster/ns", version),
+			Route::CloseStream(RequestId(7))
+		));
+
+		// Tearing down the refused duplicate releases only what it owns, which is nothing.
+		drop(duplicate);
+		assert!(matches!(
+			done(&shared, "cluster/ns", version),
+			Route::CloseStream(RequestId(7))
+		));
+
+		// The winner going away is what frees the name.
+		drop(first);
+		assert!(matches!(done(&shared, "cluster/ns", version), Route::Ignore));
+	}
+
+	#[tokio::test]
+	async fn test_withdrawal_releases_the_namespace() {
+		// A namespace the peer withdraws must be advertisable again on a new request.
+		let version = Version::Draft14;
+		let shared = Arc::new(Shared::default());
+		let mut theirs = receive(&shared, "cluster/ns", version, RequestId(7)).await;
+
+		let msg = ietf::PublishNamespaceDone {
+			track_namespace: crate::Path::new("cluster/ns"),
+			request_id: RequestId(0),
+		};
+		shared.close(RequestId(7), encode_msg(&msg, version));
+		assert!(drained(&mut theirs, 4).await);
+		assert!(!shared.streams.lock().unwrap().contains_key(&RequestId(7)));
+
+		let _again = receive(&shared, "cluster/ns", version, RequestId(11)).await;
+		assert!(matches!(
+			done(&shared, "cluster/ns", version),
+			Route::CloseStream(RequestId(11))
+		));
+	}
+
+	#[tokio::test]
+	async fn test_local_withdrawal_releases_the_namespace() {
+		// We withdraw our own advertisement by dropping the request that carried it, so a
+		// later CANCEL must name the re-advertisement rather than the request that is gone.
+		let version = Version::Draft14;
+		let shared = Arc::new(Shared::default());
+
+		let ours = advertise(&shared, "cluster/ns", version, RequestId(4)).await;
+		drop(ours);
+		assert!(matches!(cancel(&shared, "cluster/ns", version), Route::Ignore));
+
+		let _again = advertise(&shared, "cluster/ns", version, RequestId(6)).await;
+		assert!(matches!(
+			cancel(&shared, "cluster/ns", version),
+			Route::CloseStream(RequestId(6))
+		));
+	}
+
+	#[tokio::test]
+	async fn surviving_duplicate_remains_reachable_after_owner_closes() {
+		for version in [Version::Draft14, Version::Draft15] {
+			let shared = Arc::new(Shared::default());
+			let first = receive(&shared, "cluster/ns", version, RequestId(7)).await;
+			let second = receive(&shared, "cluster/ns", version, RequestId(11)).await;
+			let third = receive(&shared, "cluster/ns", version, RequestId(15)).await;
+			drop(first);
+			assert!(matches!(
+				done(&shared, "cluster/ns", version),
+				Route::CloseStream(RequestId(11))
+			));
+			drop(second);
+			assert!(matches!(
+				done(&shared, "cluster/ns", version),
+				Route::CloseStream(RequestId(15))
+			));
+			drop(third);
+			assert!(matches!(done(&shared, "cluster/ns", version), Route::Ignore));
+		}
+	}
+
+	#[test]
+	fn namespace_removal_preserves_links_in_every_order() {
+		for direction in [Direction::Incoming, Direction::Outgoing] {
+			for first in 0..4 {
+				for second in 0..4 {
+					for third in 0..4 {
+						if first == second || first == third || second == third {
+							continue;
+						}
+						let fourth = (0..4).find(|id| *id != first && *id != second && *id != third).unwrap();
+						let namespaces = Namespaces::default();
+						let name = crate::Path::new("ns");
+						for id in 0..4 {
+							namespaces.register(direction, name.clone(), RequestId(id));
+						}
+						let mut live = [true; 4];
+						for id in [first, second, third, fourth] {
+							namespaces.forget(RequestId(id));
+							live[id as usize] = false;
+							let expected = live.iter().position(|live| *live).map(|id| RequestId(id as u64));
+							assert_eq!(namespaces.get(direction, &name), expected);
+						}
+						let state = namespaces.state.lock().unwrap();
+						assert!(state.by_request.is_empty());
+						assert!(state.incoming.is_empty() && state.outgoing.is_empty());
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn queued_incoming_stream_does_not_keep_shared_alive() {
+		let shared = Arc::new(Shared::default());
+		let weak = Arc::downgrade(&shared);
+		shared.open_incoming(RequestId(7), Bytes::new()).unwrap();
+		drop(shared);
+		assert!(weak.upgrade().is_none());
+	}
+
+	#[tokio::test]
+	async fn receive_drop_before_registration_releases_namespace() {
+		for version in [Version::Draft14, Version::Draft15] {
+			let shared = Arc::new(Shared::default());
+			let (mut send, recv) = shared.open_outgoing(version);
+			drop(recv);
+			send.write_chunk(encode_msg(&publish_namespace(RequestId(4), "cluster/ns"), version))
+				.await
+				.unwrap();
+			assert!(shared.streams.lock().unwrap().is_empty());
+			assert!(matches!(cancel(&shared, "cluster/ns", version), Route::Ignore));
+			let _again = advertise(&shared, "cluster/ns", version, RequestId(6)).await;
+			assert!(matches!(
+				cancel(&shared, "cluster/ns", version),
+				Route::CloseStream(RequestId(6))
+			));
+		}
+	}
+
+	#[test]
+	fn test_unresolvable_withdrawal_is_dropped() {
+		// v14/v15 name their withdrawals, and a name we hold no advertisement for belongs
+		// to a request that is already gone. Dropping it beats ending the session.
+		for version in [Version::Draft14, Version::Draft15] {
+			let shared = Arc::new(Shared::default());
+			assert!(matches!(done(&shared, "cluster/ns", version), Route::Ignore));
+			assert!(matches!(cancel(&shared, "cluster/ns", version), Route::Ignore));
+		}
 	}
 }

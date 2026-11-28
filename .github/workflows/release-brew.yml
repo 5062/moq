@@ -9,7 +9,7 @@ name: release-brew
 # the GitHub Release assets are guaranteed to exist by the time we
 # download them.
 #
-# Authenticates as the moq-bot GitHub App. The APP_ID and APP_PRIVATE_KEY
+# Authenticates as the moq-bot GitHub App. The APP_CLIENT_ID and APP_PRIVATE_KEY
 # repo secrets are already wired (see release-swift-lib.yml). The minted
 # installation token is scoped to moq-dev/homebrew-tap and expires in 1
 # hour.
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -81,11 +81,10 @@ jobs:
           mkdir -p release-assets
           for target in \
             aarch64-apple-darwin \
-            x86_64-apple-darwin \
             aarch64-unknown-linux-gnu \
             x86_64-unknown-linux-gnu
           do
-            name="${CRATE}-${VERSION}-${target}.tar.gz"
+            name="${CRATE}-v${VERSION}-${target}.tar.gz"
             echo "Downloading $name..."
             gh release download "$TAG" \
               --repo "${{ github.repository }}" \
@@ -113,14 +112,14 @@ jobs:
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
         id: token
         with:
-          app-id: ${{ secrets.APP_ID }}
+          client-id: ${{ secrets.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: moq-dev
           repositories: homebrew-tap
           permission-contents: write
 
       - name: Checkout homebrew-tap
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: moq-dev/homebrew-tap
           token: ${{ steps.token.outputs.token }}
@@ -136,10 +135,8 @@ jobs:
           GIT_COMMITTER_EMAIL: moq-bot[bot]@users.noreply.github.com
         run: |
           cd homebrew-tap
-          mkdir -p Formula
-          cp "../rendered/${CRATE}.rb" "Formula/${CRATE}.rb"
 
-          # Seed a README the first time the tap repo receives a push.
+          # Seed the tap README; install-formula updates each name as it ships.
           if [[ ! -f README.md ]]; then
             cat > README.md <<'EOF'
           # moq Homebrew tap
@@ -161,11 +158,13 @@ jobs:
           EOF
           fi
 
+          python3 ../.github/scripts/install-formula.py "$CRATE" "../rendered/${CRATE}.rb" .
+
           if git diff --quiet && [[ -z "$(git status --porcelain)" ]]; then
             echo "No changes to commit (formula already up to date)."
             exit 0
           fi
 
-          git add Formula/ README.md
+          git add -A Formula/ README.md formula_renames.json
           git commit -m "${CRATE}: bump to v${VERSION}"
           git push

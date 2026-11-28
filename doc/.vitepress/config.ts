@@ -1,4 +1,10 @@
 import { defineConfig } from "vitepress";
+import llmstxt from "vitepress-plugin-llms";
+import { syncDrafts } from "./drafts";
+
+// Generated before VitePress enumerates routes, so the pages and this sidebar
+// list stay in sync with the kramdown-rfc sources under drafts/.
+const drafts = syncDrafts();
 
 export default defineConfig({
 	title: "Media over QUIC",
@@ -49,13 +55,15 @@ export default defineConfig({
 				items: [
 					{ text: "Rust", link: "/lib/rs/" },
 					{ text: "TypeScript", link: "/lib/js/" },
-					{ text: "C", link: "/lib/c/" },
-					{ text: "Python", link: "/lib/py/" },
-					{ text: "Kotlin", link: "/lib/kt/" },
 					{ text: "Swift", link: "/lib/swift/" },
+					{ text: "Kotlin", link: "/lib/kt/" },
+					{ text: "Python", link: "/lib/py/" },
 					{ text: "Go", link: "/lib/go/" },
+					{ text: "Dart", link: "/lib/dart/" },
+					{ text: "C", link: "/lib/c/" },
 				],
 			},
+			{ text: "Drafts", link: "/draft/" },
 		],
 
 		sidebar: {
@@ -64,17 +72,11 @@ export default defineConfig({
 					text: "Setup",
 					link: "/setup/",
 					items: [
+						{ text: "Quick start", link: "/setup/" },
+						{ text: "Install", link: "/setup/install" },
 						{ text: "Development", link: "/setup/dev" },
 						{ text: "Production", link: "/setup/prod" },
-						{ text: "Linux Packages", link: "/setup/linux" },
-						{ text: "Windows", link: "/setup/windows" },
-					],
-				},
-				{
-					text: "Demos",
-					items: [
-						{ text: "Web", link: "/setup/demo/web" },
-						{ text: "MoQ Boy", link: "/setup/demo/boy" },
+						{ text: "Coding agents", link: "/setup/agent" },
 					],
 				},
 			],
@@ -84,39 +86,30 @@ export default defineConfig({
 					text: "Concepts",
 					link: "/concept/",
 					items: [
+						{ text: "Overview", link: "/concept/" },
+						{ text: "Transport", link: "/concept/transport" },
+						{ text: "moq-lite", link: "/concept/moq-lite" },
+						{ text: "hang", link: "/concept/hang" },
+						{ text: "Standards", link: "/concept/standard" },
 						{
-							text: "Layers",
-							link: "/concept/layer/",
-							items: [
-								{ text: "quic", link: "/concept/layer/quic" },
-								{ text: "web-transport", link: "/concept/layer/web-transport" },
-								{ text: "web-socket", link: "/concept/layer/web-socket" },
-								{ text: "moq-lite", link: "/concept/layer/moq-lite" },
-								{ text: "hang", link: "/concept/layer/hang" },
-							],
-						},
-						{
-							text: "Standards",
-							link: "/concept/standard/",
-							items: [
-								{ text: "MoqTransport", link: "/concept/standard/moq-transport" },
-								{ text: "MSF", link: "/concept/standard/msf" },
-								{ text: "LOC", link: "/concept/standard/loc" },
-								{ text: "Interop", link: "/concept/standard/interop" },
-							],
-						},
-						{
-							text: "Use Cases",
+							text: "Use cases",
 							link: "/concept/use-case/",
 							items: [
-								{ text: "Contribution", link: "/concept/use-case/contribution" },
-								{ text: "Distribution", link: "/concept/use-case/distribution" },
-								{ text: "Conferencing", link: "/concept/use-case/conferencing" },
-								{ text: "AI", link: "/concept/use-case/ai" },
-								{ text: "Other", link: "/concept/use-case/other" },
+								{ text: "vs HLS/DASH", link: "/concept/use-case/distribution" },
+								{ text: "vs RTMP/SRT", link: "/concept/use-case/contribution" },
+								{ text: "vs WebRTC", link: "/concept/use-case/conferencing" },
+								{ text: "For AI", link: "/concept/use-case/ai" },
 							],
 						},
 					],
+				},
+			],
+
+			"/draft/": [
+				{
+					text: "Internet-Drafts",
+					link: "/draft/",
+					items: drafts.map((draft) => ({ text: draft.title, link: draft.link })),
 				},
 			],
 
@@ -126,23 +119,34 @@ export default defineConfig({
 					link: "/bin/",
 					items: [
 						{
-							text: "Relay",
+							text: "moq-relay",
 							link: "/bin/relay/",
 							items: [
 								{ text: "Configuration", link: "/bin/relay/config" },
 								{ text: "Authentication", link: "/bin/relay/auth" },
 								{ text: "Clustering", link: "/bin/relay/cluster" },
 								{ text: "HTTP", link: "/bin/relay/http" },
-								{ text: "Production", link: "/bin/relay/prod" },
+								{ text: "Deployment", link: "/setup/prod" },
 							],
 						},
-						{ text: "CLI", link: "/bin/cli" },
-						{ text: "WebRTC", link: "/bin/rtc" },
-						{ text: "RTMP", link: "/bin/rtmp" },
-						{ text: "OBS", link: "/bin/obs" },
-						{ text: "GStreamer", link: "/bin/gstreamer" },
-						{ text: "HLS", link: "/bin/hls" },
-						{ text: "Web", link: "/bin/web" },
+						{ text: "moq-cli", link: "/bin/cli" },
+						{
+							text: "Gateways",
+							items: [
+								{ text: "RTMP", link: "/bin/rtmp" },
+								{ text: "SRT", link: "/bin/srt" },
+								{ text: "WebRTC", link: "/bin/rtc" },
+								{ text: "HLS", link: "/bin/hls" },
+							],
+						},
+						{
+							text: "Plugins",
+							items: [
+								{ text: "OBS Studio", link: "/bin/obs" },
+								{ text: "GStreamer", link: "/bin/gstreamer" },
+							],
+						},
+						{ text: "Demos", link: "/bin/demo" },
 					],
 				},
 			],
@@ -156,82 +160,34 @@ export default defineConfig({
 							text: "Rust",
 							link: "/lib/rs/",
 							items: [
-								{
-									text: "Environments",
-									link: "/lib/rs/env/",
-									items: [
-										{ text: "Native", link: "/lib/rs/env/native" },
-										{ text: "WASM", link: "/lib/rs/env/wasm" },
-									],
-								},
-								{
-									text: "Crates",
-									link: "/lib/rs/crate",
-									items: [
-										{ text: "moq-net", link: "/lib/rs/crate/moq-net" },
-										{ text: "moq-native", link: "/lib/rs/crate/moq-native" },
-										{ text: "moq-token", link: "/lib/rs/crate/moq-token" },
-										{ text: "hang", link: "/lib/rs/crate/hang" },
-										{ text: "web-transport", link: "/lib/rs/crate/web-transport" },
-										{ text: "libmoq", link: "/lib/rs/crate/libmoq" },
-									],
-								},
+								{ text: "moq-net", link: "/lib/rs/moq-net" },
+								{ text: "hang", link: "/lib/rs/hang" },
+								{ text: "moq-mux", link: "/lib/rs/moq-mux" },
+								{ text: "moq-video", link: "/lib/rs/moq-video" },
+								{ text: "moq-audio", link: "/lib/rs/moq-audio" },
+								{ text: "moq-token", link: "/lib/rs/moq-token" },
+								{ text: "moq-room", link: "/lib/rs/moq-room" },
 							],
 						},
 						{
 							text: "TypeScript",
 							link: "/lib/js/",
 							items: [
-								{
-									text: "Environments",
-									link: "/lib/js/env/",
-									items: [
-										{ text: "Web", link: "/lib/js/env/web" },
-										{ text: "Native", link: "/lib/js/env/native" },
-									],
-								},
-								{
-									text: "Packages",
-									link: "/lib/js/@moq",
-									items: [
-										{ text: "@moq/net", link: "/lib/js/@moq/net" },
-										{ text: "@moq/hang", link: "/lib/js/@moq/hang" },
-										{ text: "@moq/watch", link: "/lib/js/@moq/watch" },
-										{ text: "@moq/publish", link: "/lib/js/@moq/publish" },
-										{ text: "@moq/token", link: "/lib/js/@moq/token" },
-										{ text: "@moq/signals", link: "/lib/js/@moq/signals" },
-									],
-								},
+								{ text: "@moq/net", link: "/lib/js/net" },
+								{ text: "@moq/hang", link: "/lib/js/hang" },
+								{ text: "@moq/watch", link: "/lib/js/watch" },
+								{ text: "@moq/publish", link: "/lib/js/publish" },
+								{ text: "@moq/room", link: "/lib/js/room" },
+								{ text: "@moq/token", link: "/lib/js/token" },
+								{ text: "@moq/signals", link: "/lib/js/signals" },
 							],
 						},
-						{
-							text: "C",
-							link: "/lib/c/",
-							items: [{ text: "libmoq", link: "/lib/rs/crate/libmoq" }],
-						},
-						{
-							text: "Python",
-							link: "/lib/py/",
-							items: [{ text: "moq-rs", link: "/lib/py/moq-rs" }],
-						},
-						{
-							text: "Kotlin",
-							link: "/lib/kt/",
-							items: [{ text: "dev.moq:moq", link: "/lib/kt/moq" }],
-						},
-						{
-							text: "Swift",
-							link: "/lib/swift/",
-							items: [{ text: "Moq", link: "/lib/swift/moq" }],
-						},
-						{
-							text: "Go",
-							link: "/lib/go/",
-							items: [
-								{ text: "moq", link: "/lib/go/moq" },
-								{ text: "moq-ffi", link: "/lib/go/moq-ffi" },
-							],
-						},
+						{ text: "Swift", link: "/lib/swift/" },
+						{ text: "Kotlin", link: "/lib/kt/" },
+						{ text: "Python", link: "/lib/py/" },
+						{ text: "Go", link: "/lib/go/" },
+						{ text: "Dart", link: "/lib/dart/" },
+						{ text: "C", link: "/lib/c/" },
 					],
 				},
 			],
@@ -243,7 +199,18 @@ export default defineConfig({
 		],
 
 		editLink: {
-			pattern: "https://github.com/moq-dev/moq/edit/main/doc/:path",
+			// /draft/ pages are generated, so edits go to the kramdown-rfc source
+			// instead. VitePress ships this function to the browser by stringifying
+			// it, so it has to stay closure-free: no imports, no outer variables.
+			// The inverse of `slug()` in drafts.ts.
+			pattern: ({ filePath }) => {
+				const generated = filePath.startsWith("draft/") && filePath !== "draft/index.md";
+				const slug = filePath.slice("draft/".length);
+				const path = generated
+					? `drafts/${slug.startsWith("draft-") ? slug : `draft-lcurley-${slug}`}`
+					: `doc/${filePath}`;
+				return `https://github.com/moq-dev/moq/edit/main/${path}`;
+			},
 			text: "Edit this page on GitHub",
 		},
 
@@ -264,6 +231,18 @@ export default defineConfig({
 	markdown: {
 		theme: "github-dark",
 		lineNumbers: true,
+	},
+
+	// Serves /llms.txt (an index), /llms-full.txt (every page inline), and a
+	// .md twin of every page so agents can read the docs without the HTML.
+	vite: {
+		plugins: [
+			llmstxt({
+				domain: "https://doc.moq.dev",
+				// Static files are already served verbatim.
+				ignoreFiles: ["public/**"],
+			}),
+		],
 	},
 
 	ignoreDeadLinks: [

@@ -10,10 +10,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Poll, ready};
 
+use arrayvec::ArrayVec;
 use bytes::Bytes;
 
 use crate::group::{self, GroupState};
-use crate::{Error, IntoBytes, Result, Timestamp};
+use crate::{Error, IntoBytes, Result, Timestamp, stats};
 
 /// A chunk of data with an upfront size and a presentation timestamp.
 ///
@@ -41,6 +42,96 @@ pub struct Frame {
 	pub timestamp: Timestamp,
 	/// The full frame payload.
 	pub payload: Bytes,
+}
+
+/// A reusable batch of frames, filled by [`group::Consumer::read_frames`] and drained
+/// by [`group::Producer::write_frames`].
+///
+/// A fixed-capacity inline buffer: `N` frames of stack storage, never a heap
+/// allocation and never a spill. Allocate one per task and reuse it for the life of
+/// the group rather than one per read.
+///
+/// `N` defaults to 8. Most reads are not big batches: at the live edge a frame arrives
+/// at a time, so the capacity past the first frame or two is idle stack, and a
+/// publisher holds one buffer per in-flight group. 8 costs 384 bytes and still reads
+/// ~5x faster than a frame at a time (`benches/group.rs`). Ask for a larger `N` when
+/// you know you are draining a backlog: 32 is ~8x, for 1.5 KB.
+///
+/// A default on a const parameter only applies in type position, so name the type to
+/// get it: `let buf: frame::Buffer = Buffer::new()`.
+///
+/// A fill stamps the group's cache access once for the whole batch, which bounds
+/// frames rather than elapsed time. A reader that may take longer than the track's
+/// `latency_max` to work through one batch calls
+/// [`group::Consumer::keep_alive`] between frames, or the rest of the group is
+/// expired out from under it.
+#[derive(Debug, Default)]
+pub struct Buffer<const N: usize = 8>(ArrayVec<Frame, N>);
+
+impl<const N: usize> Buffer<N> {
+	/// An empty buffer with room for `N` frames.
+	pub fn new() -> Self {
+		Self(ArrayVec::new())
+	}
+
+	/// How many frames a single fill can hold.
+	pub const fn capacity(&self) -> usize {
+		N
+	}
+
+	/// How many frames the buffer currently holds.
+	pub fn len(&self) -> usize {
+		self.0.len()
+	}
+
+	/// Whether the buffer holds no frames.
+	pub fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+
+	/// Whether the buffer is at capacity, so [`Self::push`] would refuse.
+	pub fn is_full(&self) -> bool {
+		self.0.is_full()
+	}
+
+	/// The frames from the most recent fill, in order.
+	pub fn filled(&self) -> &[Frame] {
+		&self.0
+	}
+
+	/// The frames from the most recent fill, mutably (to take payloads out, say).
+	pub fn filled_mut(&mut self) -> &mut [Frame] {
+		&mut self.0
+	}
+
+	/// Append a frame, handing it back if the buffer is already full.
+	///
+	/// Fill a buffer this way to hand a whole batch to
+	/// [`group::Producer::write_frames`].
+	pub fn push(&mut self, frame: Frame) -> std::result::Result<(), Frame> {
+		self.0.try_push(frame).map_err(|err| err.element())
+	}
+
+	/// Move every frame out, leaving the buffer empty.
+	///
+	/// Frames left in the iterator when it drops are dropped with it, so the buffer
+	/// ends up empty either way.
+	pub fn drain(&mut self) -> impl ExactSizeIterator<Item = Frame> + '_ {
+		self.0.drain(..)
+	}
+
+	/// Drop the current batch, leaving the buffer empty.
+	pub fn clear(&mut self) {
+		self.0.clear();
+	}
+
+	/// Replace the contents with up to `N` frames, returning how many were written.
+	/// Must be cleared first.
+	pub(crate) fn fill(&mut self, frames: impl Iterator<Item = Frame>) -> usize {
+		debug_assert!(self.is_empty(), "fill on a non-empty buffer would drop frames");
+		self.0.extend(frames.take(N));
+		self.len()
+	}
 }
 
 /// Payload storage for the single in-flight frame, shared between the writing
@@ -224,6 +315,9 @@ pub struct Producer<'a> {
 	info: Info,
 	// Set once the frame is committed (finished) or aborted, so Drop is a no-op.
 	done: bool,
+	// Ingress payload meter, inherited from the parent group. Counts each written
+	// chunk's bytes. Empty (no-op) for an untagged group.
+	stats: stats::Meter,
 }
 
 impl std::ops::Deref for Producer<'_> {
@@ -241,7 +335,14 @@ impl<'a> Producer<'a> {
 			buf,
 			info,
 			done: false,
+			stats: stats::Meter::default(),
 		}
+	}
+
+	/// Attach the parent group's ingress meter, so written chunks bump `bytes`.
+	pub(crate) fn with_meter(mut self, meter: stats::Meter) -> Self {
+		self.stats = meter;
+		self
 	}
 
 	/// The parent group this frame belongs to.
@@ -262,6 +363,8 @@ impl<'a> Producer<'a> {
 		if len > self.remaining() {
 			return Err(Error::WrongSize);
 		}
+		// Ingress payload: count the chunk's bytes as they're written.
+		self.stats.bytes(len as u64);
 		// Fast path: a single whole-frame write keeps the caller's allocation.
 		if len == self.buf.capacity() && self.buf.written(Ordering::Acquire) == 0 {
 			match self.buf.try_set_bytes(chunk.into_bytes()) {
@@ -339,6 +442,9 @@ pub struct Consumer {
 	source: Source,
 	// Byte offset consumed so far.
 	read_idx: usize,
+	// Egress payload meter, so chunks bump `bytes` exactly once as they're read out.
+	// Empty (no-op) for an untagged group.
+	stats: stats::Meter,
 }
 
 impl std::ops::Deref for Consumer {
@@ -356,7 +462,15 @@ impl Consumer {
 			info,
 			source,
 			read_idx: 0,
+			stats: stats::Meter::default(),
 		}
+	}
+
+	/// Attach an egress meter so read-out chunks bump `bytes`. Used only for frames
+	/// read directly from the group (whose bytes weren't counted at a batch fill).
+	pub(crate) fn with_meter(mut self, meter: stats::Meter) -> Self {
+		self.stats = meter;
+		self
 	}
 
 	/// Poll for the next chunk of bytes since the last read.
@@ -370,6 +484,7 @@ impl Consumer {
 				}
 				let out = bytes.slice(self.read_idx..);
 				self.read_idx = bytes.len();
+				self.stats.bytes(out.len() as u64);
 				Poll::Ready(Ok(Some(out)))
 			}
 			Source::Partial(buf) => {
@@ -380,6 +495,7 @@ impl Consumer {
 					if written > self.read_idx {
 						let out = buf.slice(self.read_idx, written);
 						self.read_idx = written;
+						self.stats.bytes(out.len() as u64);
 						return Poll::Ready(Ok(Some(out)));
 					}
 					if written >= size {
@@ -415,6 +531,7 @@ impl Consumer {
 			Source::Complete(bytes) => {
 				let out = bytes.slice(self.read_idx..);
 				self.read_idx = bytes.len();
+				self.stats.bytes(out.len() as u64);
 				Poll::Ready(Ok(out))
 			}
 			Source::Partial(buf) => {
@@ -433,6 +550,7 @@ impl Consumer {
 				})?);
 				let out = buf.slice(read_idx, size);
 				self.read_idx = size;
+				self.stats.bytes(out.len() as u64);
 				Poll::Ready(Ok(out))
 			}
 		}

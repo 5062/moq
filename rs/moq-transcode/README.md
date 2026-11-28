@@ -23,7 +23,10 @@ NVENC on Linux, VideoToolbox on macOS, Media Foundation on Windows), openh264 as
 the H.264 software fallback. H.264, H.265, and 8-bit 4:2:0 AV1 source renditions
 are eligible when a matching decoder is available. On an NVIDIA GPU the pipeline
 is fully GPU-resident: NVDEC decodes and scales in hardware and NVENC encodes the
-CUDA frame in place, with no CPU copies. Other decoders fall back to CPU scaling.
+CUDA frame in place, with no CPU copies. macOS also resizes on the GPU. Windows
+uses the Direct3D11 video processor by default; set
+`Config::resize.acceleration` to `resize::Acceleration::Cpu` to force a download
+and CPU resize.
 
 ## Library
 
@@ -34,8 +37,8 @@ broadcast.
 ```rust
 let mut config = moq_transcode::Config::default();
 // The derivative is announced at `<source>/transcode.hang`, so the source
-// renditions are referenced one level up.
-config.source = Some(moq_net::PathRelativeOwned::from("..".to_string()));
+// renditions are referenced through its parent.
+config.source = Some(moq_net::PathRelativeOwned::from(".".to_string()));
 
 let output = origin.create_broadcast(
     format!("{path}/transcode.hang"),
@@ -48,6 +51,21 @@ moq_transcode::run(source, output, config).await?;
 Only renditions strictly below the source survive the ladder: a 480p source is
 never transcoded up to 720p, and a same-height rung is only offered when it
 undercuts a known source bitrate.
+
+`Config::ladder` is a `Ladder`, built from rungs in any order:
+
+```rust
+config.ladder = moq_transcode::Ladder::new([
+    moq_transcode::Rung::new(720, 2_500_000),
+    moq_transcode::Rung::new(360, 600_000),
+])?;
+```
+
+It ranks them by bitrate, lowest first, so every rung above the lowest has a next lower
+rendition. A ladder with no such ranking is an error rather than a guess: two
+rungs sharing a bitrate have no lower one, and a rung that costs more without
+being taller means bitrate and resolution disagree about which rendition is
+below which. Filtering against the source drops rungs but never reorders them.
 
 ## Example
 

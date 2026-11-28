@@ -6,10 +6,35 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+
 use super::Kind;
 
 const VERSION: u32 = 9;
 const AUDIO_GROUP: &str = "aud";
+
+/// RFC 3986 unreserved characters, which are safe in one URL path segment.
+const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+fn rendition_uri(kind: Kind, name: &str, suffix: &str) -> String {
+	format!(
+		"{}/{}/media.m3u8{suffix}",
+		kind.as_str(),
+		utf8_percent_encode(name, PATH_SEGMENT)
+	)
+}
+
+fn quoted_string(value: &str) -> String {
+	let mut quoted = String::with_capacity(value.len());
+	for character in value.chars() {
+		if character == '"' || character.is_ascii_control() {
+			let _ = write!(quoted, "%{:02X}", character as u32);
+		} else {
+			quoted.push(character);
+		}
+	}
+	quoted
+}
 
 /// A video rendition entry for the master playlist.
 pub struct VideoVariant {
@@ -69,7 +94,7 @@ fn group_audio(audio: &[AudioVariant]) -> Vec<AudioGroup<'_>> {
 		.collect()
 }
 
-fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGroup<'_>>) {
+fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGroup<'_>>, suffix: &str) {
 	let bandwidth = variant
 		.bandwidth
 		.saturating_add(audio.map_or(0, |group| group.bandwidth));
@@ -86,11 +111,17 @@ fn render_video(out: &mut String, variant: &VideoVariant, audio: Option<&AudioGr
 		let _ = write!(line, ",AUDIO=\"{}\"", group.id);
 	}
 	let _ = writeln!(out, "{line}");
-	let _ = writeln!(out, "{}/{}/media.m3u8", Kind::Video.as_str(), variant.name);
+	let _ = writeln!(out, "{}", rendition_uri(Kind::Video, &variant.name, suffix));
 }
 
 /// Render the multivariant playlist. The first rendition in each audio codec group is default.
-pub fn render_master(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
+///
+/// `query` is an optional query string (without the leading `?`, e.g. `jwt=<token>`)
+/// appended to every child media-playlist URL, so a credential the master was fetched
+/// with propagates to the rendition playlists a stock player loads next.
+pub fn render_master(video: &[VideoVariant], audio: &[AudioVariant], query: Option<&str>) -> String {
+	let suffix = query.map(|q| format!("?{q}")).unwrap_or_default();
+
 	let mut out = String::new();
 	let _ = writeln!(out, "#EXTM3U");
 	let _ = writeln!(out, "#EXT-X-VERSION:{VERSION}");
@@ -99,23 +130,23 @@ pub fn render_master(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
 	for group in &audio_groups {
 		for (index, variant) in group.variants.iter().enumerate() {
 			let default = if index == 0 { "YES" } else { "NO" };
+			let name = quoted_string(&variant.name);
 			let _ = writeln!(
 				out,
-				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",NAME=\"{}\",DEFAULT={default},AUTOSELECT=YES,URI=\"{}/{}/media.m3u8\"",
+				"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",NAME=\"{}\",DEFAULT={default},AUTOSELECT=YES,URI=\"{}\"",
 				group.id,
-				variant.name,
-				Kind::Audio.as_str(),
-				variant.name
+				name,
+				rendition_uri(Kind::Audio, &variant.name, &suffix)
 			);
 		}
 	}
 
 	for variant in video {
 		if audio_groups.is_empty() {
-			render_video(&mut out, variant, None);
+			render_video(&mut out, variant, None, &suffix);
 		} else {
 			for group in &audio_groups {
-				render_video(&mut out, variant, Some(group));
+				render_video(&mut out, variant, Some(group), &suffix);
 			}
 		}
 	}
@@ -128,7 +159,7 @@ pub fn render_master(video: &[VideoVariant], audio: &[AudioVariant]) -> String {
 				"#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\"",
 				variant.bandwidth, variant.codec
 			);
-			let _ = writeln!(out, "{}/{}/media.m3u8", Kind::Audio.as_str(), variant.name);
+			let _ = writeln!(out, "{}", rendition_uri(Kind::Audio, &variant.name, &suffix));
 		}
 	}
 
@@ -154,7 +185,7 @@ mod tests {
 			codec: "mp4a.40.2".into(),
 		}];
 
-		let out = render_master(&video, &audio);
+		let out = render_master(&video, &audio, None);
 		assert!(out.starts_with("#EXTM3U\n#EXT-X-VERSION:9\n"));
 		assert!(out.contains(
 			"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"audio/audio/media.m3u8\"\n"
@@ -163,6 +194,11 @@ mod tests {
 			"#EXT-X-STREAM-INF:BANDWIDTH=2628000,RESOLUTION=1280x720,CODECS=\"avc1.42c01f,mp4a.40.2\",AUDIO=\"aud\"\n"
 		));
 		assert!(out.contains("\nvideo/video/media.m3u8\n"));
+
+		// A credential rides every child media-playlist URL, audio and video alike.
+		let signed = render_master(&video, &audio, Some("jwt=abc.def"));
+		assert!(signed.contains("URI=\"audio/audio/media.m3u8?jwt=abc.def\"\n"));
+		assert!(signed.contains("\nvideo/video/media.m3u8?jwt=abc.def\n"));
 	}
 
 	#[test]
@@ -192,7 +228,7 @@ mod tests {
 			},
 		];
 
-		let out = render_master(&video, &audio);
+		let out = render_master(&video, &audio, None);
 		assert!(out.contains("GROUP-ID=\"aud-0\",NAME=\"aac-low\",DEFAULT=YES"));
 		assert!(out.contains("GROUP-ID=\"aud-0\",NAME=\"aac-high\",DEFAULT=NO"));
 		assert!(out.contains("GROUP-ID=\"aud-1\",NAME=\"opus\",DEFAULT=YES"));
@@ -208,8 +244,43 @@ mod tests {
 			bandwidth: 128_000,
 			codec: "opus".into(),
 		}];
-		let out = render_master(&[], &audio);
+		let out = render_master(&[], &audio, None);
 		assert!(out.contains("#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"opus\"\n"));
 		assert!(out.contains("\naudio/audio/media.m3u8\n"));
+	}
+
+	#[test]
+	fn rendition_names_are_percent_encoded_in_uris() {
+		let video = vec![VideoVariant {
+			name: "cam#1/main?alt".into(),
+			bandwidth: 2_500_000,
+			width: None,
+			height: None,
+			codec: "avc1.42c01f".into(),
+		}];
+		let audio = vec![AudioVariant {
+			name: "audio #1".into(),
+			bandwidth: 128_000,
+			codec: "opus".into(),
+		}];
+
+		let out = render_master(&video, &audio, Some("jwt=abc.def"));
+
+		assert!(out.contains("\nvideo/cam%231%2Fmain%3Falt/media.m3u8?jwt=abc.def\n"));
+		assert!(out.contains("URI=\"audio/audio%20%231/media.m3u8?jwt=abc.def\""));
+	}
+
+	#[test]
+	fn audio_names_preserve_unicode_without_injection() {
+		let audio = vec![AudioVariant {
+			name: "音声\"\nINJECT\u{7f}\u{1f3b5}".into(),
+			bandwidth: 128_000,
+			codec: "opus".into(),
+		}];
+
+		let out = render_master(&[], &audio, None);
+
+		assert!(out.contains("NAME=\"音声%22%0AINJECT%7F🎵\""));
+		assert!(!out.contains("\nINJECT"));
 	}
 }

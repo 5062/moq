@@ -3,19 +3,47 @@ import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
 import { Time } from "@moq/net";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import {
+	type Computed,
+	type Dispose,
+	Effect,
+	type Getter,
+	getter,
+	type Inputs,
+	type Readonlys,
+	readonlys,
+	Signal,
+} from "@moq/signals";
 import { base64ToBytes } from "../base64";
 
 import type { Sync } from "../sync";
+import {
+	type DecoderConfig,
+	decoderConfigKey,
+	type PlaybackIdentity,
+	playbackIdentity,
+	supportCacheKey,
+} from "./config";
+import { caughtUp } from "./playhead";
+import { rotateVideoDimensions } from "./presentation";
 import type { Source } from "./source";
 
 // The amount of time to wait before considering the video to be buffering.
 const BUFFERING = Time.Milli(500);
-const SWITCH = Time.Milli(100);
 
 export type DecoderInput = {
-	// Whether to download the video track. Wired from the renderer's output by the parent.
+	/** Whether to download the video track. Wired from the renderer's output by the parent. */
 	enabled: Getter<boolean>;
+
+	/**
+	 * Whether to pace playback off the clock, holding each decoded frame until its presentation
+	 * time. Defaults to true.
+	 *
+	 * False paints on decode instead, trading smooth motion for the lowest latency the display can
+	 * offer. The clock stays wired either way and keeps tracking receipts and rewinds, so anything
+	 * else reading it (captions, the UI) still works and re-enabling this resumes cleanly.
+	 */
+	paced: Getter<boolean>;
 };
 
 /** Cumulative video statistics since the decoder started. */
@@ -44,11 +72,6 @@ type DecoderOutput = {
 	buffered: Signal<Container.BufferedRanges>;
 };
 
-// The types in VideoDecoderConfig that cause a hard reload.
-// ex. codedWidth/Height are optional and can be changed in-band, so we don't want to trigger a reload.
-// This way we can keep the current subscription active.
-type RequiredDecoderConfig = Omit<Catalog.VideoConfig, "codedWidth" | "codedHeight">;
-
 /** Downloads video from a track and decodes it into {@link VideoFrame}s with WebCodecs. */
 export class Decoder {
 	readonly in: Readonlys<DecoderInput>;
@@ -67,6 +90,7 @@ export class Decoder {
 
 	// The current track running, held so we can cancel it when the new track is ready.
 	#active = new Signal<DecoderTrack | undefined>(undefined);
+	readonly #identity: Computed<PlaybackIdentity | undefined>;
 
 	#signals = new Effect();
 
@@ -81,10 +105,15 @@ export class Decoder {
 	constructor(source: Source, sync: Sync, props?: Inputs<DecoderInput>) {
 		this.in = {
 			enabled: getter(props?.enabled ?? false),
+			paced: getter(props?.paced ?? true),
 		};
 
 		this.source = source;
 		this.sync = sync;
+		this.#identity = this.#signals.computed((effect) => {
+			const config = effect.get(this.source.out.config);
+			return config ? playbackIdentity(config) : undefined;
+		});
 
 		this.#signals.run(this.#runPending.bind(this));
 		this.#signals.run(this.#runActive.bind(this));
@@ -97,7 +126,7 @@ export class Decoder {
 			this.in.enabled,
 			this.source.in.broadcast,
 			this.source.out.track,
-			this.source.out.config,
+			this.#identity,
 		]);
 		if (!values) {
 			// Close the active track when disabled (e.g. paused or not visible).
@@ -105,11 +134,11 @@ export class Decoder {
 			this.#active.set(undefined);
 			return;
 		}
-		const [_, broadcast, track, config] = values;
+		const [_, broadcast, track, identity] = values;
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source
 		// broadcast instead of the catalog's own broadcast.
-		const active: Moq.Broadcast.Consumer | undefined = broadcast.relativeBroadcast(effect, config.broadcast);
+		const active: Moq.Broadcast.Consumer | undefined = broadcast.relativeBroadcast(effect, identity.broadcast);
 		if (!active) {
 			// Going offline should clear the last rendered frame.
 			this.#active.set(undefined);
@@ -121,9 +150,10 @@ export class Decoder {
 		// Start a new pending effect.
 		let pending: DecoderTrack | undefined = new DecoderTrack({
 			sync: this.sync,
+			paced: this.in.paced,
 			broadcast: active,
 			track,
-			config,
+			config: identity.decoder,
 			stats: this.#out.stats,
 		});
 
@@ -134,12 +164,12 @@ export class Decoder {
 
 			const current = effect.get(this.#active);
 			if (current) {
+				// A zero timestamp is a rendered frame, not a missing one.
 				const pendingTimestamp = effect.get(pending.timestamp);
-				const activeTimestamp = effect.get(current.timestamp);
+				if (pendingTimestamp === undefined) return;
 
-				// Switch to the new track if it's ready and we've caught up enough.
-				if (!pendingTimestamp) return;
-				if (activeTimestamp && activeTimestamp > pendingTimestamp + SWITCH) return;
+				// Hold off until the new rendition has caught up to the picture it's replacing.
+				if (!caughtUp({ playhead: pendingTimestamp, active: effect.get(current.timestamp) })) return;
 			}
 
 			// Upgrade the pending track to active.
@@ -181,20 +211,17 @@ export class Decoder {
 
 		const display = catalog.display;
 		if (display) {
-			effect.set(this.#out.display, {
-				width: display.width,
-				height: display.height,
-			});
+			effect.set(this.#out.display, { width: display.width, height: display.height });
 			return;
 		}
 
 		const frame = effect.get(this.#out.frame);
 		if (!frame) return;
 
-		effect.set(this.#out.display, {
-			width: frame.displayWidth,
-			height: frame.displayHeight,
-		});
+		effect.set(
+			this.#out.display,
+			rotateVideoDimensions({ width: frame.displayWidth, height: frame.displayHeight }, catalog.rotation),
+		);
 	}
 
 	#runBuffering(effect: Effect): void {
@@ -226,18 +253,20 @@ export class Decoder {
 
 interface DecoderTrackProps {
 	sync: Sync;
+	paced: Getter<boolean>;
 	broadcast: Moq.Broadcast.Consumer;
 	track: string;
-	config: Catalog.VideoConfig;
+	config: DecoderConfig;
 
 	stats: Signal<Stats | undefined>;
 }
 
 class DecoderTrack {
 	sync: Sync;
+	paced: Getter<boolean>;
 	broadcast: Moq.Broadcast.Consumer;
 	track: string;
-	config: RequiredDecoderConfig;
+	config: DecoderConfig;
 	stats: Signal<Stats | undefined>;
 
 	timestamp = new Signal<Time.Milli | undefined>(undefined);
@@ -249,6 +278,10 @@ class DecoderTrack {
 	// Decoded frames waiting to be rendered.
 	#buffered = new Signal<Container.BufferedRanges>([]);
 
+	// The container's reorder/skip budget, mirroring the sync buffer. Zero when unpaced,
+	// matching the consumer's own default: don't wait, skip to the live edge.
+	#latency = new Signal<Time.Milli>(Time.Milli.zero);
+
 	// The last discontinuity count seen from the container consumer; doubles as a generation
 	// so in-flight decodes from before a rewind can be dropped on output.
 	#discontinuity = 0;
@@ -256,14 +289,17 @@ class DecoderTrack {
 	#signals = new Effect();
 
 	constructor(props: DecoderTrackProps) {
-		// Remove the codedWidth/Height from the config to avoid a hard reload if nothing else has changed.
-		const { codedWidth: _, codedHeight: __, ...requiredConfig } = props.config;
-
 		this.sync = props.sync;
+		this.paced = props.paced;
 		this.broadcast = props.broadcast;
 		this.track = props.track;
-		this.config = requiredConfig;
+		this.config = props.config;
 		this.stats = props.stats;
+
+		this.#signals.run((effect) => {
+			const paced = effect.get(this.paced);
+			this.#latency.set(paced ? effect.get(this.sync.out.buffer) : Time.Milli.zero);
+		});
 
 		this.#signals.run(this.#run.bind(this));
 	}
@@ -285,20 +321,26 @@ class DecoderTrack {
 						return;
 					}
 
-					if (this.frame.peek() === undefined) {
-						// Render something while we wait for the sync to catch up.
-						this.frame.set(frame.clone());
-					}
+					if (this.paced.peek()) {
+						// `received()` runs at submit, so a frame is anchored by the time it decodes.
+						// Reaching here unanchored means a rewind reset the clock after this frame's
+						// received(), so it predates the current timeline. Drop it: painting it would
+						// set `timestamp` from the old timeline and late-reject the whole rewind.
+						if (this.sync.out.reference.peek() === undefined) return;
 
-					const wait = this.sync.wait(timestamp).then(() => true);
-					const ok = await Promise.race([wait, effect.cancel]);
-					if (!ok) return;
-					if (generation !== this.#discontinuity) return; // a rewind happened while waiting
+						if (this.frame.peek() === undefined) {
+							// Render something while we wait for the sync to catch up.
+							this.frame.set(frame.clone());
+						}
 
-					if (timestamp < (this.timestamp.peek() ?? 0)) {
-						// Late frame, don't render it.
-						// NOTE: This can happen when the ref is updated, such as on playback start.
-						return;
+						if (!(await this.#park(timestamp, effect))) return;
+						if (generation !== this.#discontinuity) return; // a rewind happened while waiting
+
+						if (timestamp < (this.timestamp.peek() ?? 0)) {
+							// Late frame, don't render it.
+							// NOTE: This can happen when the ref is updated, such as on playback start.
+							return;
+						}
 					}
 
 					this.timestamp.set(timestamp);
@@ -338,7 +380,7 @@ class DecoderTrack {
 		// Create consumer that reorders groups/frames up to the provided latency.
 		const consumer = new Container.Consumer(sub, {
 			format,
-			latency: this.sync.out.buffer,
+			latency: this.#latency,
 		});
 		effect.cleanup(() => consumer.close());
 
@@ -350,14 +392,16 @@ class DecoderTrack {
 		});
 
 		decoder.configure({
-			...this.config,
+			codec: this.config.codec,
 			description: this.config.description ? Util.Hex.toBytes(this.config.description) : undefined,
-			optimizeForLatency: this.config.optimizeForLatency ?? true,
+			displayAspectWidth: this.config.displayAspectWidth,
+			displayAspectHeight: this.config.displayAspectHeight,
+			optimizeForLatency: this.config.optimizeForLatency,
 			// @ts-expect-error Only supported by Chrome, so the renderer has to flip manually.
 			flip: false,
 		});
 
-		let previous: { timestamp: Time.Micro; group: number; final: boolean } | undefined;
+		let previous: Time.Micro | undefined;
 
 		effect.spawn(async () => {
 			for (;;) {
@@ -367,15 +411,8 @@ class DecoderTrack {
 				// Publisher rewound: flush queued/in-flight video and re-anchor before decoding.
 				if (this.#onDiscontinuity(next.discontinuity)) previous = undefined;
 
-				const { frame, group } = next;
-
-				if (!frame) {
-					if (previous) {
-						previous.final = true;
-					}
-					// The group is done
-					continue;
-				}
+				const { frame } = next;
+				if (!frame) continue; // The group is done
 
 				// Mark that we received this frame right now.
 				const timestamp = Time.Milli.fromMicro(frame.timestamp as Time.Micro);
@@ -393,19 +430,16 @@ class DecoderTrack {
 					bytesReceived: (current?.bytesReceived ?? 0) + frame.payload.byteLength,
 				}));
 
-				// Track decode buffer: frames sent to decoder but not yet rendered
-				const prior = previous;
-				if (prior && (prior.group === group || (prior.final && prior.group + 1 === group))) {
-					const start = Time.Milli.fromMicro(prior.timestamp);
-					const end = Time.Milli.fromMicro(frame.timestamp);
-					this.#addBuffered(start, end);
+				// Track decode buffer: frames sent to decoder but not yet rendered. Only bridge from
+				// the previous frame when the consumer says nothing is missing in between. Group ids
+				// can't answer that: they aren't required to be sequential (some encoders derive them
+				// from DTS), so adjacency neither proves continuity nor rules out a gap the consumer
+				// skipped, and reporting a skipped span as decoded overstates the buffer.
+				if (previous !== undefined && next.continuous) {
+					this.#addBuffered(Time.Milli.fromMicro(previous), Time.Milli.fromMicro(frame.timestamp));
 				}
 
-				previous = {
-					timestamp: frame.timestamp,
-					group,
-					final: false,
-				};
+				previous = frame.timestamp;
 
 				decoder.decode(chunk);
 			}
@@ -413,15 +447,16 @@ class DecoderTrack {
 	}
 
 	#runCmaf(effect: Effect, sub: Moq.Track.Subscriber, decoder: VideoDecoder): void {
-		if (this.config.container.kind !== "cmaf") return;
+		const container = this.config.container;
+		if (container.kind !== "cmaf") return;
 
-		const initSegment = base64ToBytes(this.config.container.init);
+		const initSegment = base64ToBytes(container.init);
 		const init = Container.Cmaf.decodeInitSegment(initSegment);
 		const description = this.config.description ? Util.Hex.toBytes(this.config.description) : init.description;
 
 		const consumer = new Container.Consumer(sub, {
 			format: new Container.Cmaf.Format(init),
-			latency: this.sync.out.buffer,
+			latency: this.#latency,
 		});
 		effect.cleanup(() => consumer.close());
 
@@ -436,12 +471,14 @@ class DecoderTrack {
 		decoder.configure({
 			codec: this.config.codec,
 			description,
-			optimizeForLatency: this.config.optimizeForLatency ?? true,
+			displayAspectWidth: this.config.displayAspectWidth,
+			displayAspectHeight: this.config.displayAspectHeight,
+			optimizeForLatency: this.config.optimizeForLatency,
 			// @ts-expect-error Only supported by Chrome, so the renderer has to flip manually.
 			flip: false,
 		});
 
-		let previous: { timestamp: Time.Micro; group: number; final: boolean } | undefined;
+		let previous: Time.Micro | undefined;
 
 		effect.spawn(async () => {
 			for (;;) {
@@ -451,14 +488,8 @@ class DecoderTrack {
 				// Publisher rewound: flush queued/in-flight video and re-anchor before decoding.
 				if (this.#onDiscontinuity(next.discontinuity)) previous = undefined;
 
-				const { frame, group } = next;
-
-				if (!frame) {
-					if (previous) {
-						previous.final = true;
-					}
-					continue;
-				}
+				const { frame } = next;
+				if (!frame) continue;
 
 				// Mark that we received this frame right now.
 				const timestamp = Time.Milli.fromMicro(frame.timestamp);
@@ -470,19 +501,13 @@ class DecoderTrack {
 					bytesReceived: (current?.bytesReceived ?? 0) + frame.payload.byteLength,
 				}));
 
-				// Track decode buffer
-				const prior = previous;
-				if (prior && (prior.group === group || (prior.final && prior.group + 1 === group))) {
-					const start = Time.Milli.fromMicro(prior.timestamp);
-					const end = Time.Milli.fromMicro(frame.timestamp);
-					this.#addBuffered(start, end);
+				// Track decode buffer (see #runLegacy: bridge on the consumer's continuity signal,
+				// never on group adjacency, which proves nothing about the timeline).
+				if (previous !== undefined && next.continuous) {
+					this.#addBuffered(Time.Milli.fromMicro(previous), Time.Milli.fromMicro(frame.timestamp));
 				}
 
-				previous = {
-					timestamp: frame.timestamp,
-					group,
-					final: false,
-				};
+				previous = frame.timestamp;
 
 				if (decoder.state === "closed") break;
 				decoder.decode(
@@ -510,6 +535,28 @@ class DecoderTrack {
 		this.#buffered.set([]);
 		this.sync.reset();
 		return true;
+	}
+
+	// Sleep until the clock says to paint this frame, waking early if pacing is turned off or the
+	// run is torn down. Returns false when the frame should be dropped.
+	//
+	// Turning pacing off has to release parked frames, otherwise a deep buffer holds them (and their
+	// GPU memory) until deadlines that no longer apply. They paint rather than drop: a parked frame
+	// is early, not stale, so it is the freshest picture available the moment pacing stops.
+	//
+	// Dispose the registration once the race settles: one that outlives the frame retains an entry
+	// per decoded frame for as long as the track lives, which is unbounded during steady playback.
+	async #park(timestamp: Time.Milli, effect: Effect): Promise<boolean> {
+		let release: Dispose | undefined;
+		try {
+			const released = new Promise<boolean>((resolve) => {
+				release = this.paced.changed(() => resolve(!this.paced.peek()));
+			});
+			const wait = this.sync.wait(timestamp).then(() => true);
+			return (await Promise.race([wait, released, effect.cancel])) ?? false;
+		} finally {
+			release?.();
+		}
 	}
 
 	// Add a range to the decode buffer (decoded, waiting to render)
@@ -555,6 +602,13 @@ class DecoderTrack {
 }
 
 async function supported(config: Catalog.VideoConfig): Promise<boolean> {
+	if (!Catalog.containerSupported(config.container)) {
+		// `kind` is the literal "unknown" tag; the container the publisher actually named is in `raw`.
+		const kind = config.container.kind === "unknown" ? config.container.raw.kind : config.container.kind;
+		console.warn(`video: ignoring rendition with unknown container: ${kind}`);
+		return false;
+	}
+
 	let description: Uint8Array | undefined;
 	if (config.description) {
 		description = Util.Hex.toBytes(config.description);
@@ -573,6 +627,8 @@ async function supported(config: Catalog.VideoConfig): Promise<boolean> {
 	const { supported } = await VideoDecoder.isConfigSupported({
 		codec: config.codec,
 		description,
+		displayAspectWidth: config.displayAspectWidth,
+		displayAspectHeight: config.displayAspectHeight,
 		optimizeForLatency: config.optimizeForLatency ?? true,
 	});
 
@@ -586,6 +642,8 @@ async function supported(config: Catalog.VideoConfig): Promise<boolean> {
 		const retry = await VideoDecoder.isConfigSupported({
 			codec: avc1,
 			description,
+			displayAspectWidth: config.displayAspectWidth,
+			displayAspectHeight: config.displayAspectHeight,
 			optimizeForLatency: config.optimizeForLatency ?? true,
 		});
 		if (retry.supported) {
@@ -596,3 +654,5 @@ async function supported(config: Catalog.VideoConfig): Promise<boolean> {
 
 	return false;
 }
+
+Object.assign(supported, { [supportCacheKey]: decoderConfigKey });

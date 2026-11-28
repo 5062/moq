@@ -5,8 +5,8 @@ use num_enum::{FromPrimitive, IntoPrimitive};
 
 use crate::coding::*;
 
+use super::Location;
 use super::Version;
-use super::{FilterType, Location};
 
 const MAX_PARAMS: u64 = 64;
 /// Maximum byte value length in Key-Value-Pairs per spec Section 1.4.3.
@@ -18,7 +18,7 @@ pub(crate) const MAX_KVP_VALUE_LEN: usize = (1 << 16) - 1;
 /// length-prefixed byte string. Only the meaning is dropped; the value is still
 /// checked for framing so a skipped pair cannot desync the reader.
 pub(crate) fn skip_value<R: Buf>(r: &mut R, key: u64, version: Version) -> Result<(), DecodeError> {
-	if key % 2 == 0 {
+	if key.is_multiple_of(2) {
 		u64::decode(r, version)?;
 		return Ok(());
 	}
@@ -45,6 +45,10 @@ pub enum ParameterVarInt {
 	/// Removed in draft-17; only used in draft-14/15/16.
 	MaxRequestId = 2,
 	MaxAuthTokenCacheSize = 4,
+	/// RELAY_COST, from the MoQ Cluster extension.
+	RelayCost = super::cluster::RELAY_COST,
+	/// SOLICIT, from the MoQ Solicit extension.
+	Solicit = super::solicit::SOLICIT,
 	#[num_enum(catch_all)]
 	Unknown(u64),
 }
@@ -56,6 +60,8 @@ pub enum ParameterBytes {
 	AuthorizationToken = 3,
 	Authority = 5,
 	Implementation = 7,
+	/// RELAY_HOPS, from the MoQ Cluster extension.
+	RelayHops = super::cluster::RELAY_HOPS,
 	#[num_enum(catch_all)]
 	Unknown(u64),
 }
@@ -318,21 +324,28 @@ impl Param for u64 {
 	}
 }
 
+/// A Location parameter value, such as LARGEST_OBJECT (0x09).
+///
+/// Draft-16 section 9.2 serializes every Message Parameter as a Key-Value-Pair, and section
+/// 9.2.2.7 calls LARGEST_OBJECT "a length-prefixed Location structure", so the two varints
+/// sit inside a byte string there. Draft-17 section 9.3, and section 10.2 from draft-18 on,
+/// redefines a Message Parameter as `{ Type Delta (vi64), Value (..) }` with no Length at
+/// all, and lists "Location: Two consecutive varints (Group, Object)" as its own value
+/// encoding beside Length-prefixed. So from draft-17 the two varints are written bare.
 impl Param for Location {
 	fn param_encode<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
 		match version {
 			Version::Draft14 | Version::Draft15 | Version::Draft16 => {
-				// Length-prefixed bytes containing two QUIC varints
+				// The drafts before 17 pin the inner varints to the draft-15 encoding,
+				// matching the other length-prefixed parameters.
 				let mut buf = Vec::new();
 				self.group.encode(&mut buf, Version::Draft15)?;
 				self.object.encode(&mut buf, Version::Draft15)?;
-				buf.encode(w, version)?;
-				Ok(())
+				buf.encode(w, version)
 			}
 			_ => {
 				self.group.encode(w, version)?;
-				self.object.encode(w, version)?;
-				Ok(())
+				self.object.encode(w, version)
 			}
 		}
 	}
@@ -340,7 +353,6 @@ impl Param for Location {
 	fn param_decode<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
 		match version {
 			Version::Draft14 | Version::Draft15 | Version::Draft16 => {
-				// Length-prefixed bytes containing two QUIC varints
 				let data = Vec::<u8>::decode(r, version)?;
 				let mut buf = bytes::Bytes::from(data);
 				let group = u64::decode(&mut buf, Version::Draft15)?;
@@ -356,35 +368,6 @@ impl Param for Location {
 				Ok(Location { group, object })
 			}
 		}
-	}
-}
-
-impl Param for FilterType {
-	fn param_encode<W: bytes::BufMut>(&self, w: &mut W, version: Version) -> Result<(), EncodeError> {
-		let mut buf = Vec::new();
-		// Use version-specific varint encoding for the inner value.
-		// Fixes draft-17 interop: inner varints now use leading-ones, not QUIC.
-		let sv = match version {
-			Version::Draft14 | Version::Draft15 | Version::Draft16 => Version::Draft15,
-			_ => version,
-		};
-		self.encode(&mut buf, sv)?;
-		buf.encode(w, version)?;
-		Ok(())
-	}
-
-	fn param_decode<R: bytes::Buf>(r: &mut R, version: Version) -> Result<Self, DecodeError> {
-		let data = Vec::<u8>::decode(r, version)?;
-		let mut buf = bytes::Bytes::from(data);
-		let sv = match version {
-			Version::Draft14 | Version::Draft15 | Version::Draft16 => Version::Draft15,
-			_ => version,
-		};
-		let filter = FilterType::decode(&mut buf, sv)?;
-		if buf.has_remaining() {
-			return Err(DecodeError::TrailingBytes);
-		}
-		Ok(filter)
 	}
 }
 
@@ -468,10 +451,10 @@ macro_rules! encode_params {
 /// optional parameters (defaults to `None` when absent) and bare types like `u8`
 /// for parameters where `T::default()` is an acceptable fallback.
 ///
-/// Parameters that aren't declared here are skipped, not rejected: a peer may
-/// send one that is only legal in another message type, or one this version does
-/// not model, and dropping the whole message over it loses the exchange. Skipped
-/// values are still checked for framing, so a malformed pair is still an error.
+/// Drafts 14 through 16 skip undeclared parameters for interoperability with
+/// peers that send additional fields (such as Largest Object in SUBSCRIBE_OK).
+/// Skipped values are checked for valid framing. Later drafts reject undeclared
+/// parameters, including cluster parameters sent without negotiation.
 ///
 /// Duplicate parameters of a declared key cause `DecodeError::Duplicate`.
 ///
@@ -527,15 +510,24 @@ macro_rules! decode_params {
 					}
 				};
 
-				match _key {
-					$($key => {
+				// An if-chain rather than a `match`, so a key can be a named constant:
+				// the macro captures it as an expression, which is not a legal pattern.
+				$(
+					if _key == $key {
 						if $name.is_some() {
 							return Err($crate::coding::DecodeError::Duplicate);
 						}
 						$name = Some(<$ty as $crate::ietf::Param>::param_decode($r, _version)?);
-					})*
-					_ => $crate::ietf::parameters::skip_value($r, _key, _version)?,
+						continue;
+					}
+				)*
+				if !matches!(
+					_version,
+					$crate::ietf::Version::Draft14 | $crate::ietf::Version::Draft15 | $crate::ietf::Version::Draft16
+				) {
+					return Err($crate::coding::DecodeError::InvalidValue);
 				}
+				$crate::ietf::parameters::skip_value($r, _key, _version)?;
 			}
 		}
 
@@ -546,8 +538,9 @@ macro_rules! decode_params {
 
 #[cfg(test)]
 mod tests {
+	use super::super::Filter;
 	use super::*;
-	use bytes::{Buf, BytesMut};
+	use bytes::{Buf, Bytes, BytesMut};
 
 	// ---- Setup Parameters tests (unchanged) ----
 
@@ -672,6 +665,30 @@ mod tests {
 	}
 
 	#[test]
+	fn test_param_u8_wire_vectors() -> Result<(), EncodeError> {
+		for (version, expected) in [
+			(Version::Draft16, &[0x01, 0x20, 0x40, 0xff][..]),
+			(Version::Draft17, &[0x01, 0x20, 0xff][..]),
+			(Version::Draft18, &[0x01, 0x20, 0xff][..]),
+			(Version::Draft19, &[0x01, 0x20, 0xff][..]),
+		] {
+			let mut buf = BytesMut::new();
+			encode_params!(&mut buf, version, 0x20 => u8::MAX);
+			assert_eq!(&buf[..], expected, "{version}");
+
+			let mut encoded = Bytes::copy_from_slice(expected);
+			let decoded = (|| -> Result<Option<u8>, DecodeError> {
+				decode_params!(&mut encoded, version, 0x20 => value: Option<u8>);
+				Ok(value)
+			})()
+			.expect("fixed uint8 vector should decode");
+			assert_eq!(decoded, Some(u8::MAX), "{version}");
+			assert!(!encoded.has_remaining(), "{version}");
+		}
+		Ok(())
+	}
+
+	#[test]
 	fn test_param_bool_all_versions() {
 		for version in [
 			Version::Draft14,
@@ -721,7 +738,39 @@ mod tests {
 	}
 
 	#[test]
-	fn test_param_filter_type_all_versions() {
+	fn test_param_location_wire_vectors() -> Result<(), EncodeError> {
+		let location = Location {
+			group: 255,
+			object: 128,
+		};
+		// Draft-16 wraps the two varints in a Key-Value-Pair Length; from draft-17 a
+		// Message Parameter has no Length and a Location value is two bare varints. The
+		// inner format differs too: QUIC-style before draft-17, leading-ones after.
+		for (version, expected) in [
+			(Version::Draft16, &[0x01, 0x09, 0x04, 0x40, 0xff, 0x40, 0x80][..]),
+			(Version::Draft17, &[0x01, 0x09, 0x80, 0xff, 0x80, 0x80][..]),
+			(Version::Draft18, &[0x01, 0x09, 0x80, 0xff, 0x80, 0x80][..]),
+			(Version::Draft19, &[0x01, 0x09, 0x80, 0xff, 0x80, 0x80][..]),
+			(Version::Draft20, &[0x01, 0x09, 0x80, 0xff, 0x80, 0x80][..]),
+		] {
+			let mut buf = BytesMut::new();
+			encode_params!(&mut buf, version, 0x09 => location.clone());
+			assert_eq!(&buf[..], expected, "{version}");
+
+			let mut encoded = Bytes::copy_from_slice(expected);
+			let decoded = (|| -> Result<Option<Location>, DecodeError> {
+				decode_params!(&mut encoded, version, 0x09 => value: Option<Location>);
+				Ok(value)
+			})()
+			.expect("fixed Location vector should decode");
+			assert_eq!(decoded, Some(location), "{version}");
+			assert!(!encoded.has_remaining(), "{version}");
+		}
+		Ok(())
+	}
+
+	#[test]
+	fn test_param_filter_all_versions() {
 		for version in [
 			Version::Draft14,
 			Version::Draft15,
@@ -732,12 +781,12 @@ mod tests {
 			round_trip_params(
 				version,
 				|w, v| {
-					encode_params!(w, v, 0x21 => FilterType::LargestObject);
+					encode_params!(w, v, 0x21 => Filter::NextObject);
 					Ok(())
 				},
 				|r, v| {
-					decode_params!(r, v, 0x21 => val: Option<FilterType>);
-					assert_eq!(val, Some(FilterType::LargestObject));
+					decode_params!(r, v, 0x21 => val: Option<Filter>);
+					assert_eq!(val, Some(Filter::NextObject));
 					Ok(())
 				},
 			);
@@ -759,7 +808,7 @@ mod tests {
 					encode_params!(w, v,
 						0x10 => true,
 						0x20 => 200u8,
-						0x21 => FilterType::LargestObject,
+						0x21 => Filter::NextObject,
 						0x22 => 2u8,
 					);
 					Ok(())
@@ -768,12 +817,12 @@ mod tests {
 					decode_params!(r, v,
 						0x10 => forward: Option<bool>,
 						0x20 => sub_pri: Option<u8>,
-						0x21 => filter: Option<FilterType>,
+						0x21 => filter: Option<Filter>,
 						0x22 => group_order: Option<u8>,
 					);
 					assert_eq!(forward, Some(true));
 					assert_eq!(sub_pri, Some(200));
-					assert_eq!(filter, Some(FilterType::LargestObject));
+					assert_eq!(filter, Some(Filter::NextObject));
 					assert_eq!(group_order, Some(2));
 					Ok(())
 				},
@@ -903,13 +952,7 @@ mod tests {
 		// Undeclared keys are skipped: an even key carries a varint value, an odd key
 		// a length-prefixed one. Both sit on either side of the declared key so the
 		// loop has to keep its place mid-message.
-		for version in [
-			Version::Draft14,
-			Version::Draft15,
-			Version::Draft16,
-			Version::Draft17,
-			Version::Draft18,
-		] {
+		for version in [Version::Draft14, Version::Draft15, Version::Draft16] {
 			let mut buf = BytesMut::new();
 			3usize.encode(&mut buf, version).unwrap();
 
@@ -937,13 +980,7 @@ mod tests {
 	fn test_param_unknown_value_validated() {
 		// Skipping drops the meaning, not the framing: a truncated value and an
 		// over-long length are still rejected.
-		for version in [
-			Version::Draft14,
-			Version::Draft15,
-			Version::Draft16,
-			Version::Draft17,
-			Version::Draft18,
-		] {
+		for version in [Version::Draft14, Version::Draft15, Version::Draft16] {
 			// Length-prefixed (odd) value claiming 4 bytes with only 2 present.
 			let mut buf = BytesMut::new();
 			1usize.encode(&mut buf, version).unwrap();

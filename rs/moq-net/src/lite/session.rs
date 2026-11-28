@@ -8,13 +8,10 @@ use crate::{
 
 use std::task::Poll;
 
-use super::{
-	Connecting, DataType, PeerSetup, Publisher, PublisherConfig, Setup, Subscriber, SubscriberConfig, Version,
-};
+use super::{DataType, PeerSetup, Publisher, PublisherConfig, Setup, Subscriber, SubscriberConfig, Version};
 
 pub(crate) struct SessionStart {
 	pub recv_bandwidth: Option<bandwidth::Consumer>,
-	pub connecting: Connecting,
 	pub driver: MaybeSendBox<'static, Result<(), Error>>,
 }
 
@@ -44,36 +41,57 @@ pub async fn accept_setup<S: web_transport_trait::Session>(session: &S, version:
 	}
 }
 
+/// Everything one moq-lite session needs to start.
+pub struct Config<S: web_transport_trait::Session> {
+	/// The transport carrying the session. Cloned into every loop that outlives
+	/// [`start`], so the connection closes when the last of them drops.
+	pub session: S,
+
+	/// The stream used to set up the session, after exchanging setup messages.
+	/// NOTE: No longer used in draft-03.
+	pub setup_stream: Option<Stream<S, Version>>,
+
+	/// We will publish any local broadcasts from this origin, when set.
+	pub publish: Option<origin::Consumer>,
+
+	/// We will consume any remote broadcasts, inserting them into this origin, when
+	/// set. Traffic stats are attributed through these origin handles: tag them with
+	/// `origin::{Consumer, Producer}::with_stats` before calling [`start`].
+	pub subscribe: Option<origin::Producer>,
+
+	/// The origin (hop) id assigned to the peer, used whenever the peer doesn't
+	/// declare one itself. See `Client::with_peer_origin`.
+	pub peer_origin: Option<Origin>,
+
+	/// The version of the protocol to use.
+	pub version: Version,
+
+	/// The capabilities (and optional request path) we advertise in our SETUP message.
+	/// Only sent on versions with a Setup Stream (lite-05+); ignored otherwise.
+	/// Its `origin` is filled in here from the attached origin handles.
+	pub our_setup: Setup,
+
+	/// The peer's SETUP, when it was already read before [`start`] (e.g. a server that
+	/// gated on the client's path via [`accept_setup`]). Seeds the peer-setup slot so
+	/// the Setup Stream isn't expected again. `None` reads it from the wire as usual.
+	pub peer_setup: Option<Setup>,
+}
+
 /// Start a lite session.
 ///
-/// Returns the receive-bandwidth consumer (if any) and a [`Connecting`] handle that
-/// becomes ready once the initial announce set has been inserted into the subscribe
-/// origin, letting `connect()` block past the startup race. It is ready immediately
-/// when there is nothing to wait on (a version without an initial-set boundary).
-// Internal entry point wiring a session together; the knobs are all distinct and
-// positional clarity beats a one-off config struct here.
-#[allow(clippy::too_many_arguments)]
-pub fn start<S: web_transport_trait::Session>(
-	session: S,
-	// The stream used to set up the session, after exchanging setup messages.
-	// NOTE: No longer used in draft-03.
-	setup_stream: Option<Stream<S, Version>>,
-	// We will publish any local broadcasts from this origin, when set.
-	publish: Option<origin::Consumer>,
-	// We will consume any remote broadcasts, inserting them into this origin, when set.
-	subscribe: Option<origin::Producer>,
-	// Tier-scoped stats handle. Pass [`crate::stats::Handle::default`] to opt out.
-	stats: crate::stats::Handle,
-	// The version of the protocol to use.
-	version: Version,
-	// The capabilities (and optional request path) we advertise in our SETUP message.
-	// Only sent on versions with a Setup Stream (lite-05+); ignored otherwise.
-	our_setup: Setup,
-	// The peer's SETUP, when it was already read before `start` (e.g. a server that
-	// gated on the client's path via [`accept_setup`]). Seeds the peer-setup slot so
-	// the Setup Stream isn't expected again. `None` reads it from the wire as usual.
-	peer_setup: Option<Setup>,
-) -> Result<SessionStart, Error> {
+/// Returns the receive-bandwidth consumer (if any) plus the driver that runs the session.
+pub fn start<S: web_transport_trait::Session>(config: Config<S>) -> Result<SessionStart, Error> {
+	let Config {
+		session,
+		setup_stream,
+		publish,
+		subscribe,
+		peer_origin,
+		version,
+		mut our_setup,
+		peer_setup,
+	} = config;
+
 	let recv_bw = bandwidth::Producer::new();
 
 	let recv_bw_consumer = match version {
@@ -86,24 +104,25 @@ pub fn start<S: web_transport_trait::Session>(
 		_ => Some(recv_bw),
 	};
 
-	// Connection-progress tracker. Only block on the initial set for versions with an
-	// initial-set boundary (AnnounceInit for Lite01/02, AnnounceOk for Lite05+). For other
-	// versions we drop the producer here, which closes the channel and makes
-	// `Connecting::ready` resolve immediately. An empty subscribe origin also resolves
-	// immediately because the subscriber arms with a prefix count of zero.
-	let (connecting_producer, connecting) = Connecting::new();
-	let sub_connecting = if matches!(version, Version::Lite01 | Version::Lite02) || version.has_announce_ok() {
-		Some(connecting_producer)
-	} else {
-		None
-	};
+	// Declare our origin (hop) id in SETUP so the peer can serve our
+	// subscriptions from a route that does not flow through us. Taken from the
+	// caller's real handles before the empty-half defaulting below, since those
+	// placeholders carry throwaway ids that never appear in a hop chain. The
+	// publish identity is what we stamp onto forwarded announcements, so it
+	// wins when both halves are wired (they share it in practice).
+	if our_setup.origin.is_none() {
+		our_setup.origin = publish
+			.as_deref()
+			.or(subscribe.as_deref())
+			.copied()
+			.filter(|origin| origin.id() != 0);
+	}
 
 	// Always run both loops so inbound control (Subscribe/Announce/Probe/Goaway)
 	// and GROUP streams are accepted regardless of which halves the caller wired.
 	// An unset half gets an empty origin: an empty publish origin announces nothing
 	// (and answers the peer's announce-interest with an empty set), and an empty
-	// subscribe origin issues no ANNOUNCE_PLEASE (zero prefixes, so `run_announce`
-	// drops `connecting` at once and `connect()` still unblocks).
+	// subscribe origin issues no ANNOUNCE_PLEASE.
 	let publish = publish.unwrap_or_else(|| origin::Producer::empty(Origin::random()).consume());
 	let subscribe = subscribe.unwrap_or_else(|| origin::Producer::empty(Origin::random()));
 
@@ -123,6 +142,9 @@ pub fn start<S: web_transport_trait::Session>(
 	let peer_setup = peer_setup_slot;
 	let (tasks, task_set) = TaskSet::new();
 
+	// Read out before the setup task takes ownership below.
+	let our_cost = our_setup.cost;
+
 	// Advertise our own capabilities on a uni Setup Stream, then FIN. Best-effort:
 	// a failure here just means the peer falls back to "no capabilities" for us.
 	if version.has_setup_stream() {
@@ -137,16 +159,21 @@ pub fn start<S: web_transport_trait::Session>(
 	let publisher = Publisher::new(PublisherConfig {
 		session: session.clone(),
 		origin: publish,
-		stats: stats.clone(),
 		version,
+		peer_setup: peer_setup.clone(),
+		peer_origin,
 	});
 	let subscriber = Subscriber::new(SubscriberConfig {
 		session: session.clone(),
 		origin: subscribe,
 		recv_bandwidth: recv_bw_for_sub,
-		stats,
 		version,
 		peer_setup,
+		peer_origin,
+		// Local policy for what pulling from this peer costs. Set only when we
+		// configured a price; otherwise the subscriber charges what the peer declared
+		// for its own egress.
+		cost: our_cost,
 		tasks,
 	});
 
@@ -156,7 +183,7 @@ pub fn start<S: web_transport_trait::Session>(
 			// stream) parks so the publisher and subscriber keep running.
 			let mut session = std::pin::pin!(err_only(run_session(setup_stream)));
 			let mut publisher = std::pin::pin!(publisher.run());
-			let mut subscriber = std::pin::pin!(subscriber.run(sub_connecting, task_set));
+			let mut subscriber = std::pin::pin!(subscriber.run(task_set));
 			kio::wait(|waiter| {
 				if let Poll::Ready(err) = waiter.poll_future(session.as_mut()) {
 					return Poll::Ready(Err(err));
@@ -193,7 +220,6 @@ pub fn start<S: web_transport_trait::Session>(
 
 	Ok(SessionStart {
 		recv_bandwidth: recv_bw_consumer,
-		connecting,
 		driver,
 	})
 }

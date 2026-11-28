@@ -18,8 +18,12 @@ author:
 
 normative:
   moql: I-D.lcurley-moq-lite
-  moqt: I-D.ietf-moq-transport
-  webcodecs: WebCodecs
+  webcodecs:
+    title: "WebCodecs"
+    target: https://www.w3.org/TR/webcodecs/
+    author:
+      - org: W3C
+    date: false
 
 informative:
 
@@ -40,8 +44,8 @@ Hang is built on top of moq-lite [moql] and uses much of the same terminology.
 A quick recap:
 
 - **Broadcast**: A collection of Tracks from a single publisher.
-- **Track**: An series of Groups, each of which can be delivered and decoded *out-of-order*.
-- **Group**: An series of Frames, each of which must be delivered and decoded *in-order*.
+- **Track**: A series of Groups, each of which can be delivered and decoded *out-of-order*.
+- **Group**: A series of Frames, each of which must be delivered and decoded *in-order*.
 - **Frame**: A sized payload of bytes representing a single moment in time.
 
 Hang introduces additional terminology:
@@ -78,7 +82,7 @@ ANNOUNCE suffix=alice.hang active=true
 ANNOUNCE suffix=bob.hang   active=true
 ~~~
 
-If a publisher no longer wants to participant, or is disconnected somehow, their presence will be unannounced.
+If a participant leaves or is disconnected, their broadcast is unannounced.
 Publishers and subscribers SHOULD terminate any subscriptions once a participant is unannounced.
 
 ~~~
@@ -87,7 +91,7 @@ ANNOUNCE suffix=alice.hang active=false
 
 # Catalog
 The catalog describes the available media tracks for a single participant.
-It's a JSON document that extends the the W3C WebCodecs specification.
+It's a JSON document that extends the W3C WebCodecs specification {{webcodecs}}.
 
 The catalog is published as a `catalog.json` track within the broadcast so it can be updated live as the participant's media tracks change.
 A participant MAY forgo publishing a catalog if it does not wish to publish any media tracks now and in the future.
@@ -97,14 +101,17 @@ Each group contains a single frame with UTF-8 JSON.
 
 A publisher MUST NOT write multiple frames to a group until a future specification includes a delta-encoding mechanism (via JSON Patch most likely).
 
+A publisher SHOULD also serve the catalog as a `catalog.json.z` track: the identical JSON under the same group and frame rules, differing only by compression ({{compression}}).
+A consumer reads whichever of the two tracks it prefers.
+
 ## Root
 The root of the catalog is a JSON document with the following schema:
 
 ~~~
 type Catalog = {
-	"audio": AudioSchema | undefined,
-	"video": VideoSchema | undefined,
-	// ... any custom fields ...
+  "audio": AudioSchema | undefined,
+  "video": VideoSchema | undefined,
+  // ... any custom fields ...
 }
 ~~~
 
@@ -122,19 +129,19 @@ A video track contains the necessary information to decode a video stream.
 
 ~~~
 type VideoSchema = {
-	"renditions": Map<TrackName, VideoDecoderConfig>,
-	"display": {
-		"width": number,
-		"height": number,
-	} | undefined,
-	"rotation": number | undefined,
-	"flip": boolean | undefined,
+  "renditions": Map<TrackName, VideoDecoderConfig>,
+  "display": {
+    "width": number,
+    "height": number,
+  } | undefined,
+  "rotation": number | undefined,
+  "flip": boolean | undefined,
 }
 ~~~
 
 The `renditions` field contains a map of track names to video decoder configurations.
 See the [WebCodecs specification](https://www.w3.org/TR/webcodecs/#video-decoder-config) for specifics and registered codecs.
-Any Uint8Array fields are hex-encoded as a string.
+Any field carrying raw bytes, notably `description`, is a hex string ({{binary}}).
 
 The `display` field is the size to render the video at, in pixels.
 It is separate from a rendition's `displayAspectWidth`/`displayAspectHeight` because changing it does not require reinitializing the decoder.
@@ -143,8 +150,9 @@ In addition to the WebCodecs fields, each rendition MAY carry the fields common 
 
 ~~~
 type VideoDecoderConfigExtensions = {
-	"displayAspectWidth": number | undefined,
-	"displayAspectHeight": number | undefined,
+  "displayAspectWidth": number | undefined,
+  "displayAspectHeight": number | undefined,
+  "stalled": boolean | undefined,
 }
 ~~~
 
@@ -152,36 +160,42 @@ type VideoDecoderConfigExtensions = {
 A consumer that understands neither field MUST assume square pixels, a 1:1 ratio.
 Both MUST be present together; a consumer that sees only one MUST ignore it.
 
+`stalled` indicates that the publisher recommends temporarily avoiding the rendition.
+The track remains available when `stalled` is true.
+A consumer SHOULD select an unstalled rendition when it supports one, but MAY select a stalled rendition when no unstalled rendition is suitable.
+If absent, `stalled` defaults to false.
+
 For example:
 
 ~~~
 {
-	"renditions": {
-		"720p": {
-			"codec": "avc1.64001f",
-			"container": { "kind": "legacy" },
-			"codedWidth": 1280,
-			"codedHeight": 720,
-			"bitrate": 6000000,
-			"framerate": 30.0,
-			"jitter": 33
-		},
-		"480p": {
-			"codec": "avc1.64001e",
-			"container": { "kind": "legacy" },
-			"codedWidth": 848,
-			"codedHeight": 480,
-			"bitrate": 2000000,
-			"framerate": 30.0,
-			"jitter": 33
-		}
-	},
-	"display": {
-		"width": 1280,
-		"height": 720
-	},
-	"rotation": 0,
-	"flip": false,
+  "renditions": {
+    "720p": {
+      "codec": "avc1.64001f",
+      "container": { "kind": "legacy" },
+      "codedWidth": 1280,
+      "codedHeight": 720,
+      "bitrate": 6000000,
+      "stalled": true,
+      "framerate": 30.0,
+      "jitter": 33
+    },
+    "480p": {
+      "codec": "avc1.64001e",
+      "container": { "kind": "legacy" },
+      "codedWidth": 848,
+      "codedHeight": 480,
+      "bitrate": 2000000,
+      "framerate": 30.0,
+      "jitter": 33
+    }
+  },
+  "display": {
+    "width": 1280,
+    "height": 720
+  },
+  "rotation": 0,
+  "flip": false,
 }
 ~~~
 
@@ -191,49 +205,70 @@ An audio track contains the necessary information to decode an audio stream.
 
 ~~~
 type AudioSchema = {
-	"renditions": Map<TrackName, AudioDecoderConfig>,
+  "renditions": Map<TrackName, AudioDecoderConfig>,
 }
 ~~~
 
 The `renditions` field contains a map of track names to audio decoder configurations.
 See the [WebCodecs specification](https://www.w3.org/TR/webcodecs/#audio-decoder-config) for specifics and registered codecs.
-Any Uint8Array fields are hex-encoded as a string.
+Any field carrying raw bytes, notably `description`, is a hex string ({{binary}}).
 
 In addition to the WebCodecs fields, each rendition MAY carry the fields common to audio and video ({{common}}).
+
+### PCM {#audio-pcm}
+
+Hang defines the `"pcm"` audio codec for uncompressed samples.
+The `sampleRate` and `numberOfChannels` fields MUST be present and greater than zero.
+The `description` field MUST NOT be present.
+If `bitrate` is present, it MUST equal `sampleRate * numberOfChannels * 32`.
+
+Each codec payload consists of interleaved IEEE 754 binary32 samples in little-endian byte order.
+Samples are ordered by sample frame, then by ascending channel index within each frame.
+The payload length MUST be a non-zero multiple of `4 * numberOfChannels`.
+The frame timestamp identifies the presentation time of its first sample.
+The frame duration in seconds is the payload length divided by `4 * numberOfChannels * sampleRate`.
 
 For example:
 
 ~~~
 {
-	"renditions": {
-		"stereo": {
-			"codec": "opus",
-			"container": { "kind": "legacy" },
-			"sampleRate": 48000,
-			"numberOfChannels": 2,
-			"bitrate": 128000,
-			"jitter": 20
-		},
-		"mono": {
-			"codec": "opus",
-			"container": { "kind": "legacy" },
-			"sampleRate": 48000,
-			"numberOfChannels": 1,
-			"bitrate": 64000,
-			"jitter": 20
-		}
-	},
+  "renditions": {
+    "stereo": {
+      "codec": "opus",
+      "container": { "kind": "legacy" },
+      "sampleRate": 48000,
+      "numberOfChannels": 2,
+      "bitrate": 128000,
+      "jitter": 20
+    },
+    "mono": {
+      "codec": "opus",
+      "container": { "kind": "legacy" },
+      "sampleRate": 48000,
+      "numberOfChannels": 1,
+      "bitrate": 64000,
+      "jitter": 20
+    }
+  },
 }
 ~~~
+
+## Binary Fields {#binary}
+A decoder config field carrying raw bytes, notably `description` (an `AllowSharedBufferSource` in WebCodecs), is carried in the catalog as a hex string ({{!RFC4648, Section 8}}).
+A publisher SHOULD emit lowercase hexadecimal characters and MUST NOT emit a `0x` prefix or any separators.
+A consumer MUST accept either case.
+
+Note that this differs from the `cmaf` container's `init` field ({{container}}), which is base64 ({{!RFC4648, Section 4}}); the two alphabets overlap, so the encoding cannot be detected and must be specified.
 
 ## Common Rendition Fields {#common}
 Audio and video renditions share the following fields, extending the WebCodecs decoder config:
 
 ~~~
 type CommonExtensions = {
-	"broadcast": string | undefined,
-	"container": Container,
-	"jitter": number | undefined,
+  "broadcast": string | undefined,
+  "container": Container,
+  "jitter": number | undefined,
+  "timeline": Timeline | undefined,
 }
 ~~~
 
@@ -242,7 +277,9 @@ By default a rendition's track lives in the same broadcast that served the catal
 The `broadcast` field overrides that, naming a different broadcast that publishes the track.
 
 The value is a relative path, resolved against the path of the broadcast that served the catalog.
-It uses the `.` and `..` semantics of a relative URL reference ({{!RFC3986, Section 5.2.4}}), for example `../source`.
+It uses relative reference resolution ({{!RFC3986, Section 5.2}}): a non-empty reference replaces the catalog broadcast's last path segment before applying `.` and `..` segments.
+For example, `./source` in a catalog served by `room/transcode` resolves to `room/source`, while `.` resolves to `room`.
+An empty reference resolves to the catalog broadcast itself.
 A publisher MUST NOT use an absolute path, and a consumer MUST ignore a rendition whose `broadcast` escapes above the root.
 
 This lets a publisher author a catalog that points at tracks it does not republish.
@@ -268,29 +305,41 @@ For example:
 An audio frame's duration is codec dependent.
 AAC often uses 1024 samples per frame, so at 44100Hz an immediately-flushed track's `jitter` is 23.
 
+### timeline {#field-timeline}
+The companion timeline track indexing this rendition's groups ({{timeline}}), if the publisher offers one.
+
 # Container {#container}
 Audio and video tracks use a container to encapsulate the media payload.
 A rendition declares its container via the `container` field of its catalog entry ({{common}}):
 
 ~~~
 type Container =
-	{ "kind": "legacy" } |
-	{ "kind": "cmaf", "init": string } |
-	{ "kind": "loc" }
+  { "kind": "legacy" } |
+  { "kind": "cmaf", "init": string } |
+  { "kind": "loc" }
 ~~~
 
 The `kind` field selects the framing; a consumer MUST ignore a rendition whose `kind` it does not recognize.
 Every container shares the same group rules:
 
 Each moq-lite group MUST start with a keyframe.
-If codec does not support delta frames (ex. audio), then a group MAY consist of multiple keyframes.
+If the codec does not support delta frames (e.g. audio), a group MAY consist of multiple keyframes.
 Otherwise, a group MUST consist of a single keyframe followed by zero or more delta frames.
+
+An empty group declares a discontinuity between codec epochs.
+A consumer MUST reset codec state before decoding the next non-empty group, including reapplying any codec startup delay or pre-skip.
+This applies whether the resumed timestamps move backward or forward.
 
 ## legacy
 The default, used when the `container` field is absent.
 
 Each frame starts with a timestamp, a QUIC variable-length integer (62-bit max) encoded in microseconds.
 The remainder of the payload is codec specific; see the WebCodecs specification for specifics.
+
+A frame with an empty codec payload is an end marker, not media.
+Its timestamp is the exclusive endpoint of the source media.
+When a codec must receive additional packets to emit buffered source samples, the marker MUST precede those terminal packets.
+A consumer MUST NOT submit the marker to the codec decoder, MUST decode the terminal packets, and MUST discard decoded samples at or after the endpoint.
 
 For example, h.264 with no `description` field would be annex.b encoded, while h.264 with a `description` field would be AVCC encoded.
 
@@ -303,6 +352,95 @@ A consumer MUST feed `init` to the decoder before the first frame.
 ## loc
 Each frame is a Low Overhead Container frame {{!I-D.ietf-moq-loc}}: a property block, carrying the timestamp among other properties, followed by the codec payload.
 
+
+# Compression {#compression}
+Some metadata tracks are compressed, conventionally marked with a `.z` suffix on the track name.
+
+Each group is one raw DEFLATE stream ({{!RFC1951}}), sync-flushed at each frame boundary.
+Each frame is therefore a self-delimited, byte-aligned slice, while later frames compress against the earlier ones in the same group.
+A consumer MUST decompress a group's frames in order, starting from the first.
+
+A sync flush ends with the empty-block marker `0x00 0x00 0xff 0xff`.
+A publisher MUST omit this trailing marker from each frame and a consumer MUST append it before decompressing, the same trick as permessage-deflate ({{!RFC7692, Section 7.2.1}}).
+
+
+# Timeline {#timeline}
+A media track MAY have a companion timeline track: an ordered log mapping the media track's groups to their start timestamps.
+On the wire a group carries only a sequence number; the timestamps live inside the media frames.
+The timeline republishes that mapping as metadata, so a consumer can determine which group covers a given time, and where the live edge is, without downloading the media itself.
+This is the primitive used to seek, or to serve HLS/DASH playlists.
+
+A rendition advertises its timeline via the `timeline` field ({{common}}):
+
+~~~
+type Timeline = {
+  "track": string,
+  "timescale": number | undefined,
+  "wall": number | undefined,
+}
+~~~
+
+The `track` field names the timeline track, published in the same broadcast as the media track it indexes: the rendition's `broadcast` field ({{field-broadcast}}), when present, relocates the timeline along with the media.
+The conventional name is the media track's name with a `.timeline.z` suffix, but a consumer MUST use the name from the catalog rather than deriving it.
+Renditions MAY share a timeline track when their group boundaries are aligned, for example a transcode ladder mirroring the source's groups.
+Audio and video groups have different durations, so each declares its own timeline.
+
+The `timescale` field is the number of timestamp units per second, a positive integer defaulting to 1000 (milliseconds).
+A value of 0 is invalid; a consumer MUST reject a timeline that declares it.
+
+The `wall` field anchors the timeline to the wall clock, if known: the wall-clock time of timestamp 0, in `timescale` units since the moq epoch, 2020-01-01T00:00:00Z (1577836800 Unix seconds).
+Measuring from 2020 rather than 1970 keeps the values small.
+A consumer derives the wall-clock time of any group as `wall + pts`.
+
+Timeline integers (`timescale`, `wall`, and each record's `pts`) MUST NOT exceed 2^53 - 1, so they survive JSON consumers that parse numbers as IEEE 754 doubles.
+A publisher chooses a `timescale` coarse enough to honor this bound.
+
+## Timeline Track
+The timeline track is a single compressed ({{compression}}) group that is never rolled.
+Each frame is one UTF-8 JSON record:
+
+~~~
+type Record = {
+  "group": number,
+  "pts": number,
+  // ... any custom fields ...
+}
+~~~
+
+The `group` field is the sequence number of the media track's group, as used by subscriptions and fetches.
+The `pts` field is the group's start, its first frame's presentation timestamp, re-expressed in the timeline's `timescale` (rounding down when the media clock is finer).
+Additional fields MAY be added based on the application; a consumer MUST ignore fields it does not recognize.
+
+A record is appended when its group opens, so the live edge of the timeline is the live edge of the media.
+A publisher MAY throttle records to a granularity, emitting at most one record per some amount of media time; video keyframes are usually at least that far apart, while short audio groups are thinned out.
+
+A record therefore spans from its `pts` until the next record's `pts`: the named group plus any unrecorded groups that opened in between.
+The last record's span extends to the live edge, its duration unknown until the next record arrives.
+A consumer looks up a time by finding the record whose span covers it, which names the group to fetch first.
+To locate an individual unrecorded group within a span, a consumer MAY extrapolate from the surrounding records when the media track's group sequence numbers are contiguous, or inspect the fetched media itself.
+
+
+# Rooms
+
+A room is a broadcast path prefix. A participant publishes camera and microphone
+at `{identity}/camera.hang` and a screen share at `{identity}/screen.hang`, relative
+to that prefix. Identity MUST contain at least one nonempty path segment.
+Consumers MAY also recognize the unsuffixed `camera` and `screen` forms.
+
+A participant MAY publish a `chat` track containing a JSON window of messages
+from the last ten seconds. Each edit opens a new group containing one
+uncompressed UTF-8 JSON header of the form `{"offset": N, "records": ["text", ...]}`.
+The records are the complete retained window, oldest first. The offset is the
+absolute index of its first record and advances as records expire. Offsets MUST
+be nonnegative safe JSON integers (at most 2^53 - 1).
+
+Publishers MUST retire records after ten seconds, including while idle. Consumers
+start at the latest group and report records entering or leaving the window;
+missing index ranges indicate messages that expired before being received.
+Consumers MUST report malformed JSON, non-string records, and transport failures
+as errors, distinct from the clean end of the track. Sender identity comes from
+the broadcast path, not the payload. This track is distinct from an application's
+`hang/chat.json` snapshot extension.
 
 # Security Considerations
 TODO Security

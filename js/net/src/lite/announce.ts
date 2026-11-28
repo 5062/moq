@@ -1,13 +1,8 @@
+import { MAX_HOPS, type Origin, OriginSchema, UNKNOWN_ORIGIN } from "../origin.ts";
 import * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
 import * as Message from "./message.ts";
-import { type Origin, OriginSchema } from "./origin.ts";
-import { hasAnnounceId, hasAnnounceOk, Version } from "./version.ts";
-
-// Must match the MAX_HOPS in Rust's model/origin.rs. Broadcasts with longer
-// hop chains are rejected; this keeps loop-detection bounded and rejects
-// pathological announcements across clusters with unbounded forwarding.
-export const MAX_HOPS = 32;
+import { hasAnnounceId, hasAnnounceOk, hasExcludeHop, hasRouteCost, Version } from "./version.ts";
 
 // Pre-lite-06 inner status values, carried inside the single ANNOUNCE_BROADCAST body.
 const STATUS_ENDED = 0;
@@ -32,16 +27,17 @@ const ANNOUNCE_RESTART = 2;
  * message that retracts by path (`ended`).
  */
 export type AnnounceBroadcast =
-	/** A broadcast is now available, carrying the path suffix and the hop chain. */
-	| { status: "active"; suffix: Path.Valid; hops: Origin[] }
+	/** A broadcast is now available, carrying the path suffix, the hop chain, and
+	 * (lite-06+) the route cost. An absent cost encodes as zero. */
+	| { status: "active"; suffix: Path.Valid; hops: Origin[]; cost?: bigint }
 	/** Pre-lite-06: a broadcast is no longer available, retracted by path. */
 	| { status: "ended"; suffix: Path.Valid }
 	/** Lite06+: a broadcast is no longer available, retracted by announce id.
 	 * The id is retired; referencing it again is a protocol violation. */
 	| { status: "endedId"; id: bigint }
 	/** Lite06+: atomically replace the announcement with this id (e.g. a new hop
-	 * chain after a relay failover). The id stays live. */
-	| { status: "restart"; id: bigint; hops: Origin[] };
+	 * chain after a relay failover, or a route whose cost moved). The id stays live. */
+	| { status: "restart"; id: bigint; hops: Origin[]; cost?: bigint };
 
 function checkHops(hops: Origin[]) {
 	if (hops.length > MAX_HOPS) {
@@ -76,10 +72,9 @@ async function decodeHops(r: Reader, version: Version): Promise<Origin[]> {
 		case Version.DRAFT_03: {
 			const count = await r.u53();
 			if (count > MAX_HOPS) throw new Error(`hop count ${count} exceeds maximum ${MAX_HOPS}`);
-			// Lite03 carries only a hop count, not individual ids. Fill with
-			// the zero placeholder (OriginSchema accepts 0 as valid on-wire).
-			const placeholder = OriginSchema.parse(0n);
-			return new Array<Origin>(count).fill(placeholder);
+			// Lite03 carries only a hop count, not individual ids, so every entry is
+			// the reserved "no identity" id.
+			return new Array<Origin>(count).fill(UNKNOWN_ORIGIN);
 		}
 		default: {
 			// Lite04+: hop count + individual Origin varints.
@@ -94,12 +89,25 @@ async function decodeHops(r: Reader, version: Version): Promise<Origin[]> {
 	}
 }
 
+// The route cost rides lite-06+ announcements as a single varint; older
+// versions carry nothing and decode as zero.
+async function encodeRouteCost(w: Writer, version: Version, cost: bigint | undefined) {
+	if (!hasRouteCost(version)) return;
+	await w.u62(cost ?? 0n);
+}
+
+async function decodeRouteCost(r: Reader, version: Version): Promise<bigint> {
+	if (!hasRouteCost(version)) return 0n;
+	return await r.u62();
+}
+
 // lite-06 message body (no discriminator; the type is carried outside the length prefix).
 async function encodeAnnounce06Body(w: Writer, msg: AnnounceBroadcast, version: Version) {
 	switch (msg.status) {
 		case "active":
 			await w.string(Path.encode(msg.suffix));
 			await encodeHops(w, version, msg.hops);
+			await encodeRouteCost(w, version, msg.cost);
 			break;
 		case "endedId":
 			await w.u62(msg.id);
@@ -107,6 +115,7 @@ async function encodeAnnounce06Body(w: Writer, msg: AnnounceBroadcast, version: 
 		case "restart":
 			await w.u62(msg.id);
 			await encodeHops(w, version, msg.hops);
+			await encodeRouteCost(w, version, msg.cost);
 			break;
 		case "ended":
 			// The pre-lite-06 path-form retraction has no place on lite-06.
@@ -130,12 +139,18 @@ function announce06Type(msg: AnnounceBroadcast): number {
 
 async function decodeAnnounce06Body(r: Reader, typ: number, version: Version): Promise<AnnounceBroadcast> {
 	switch (typ) {
-		case ANNOUNCE_START:
-			return { status: "active", suffix: Path.decode(await r.string()), hops: await decodeHops(r, version) };
+		case ANNOUNCE_START: {
+			const suffix = Path.decode(await r.string());
+			const hops = await decodeHops(r, version);
+			return { status: "active", suffix, hops, cost: await decodeRouteCost(r, version) };
+		}
 		case ANNOUNCE_END:
 			return { status: "endedId", id: await r.u62() };
-		case ANNOUNCE_RESTART:
-			return { status: "restart", id: await r.u62(), hops: await decodeHops(r, version) };
+		case ANNOUNCE_RESTART: {
+			const id = await r.u62();
+			const hops = await decodeHops(r, version);
+			return { status: "restart", id, hops, cost: await decodeRouteCost(r, version) };
+		}
 		default:
 			throw new Error(`unknown announce message type: ${typ}`);
 	}
@@ -212,8 +227,12 @@ export async function decodeAnnounceBroadcastMaybe(
  */
 export class AnnounceRequest {
 	prefix: Path.Valid;
-	// 62-bit Origin id of the peer asking for announces. Zero means "no exclusion".
-	// Must be a bigint: peer origins are up to 62 bits and overflow u53.
+	/** Lite04/05 only: the 62-bit Origin id of the peer asking for announces, which the
+	 * publisher uses to skip announces that already passed through it. Zero means "no
+	 * exclusion". Not on the wire elsewhere, so a value set here is ignored when encoding
+	 * for another version and decodes as zero.
+	 *
+	 * Must be a bigint: peer origins are up to 62 bits and overflow u53. */
 	excludeHop: bigint;
 
 	constructor(prefix: Path.Valid, excludeHop: bigint = 0n) {
@@ -223,30 +242,14 @@ export class AnnounceRequest {
 
 	async #encode(w: Writer, version: Version) {
 		await w.string(Path.encode(this.prefix));
-		switch (version) {
-			case Version.DRAFT_01:
-			case Version.DRAFT_02:
-			case Version.DRAFT_03:
-				break;
-			default:
-				// Lite04+: exclude_hop field (u62 varint).
-				await w.u62(this.excludeHop);
-				break;
+		if (hasExcludeHop(version)) {
+			await w.u62(this.excludeHop);
 		}
 	}
 
 	static async #decode(r: Reader, version: Version): Promise<AnnounceRequest> {
 		const prefix = Path.decode(await r.string());
-		let excludeHop = 0n;
-		switch (version) {
-			case Version.DRAFT_01:
-			case Version.DRAFT_02:
-			case Version.DRAFT_03:
-				break;
-			default:
-				excludeHop = await r.u62();
-				break;
-		}
+		const excludeHop = hasExcludeHop(version) ? await r.u62() : 0n;
 		return new AnnounceRequest(prefix, excludeHop);
 	}
 
@@ -310,8 +313,9 @@ export class AnnounceInit {
 /// individual Announce messages. Lite05+ only; the successor to AnnounceInit.
 ///
 /// `origin` is the responder's origin id, which the subscriber stamps onto each
-/// announce's hop chain (the publisher no longer stamps itself). `active` is the
-/// number of initial Announce messages that follow immediately.
+/// announce's hop chain (the publisher no longer stamps itself), or the reserved
+/// {@link UNKNOWN_ORIGIN} when the responder has no identity to give. `active` is
+/// the number of initial Announce messages that follow immediately.
 export class AnnounceOk {
 	origin: Origin;
 	active: number;
@@ -333,10 +337,10 @@ export class AnnounceOk {
 	}
 
 	static async #decode(r: Reader): Promise<AnnounceOk> {
-		const raw = await r.u62();
-		// A zero responder id is never legitimate; it would stamp a placeholder onto chains.
-		if (raw === 0n) throw new Error("announce ok origin must be non-zero");
-		const origin = OriginSchema.parse(raw);
+		// The draft reserves 0 for "unknown": the responder was never assigned an id, or
+		// withholds it to obscure its routing. It names nobody, so callers must not stamp
+		// it onto a hop chain, but it is a legal message and not grounds to drop the stream.
+		const origin = OriginSchema.parse(await r.u62());
 		const active = await r.u53();
 		return new AnnounceOk(origin, active);
 	}

@@ -10,6 +10,10 @@ on:
   push:
     tags:
       - "moq-ffi-v*"
+  # Dry-run: build everything, publish nothing. Nightly calls every release
+  # workflow this way so a broken build surfaces before the tag is cut.
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,7 +30,7 @@ jobs:
       version: ${{ steps.parse.outputs.version }}
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -39,6 +43,7 @@ jobs:
       # hand without bumping Cargo.toml first, the wheel would ship with
       # the previous version and PyPI would reject the duplicate upload.
       - name: Verify Cargo.toml matches tag
+        if: github.ref_type == 'tag'
         env:
           TAG_VERSION: ${{ steps.parse.outputs.version }}
         run: |
@@ -58,32 +63,27 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # manylinux_2_28 (AlmaLinux 8) on both Linux targets: manylinux2014
+          # (CentOS 7) only packages clang 3.4, too old for the bindgen that
+          # moq-vaapi and v4l2-sys run at build time.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            # Use manylinux_2_28 for aarch64-linux to get a newer GCC.
-            # manylinux2014 ships GCC 4.8.5 which can't compile aws-lc-sys.
             manylinux: 2_28
-            # The cross image sets TARGET_CC/CXX which leaks into host builds.
-            before-script-linux: "unset TARGET_CC TARGET_CXX"
-          # Both Apple targets build on the Apple Silicon runner. maturin
-          # cross-compiles x86_64 natively via Apple's multi-arch clang (no
-          # external C libs in moq-ffi's tree), and uniffi 0.31 reads binding
-          # metadata from the cdylib statically, so no Rosetta is needed.
-          - target: x86_64-apple-darwin
-            os: macos-latest
+          - target: aarch64-unknown-linux-gnu
+            # Native headers and compiler keep bindgen on the target ABI.
+            os: ubuntu-24.04-arm
+            manylinux: 2_28
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
 
@@ -93,10 +93,11 @@ jobs:
           # py/moq-ffi/pyproject.toml drives the build; its [tool.maturin]
           # block points at rs/moq-ffi/Cargo.toml.
           working-directory: py/moq-ffi
-          args: --release --out dist
+          args: --locked --release --out dist
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
-          before-script-linux: ${{ matrix.before-script-linux || '' }}
+          # moq-vaapi and v4l2-sys generate bindings inside the container.
+          before-script-linux: yum install -y clang-devel
 
       - name: Upload wheels
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -110,11 +111,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
 
@@ -134,6 +135,7 @@ jobs:
   publish:
     name: Publish to PyPI
     needs: [build, sdist]
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -150,4 +152,4 @@ jobs:
           merge-multiple: true
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1

@@ -1,382 +1,140 @@
 ---
 title: Authentication
-description: JWT-based access control for moq-relay
+description: JWT, anonymous, mTLS, and API-driven access control for moq-relay
 ---
 
 # Authentication
 
-moq-relay uses JWT (JSON Web Tokens) for authentication and authorization. Tokens control who can publish or subscribe to which paths.
+Access is decided per connection from the URL path the client dialed. A token
+(or an anonymous rule) grants publish and subscribe rights under path
+prefixes, and the session can only see that part of the tree.
 
-## Overview
+| Method | When to use it |
+| --- | --- |
+| **JWT** in `?jwt=` | Normal clients. Path-scoped, expiring, signed by a key the relay can verify. |
+| **Anonymous prefixes** | Public rooms, demos, viewer input channels. |
+| **mTLS** | Relay-to-relay clustering and trusted services. Full access under the dialed path. |
+| **Auth API** | A service that decides everything per connection: key, public access, path alias, billing tier. |
 
-There are two authentication modes:
+## Tokens
 
-### Single Key (`--auth-key`)
-
-A single JWK file used to verify all tokens. No `kid` header is required in JWTs. Good for development and simple deployments.
-
-### Key Directory (`--auth-key-dir`)
-
-For production use with key rotation. Keys are resolved on demand by extracting the `kid` from the JWT header and fetching the corresponding key file.
-
-1. Generate signing keys (a random key ID is assigned automatically)
-2. Store each key as `{kid}.jwk` in a directory or serve via HTTP
-3. Configure the relay with the key directory or URL
-4. Issue tokens to clients with their allowed paths
-5. Clients connect with `?jwt=<token>` query parameter
-
-## Quick Start
-
-### Generate a Key
-
-Using the Rust CLI:
+Generate a key, sign a token, hand it to the client. Install the
+[moq CLI](/setup/install) and use its `moq token` subcommand.
+For token tooling alone, `cargo install moq-token-cli` installs the standalone
+`moq-token` executable with the same subcommands and options.
 
 ```bash
-# Symmetric key (simpler, key must stay secret)
-moq-token generate --out my-key.jwk
+# Asymmetric: the relay only needs public.jwk.
+moq token generate --algorithm ES256 --out private.jwk --public public.jwk
 
-# Save to a directory as {kid}.jwk
-moq-token generate --out-dir ./keys/
+# Let the bearer publish rooms/123/alice and subscribe to anything in rooms/123.
+moq token sign --key private.jwk --root rooms/123 --publish alice --subscribe "" --expires "$(( $(date +%s) + 3600 ))" > alice.jwt
 
-# Asymmetric key (private signs, public verifies)
-moq-token generate --algorithm ES256 --out private.jwk --public public.jwk
-
-# Asymmetric key, both saved to directories as {kid}.jwk
-moq-token generate --algorithm ES256 --out-dir ./private/ --public-dir ./keys/
+moq token verify --key public.jwk --in alice.jwt
 ```
-
-A random key ID is generated if `--id` is not specified.
-
-### Scope a Key
-
-Keys can embed immutable publish and subscribe limits. Every token signed or
-verified with a scoped key must stay within those limits. Rotate the key if its
-scope needs to change.
-
-```bash
-# This key may publish below project/live and subscribe below project/watch.
-moq-token generate \
-  --root project \
-  --publish live \
-  --subscribe watch \
-  --out private.jwk \
-  --public public.jwk
-```
-
-The scope is stored in both halves of an asymmetric JWK:
-
-```json
-{
-  "scope": {
-    "root": "project",
-    "put": ["live"],
-    "get": ["watch"]
-  }
-}
-```
-
-Existing JWKs without `scope` remain unrestricted for backwards compatibility.
-The library rejects the entire token when any requested role or path exceeds the
-key scope; it never silently intersects permissions.
-
-### Configure the Relay
-
-Single key (simplest):
 
 ```toml
 [auth]
-key = "my-key.jwk"
+key = "public.jwk"          # or key_dir = "/etc/moq/keys/" for {kid}.jwk rotation
 ```
 
-Key directory (for key rotation):
+The client dials `https://relay.example.com/rooms/123?jwt=<token>`. HMAC
+(HS256/384/512), RSA (RS/PS), ECDSA (ES256/384), and EdDSA keys all work. A key
+can itself be **scoped** at generation (`--root`, `--publish`, `--subscribe`),
+after which it can never sign a broader token.
+
+### Claims
+
+| Claim | Meaning |
+| --- | --- |
+| `root` | Base path. Optional. |
+| `put` | Publish suffixes under `root`. `""` means everything; omitted means no publishing. |
+| `get` | Subscribe suffixes under `root`. Same rules. |
+| `exp`, `iat` | Expiry and issue time. `exp` is enforced for the whole session, not just at connect. |
+
+### Path matching
+
+Grants are `root/suffix`, matched on path boundaries (`foo` covers `foo/bar`
+but not `foobar`). The connection path may equal the root, extend it (which
+narrows the grant), or be a parent of it (the grant still applies at the
+root). An unrelated path is rejected.
+
+| root | put | get | Publish | Subscribe |
+| --- | --- | --- | --- | --- |
+| `demo` | `my-stream` | `""` | `demo/my-stream` | `demo/*` |
+| `demo` | (none) | `""` | nothing | `demo/*` |
+| `""` | `""` | `""` | everything | everything |
+
+Libraries: [`moq-token`](/lib/rs/moq-token) (Rust) and [`@moq/token`](/lib/js/token) (TypeScript) sign and verify the same tokens.
+
+## Anonymous access
 
 ```toml
 [auth]
-# Point to the public keys directory (from --public-dir).
-# For asymmetric algorithms, the relay only needs public keys to verify tokens.
-key_dir = "/etc/moq/keys/"
+key = "public.jwk"
+public = "anon"             # anyone may publish and subscribe under anon/
+
+# or asymmetric rules:
+[auth.public]
+subscribe = ["anon", "demo"]
+publish = ["anon"]
 ```
 
-Remote key server:
+`public = ""` opens everything and is for development only.
 
-```toml
-[auth]
-key_dir = "https://api.example.com/keys"
-```
+## mTLS
 
-### Issue a Token
-
-```bash
-# Allow publishing to demo/my-stream and subscribing to anything under demo/
-moq-token sign --key my-key.jwk --root demo --publish my-stream --subscribe ""
-```
-
-The client connects with the token. The connection path can be the root or any parent:
-
-```text
-# Connect at the token's root
-https://relay.example.com/demo?jwt=eyJhbGciOiJIUzI1NiIs...
-
-# Connect at the server root (permissions still scoped to demo/)
-https://relay.example.com/?jwt=eyJhbGciOiJIUzI1NiIs...
-```
-
-## Key Resolution
-
-### Single Key Mode (`--auth-key`)
-
-The relay uses the specified key file to verify all incoming JWTs. No `kid` header is required in the token.
-
-### Key Directory Mode (`--auth-key-dir`)
-
-Key files are stored as JSON by default. Legacy base64url-encoded files are also supported for backwards compatibility. Use `--base64` when generating keys if you prefer the base64url format.
-
-When a client connects with a JWT, the relay:
-
-1. Decodes the JWT header to extract the `kid` (key ID)
-2. Looks up the key from the configured source: `{dir}/{kid}.jwk` or `{url}/{kid}.jwk`
-3. Verifies the JWT signature with the resolved key
-4. Checks the token's permissions cover the connection path
-
-Key IDs must contain only alphanumeric characters, hyphens, and underscores.
-
-## Token Claims
-
-The JWT payload contains these claims:
-
-| Claim | Description |
-|-------|-------------|
-| `root` | Base path for publish/subscribe permissions. Optional, defaulting to the top-level path |
-| `put` | Suffix, or list of suffixes, appended to root for publish permission |
-| `get` | Suffix, or list of suffixes, appended to root for subscribe permission |
-| `exp` | Expiration time (Unix timestamp) |
-| `iat` | Issued-at time (Unix timestamp) |
-
-`get` is named that way because `sub` is a reserved JWT claim.
-
-The `exp` claim is enforced for the whole session, not just at connect time. The relay closes the connection once `exp` passes, so a client must reconnect with a fresh token to continue. The same applies to mTLS: the connection is closed when the client certificate's `notAfter` is reached.
-
-### Path Matching
-
-The `root` claim sets a base path. The `put` and `get` claims are suffixes:
-
-```text
-Full publish path = root + "/" + put
-Full subscribe path = root + "/" + get
-```
-
-An empty suffix (`""`) allows access to anything under the root. Suffixes match on
-path boundaries, so `foo` grants `foo` and `foo/bar` but never `foobar`.
-
-**Examples:**
-
-| root | put | get | Can publish | Can subscribe |
-|------|-----|-----|-------------|---------------|
-| `demo` | `["my-stream"]` | `[""]` | `demo/my-stream` | `demo/*` |
-| `rooms/123` | `["alice"]` | `[""]` | `rooms/123/alice` | `rooms/123/*` |
-| `""` | `[""]` | `[""]` | Everything | Everything |
-
-### Connection Path
-
-The client's connection URL path does **not** need to match the token's `root` exactly. The connection path determines the scope of the session — all publish/subscribe operations are relative to it.
-
-- If the connection path **extends** the root (e.g., token root=`demo`, connect to `/demo/room`), permissions are narrowed to only paths under `/demo/room`.
-- If the connection path is a **parent** of the root (e.g., token root=`demo`, connect to `/`), permissions still apply but are scoped to the token's root. You can only access paths under `demo/`.
-- If the connection path is **unrelated** to the root (e.g., token root=`demo`, connect to `/other`), the connection is rejected.
-
-The connection is also rejected if the resulting permissions are empty (no publish or subscribe paths remain after scoping).
-
-### Unified Auth API (`--auth-api`)
-
-Instead of wiring `--auth-key-dir` (URL form) and `--auth-public-api` separately, a relay can resolve **everything it needs to authorize a connection in one call** with `--auth-api <url>` (env `MOQ_AUTH_API`, or `auth_api` under `[auth]` in TOML). It is mutually exclusive with `--auth-key`, `--auth-key-dir`, `--auth-public`, and `--auth-public-api` (configuring both is a startup error); `--auth-domain` still applies.
-
-Per connection the relay issues `GET <base>?root=<path>&kid=<kid>&mtls=true&transport=<transport>` over the same cached, mTLS-gated HTTP client used by the other auth fetches. All are query params (the base URL is used verbatim): `root` is the connection path (slashes preserved); `kid` is sent only when the connection carries a JWT (value taken from its header); `mtls=true` is sent only when the peer presented a verified client cert; `transport` is the connection's transport (`quic`/`websocket`/`tcp`/`unix`/`iroh`), so the API can bucket by connection type (e.g. tier the internal Unix-socket gateway traffic separately). The JSON response has four **optional** fields:
-
-- `alias` — the canonical full root to scope this connection to: the path with its first segment (a stable id, current vanity, or recently-changed vanity) resolved to the project's canonical id, the rest of the path preserved (e.g. `demo/room/cam` → `x7k2qp/room/cam`). The relay uses it verbatim, so the server owns the entire mapping. Absent → the request path is used unchanged.
-- `public` — `{ "subscribe": [...], "publish": [...] }` anonymous access prefixes (relative to the root), used when there is no JWT. Absent → no public access.
-- `key` — the verifying JWK (a JSON object, deserialized directly) for the requested `kid`. Absent → key-not-found, and the JWT is rejected.
-- `tier`: the billing tier label this connection's stats record under (an arbitrary string, e.g. `local` or `region/sjc`). Absent or empty selects the default unprefixed tier. See [Stats](/bin/relay/config#stats) for how tier labels map to track names.
-
-This lets a project stay reachable by both its stable id and its current/old vanity path, all mapping to the same broadcast tree: with the API resolving `demo` → `x7k2qp`, both `cdn.moq.dev/demo/foo` and `cdn.moq.dev/x7k2qp/foo` scope to `/x7k2qp/foo`.
-
-The token root is still checked against the path the client dialed, not the alias. A [scoped key](#scope-a-key) is immutable, so its scope has to be anchored at whichever name the tokens it signs are rooted at: anchor it at the stable id and its tokens work on stable-id paths, anchor it at a vanity name and they stop working once that name changes. Reconciling the two is tracked separately.
-
-```toml
-[auth]
-auth_api = "https://api.moq.dev/cluster/auth"
-```
-
-Unlike the standalone flags, the unified call **fails closed**: any network error, non-2xx status, or unparseable response rejects the connection. The verifying key itself comes from this call, so there is no safe fallback; the endpoint's `Cache-Control` softens transient failures. This applies to mTLS peers as well, including root (`/`) connections such as cluster peers: when an auth API is configured it is the source of truth for every connection (so it can alias and tier the root too), and a failed lookup rejects the connection so the peer reconnects and self-heals once the API recovers. The only fail-open case is when **no** auth API is configured, where the client certificate is the sole credential and the path is used unchanged.
-
-### Authenticating the relay to the auth API
-
-The outbound HTTP the relay makes for auth (`--auth-api` requests and JWK fetches) reuses the cluster client's TLS configuration. The same `--client-tls-cert` / `--client-tls-key` the relay presents when dialing cluster peers also identifies it to the auth API, and `--client-tls-root` trusts a private CA on the endpoint (env `MOQ_CLIENT_TLS_*`, or `[client.tls]` in TOML). So an auth API can require mTLS and recognize the relay by the same certificate it uses for clustering.
-
-```toml
-[client.tls]
-cert = "/etc/moq/relay-client.pem"
-key  = "/etc/moq/relay-client.key"
-root = ["/etc/moq/auth-api-ca.pem"]
-```
-
-## Supported Algorithms
-
-### Symmetric (HMAC)
-
-The same key signs and verifies. Simpler setup, but the key must be kept secret everywhere it's used.
-
-- `HS256` - HMAC with SHA-256 (default)
-- `HS384` - HMAC with SHA-384
-- `HS512` - HMAC with SHA-512
-
-### Asymmetric (RSA/ECDSA)
-
-Private key signs, public key verifies. The relay only needs the public key, so compromise of the relay doesn't leak signing capability.
-
-- `RS256`, `RS384`, `RS512` - RSA PKCS#1 v1.5
-- `PS256`, `PS384`, `PS512` - RSA PSS
-- `ES256`, `ES384` - ECDSA
-- `EdDSA` - Edwards-curve DSA
-
-## Anonymous Access
-
-The `public` setting allows unauthenticated access to a path prefix:
-
-```toml
-[auth]
-key = "my-key.jwk"
-public = "anon"  # Anyone can publish/subscribe to anon/*
-```
-
-Set `public = ""` to make everything public (development only).
-
-## mTLS Peer Authentication
-
-In addition to JWT auth, the relay can authenticate peers via mutual TLS. When
-the server is configured with a trusted root CA, any client that presents a
-certificate chaining to that CA is granted **full publish and subscribe access
-within the connection URL path**. The URL path scopes the grant exactly like a
-JWT's `root` claim, so a peer dialing `/demo` can only publish and subscribe
-under `demo/`. A peer dialing `/` (as cluster nodes do) gets an empty root and
-unscoped, cluster-wide access. The session records on the default unprefixed
-billing tier unless `--auth-mtls-tier` or the auth API's `tier` field selects a
-named tier; this only selects the stats tier used for billing and grants no extra
-permissions.
-
-This is primarily intended for relay-to-relay (clustering) authentication, as a
-simpler alternative to distributing long-lived JWTs.
-
-Client certificate presentation is **optional**: connections without a
-certificate fall through to the normal JWT path unchanged.
+Clients presenting a certificate signed by a trusted CA get full access under
+the path they dialed. A cluster peer dialing `/` gets everything, which is how
+relays authenticate to each other without long-lived JWTs.
 
 ```toml
 [server.tls]
-cert = ["/etc/moq/server.pem"]
-key  = ["/etc/moq/server.key"]
-# One or more PEM files containing the CAs trusted to sign peer certificates.
 root = ["/etc/moq/peer-ca.pem"]
+
+[client.tls]
+cert = "/etc/moq/relay.pem"    # presented on outbound dials and to the auth API
+key = "/etc/moq/relay.key"
 ```
 
-The certificate is used only to authenticate the peer: the relay verifies the
-chain against the configured CA and reads nothing else from it. A node
-advertises its own identity by setting `--cluster-mesh` to its
-externally-reachable URL, which it publishes on the cluster origin for other
-peers to discover and dial.
+## Auth API
 
-The `quinn` and `noq` QUIC backends support mTLS; configuring `tls.root` with a
-backend that does not (e.g. `quiche`) is a startup error.
-
-## Stream Listeners
-
-For trusted local workers that don't want the overhead of TLS or UDP, the relay
-can also listen for the qmux wire format directly over a plain stream: TCP
-(`--server-tcp-bind`) or a Unix socket (`--server-unix-bind`). These listeners
-authenticate **through the same path as QUIC**: a JWT (carried in the moq-lite-05
-SETUP path as `/broadcast?jwt=<token>`) is verified and scopes the session, so a
-memory-safety bug in an out-of-process gateway can reach only what its users'
-tokens permit.
-
-A connection with **no JWT** resolves through the same public-access rules as a
-tokenless QUIC client (`--auth-public` / `[auth] public`) — nothing listener
-specific. To let a local helper publish under a fixed prefix without a token,
-grant it publicly, e.g. `--auth-public-publish .stats` for a stats publisher.
-
-### TCP
+One HTTP call per connection replaces `key_dir`, `public`, and the rest:
 
 ```toml
-[server]
-bind = "[::]:443"      # QUIC; omit to run stream-only
-
-[server.tcp]
-bind = "127.0.0.1:4444"
+[auth]
+auth_api = "https://api.example.com/auth"
 ```
 
-TCP carries no peer identity, so it cannot be gated by peer credentials.
-Loopback is the safest bind; a private VPC interface is also valid. The relay
-logs a warning when the address is not loopback but does not refuse to start,
-so firewalling the port is your responsibility.
+The relay issues `GET <url>?root=<path>&kid=<kid>&mtls=true&transport=<quic|websocket|tcp|unix|iroh>`
+and expects JSON with optional fields:
 
-```bash
-moq --client-connect "tcp://127.0.0.1:4444/my-broadcast.hang?jwt=$TOKEN" import fmp4 < video.mp4
-```
+| Field | Purpose |
+| --- | --- |
+| `key` | The verifying JWK for this `kid`. |
+| `public` | `{ "subscribe": [...], "publish": [...] }` anonymous prefixes under the root. |
+| `alias` | Rewrite the root, so a vanity name and a stable id map to one broadcast tree. |
+| `tier` | The label this session's [stats](/bin/relay/config#stats) record under, for billing. |
 
-### Unix socket (with a uid/gid/pid allowlist)
+It fails closed: a network error or non-2xx rejects the connection. If the
+response carries `Cache-Control: max-age`, the relay re-asks on that cadence
+and closes sessions whose grant is withdrawn, so revoking a key or banning a
+tenant takes effect on live sessions rather than only new ones.
+`stale-if-error` says how long to keep serving through an outage (default one
+hour).
 
-A Unix socket lets the relay additionally gate the connecting process by its
-kernel credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`), so you can restrict
-access to a specific worker user. Requires the relay to be built with the `uds`
-feature. The allowlist (`--server-unix-allow-uid` / `-gid` / `-pid`) applies to
-the `unix://` listener.
+## Stream listeners
+
+The plaintext TCP and Unix-socket listeners authenticate exactly like QUIC:
+the JWT rides the `SETUP` path (`tcp://127.0.0.1:4444/room?jwt=...`), and
+tokenless connections fall back to the public rules. A Unix socket can also
+require a specific uid, gid, or pid:
 
 ```toml
 [server.unix]
 bind = "/run/moq/internal.sock"
-
-# Each list is matched independently (AND across fields, OR within a field);
-# an omitted field imposes no constraint. Empty = any local process.
-[server.unix.allow]
-uid = [1001]
-# gid = [2000]
-# pid = [12345]
+allow.uid = [1001]
 ```
 
-A connection whose credentials fail the allowlist is dropped before its SETUP is
-read. A pid requirement rejects peers whose PID the platform doesn't report
-(e.g. some macOS versions). The credential allowlist is defense-in-depth on top
-of the JWT, not a replacement for it.
-
-```bash
-moq --client-connect "unix:///run/moq/internal.sock/?jwt=$TOKEN" --broadcast my-broadcast.hang import fmp4 < video.mp4
-```
-
-### Notes
-
-Stream transports are native-only: browsers can't open raw TCP or Unix sockets,
-so the JS client doesn't support them. The plain-stream path has no TLS ALPN, so
-the MoQ version is negotiated in-band via qmux and the exact version is agreed up
-front. The negotiated version carries the request path in its SETUP (moq-lite-05
-and the moq-transport drafts both do), so a JWT/path can ride it.
-
-## Example Configurations
-
-See the [`demo/relay/`](https://github.com/moq-dev/moq/tree/main/demo/relay) directory for complete working configuration files, including authentication setup:
-
-- **Development** - [`demo/relay/root.toml`](https://github.com/moq-dev/moq/blob/main/demo/relay/root.toml) (single key with anonymous access)
-- **Production** - [`demo/relay/prod.toml`](https://github.com/moq-dev/moq/blob/main/demo/relay/prod.toml) (key and key directory options)
-
-## Library Usage
-
-### Rust
-
-- [`rs/moq-token/examples/basic.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-token/examples/basic.rs) - Symmetric key generation, signing, and verification
-- [`rs/moq-token/examples/asymmetric.rs`](https://github.com/moq-dev/moq/blob/main/rs/moq-token/examples/asymmetric.rs) - Asymmetric key pair with public key extraction
-
-### TypeScript
-
-See [`js/token/examples/sign-and-verify.ts`](https://github.com/moq-dev/moq/blob/main/js/token/examples/sign-and-verify.ts) for a complete working example of signing and verifying tokens.
-
-## See Also
-
-- [moq-token (Rust)](/lib/rs/crate/moq-token) - Rust library and CLI
-- [@moq/token](/lib/js/@moq/token) - TypeScript library and CLI
-- [Relay Configuration](/bin/relay/config) - Full config reference
+Bind TCP to loopback or a private interface; it carries no peer identity.
+These are native-only paths for gateways and stats publishers on the same host.

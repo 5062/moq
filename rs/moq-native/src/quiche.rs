@@ -1,8 +1,10 @@
 //! QUIC backend built on [`web_transport_quiche`], speaking WebTransport over HTTP/3
 //! (`https://`) or raw QUIC (`moqt://` / `moql://`).
 
+use crate::RedactedUrl;
 use crate::client::ClientConfig;
 use crate::crypto;
+use crate::quic::CongestionControl;
 use crate::quic::Resolved;
 use crate::server::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -11,8 +13,6 @@ use std::net;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use url::Url;
-use web_transport_quiche::proto::ConnectRequest;
-
 /// Re-exported because this module's public API exposes its types. A major
 /// `web-transport-quiche` bump is therefore a breaking change for this crate.
 pub use web_transport_quiche;
@@ -28,6 +28,14 @@ pub enum Error {
 	/// The URL had no host to dial and use as the TLS SNI.
 	#[error("invalid DNS name")]
 	InvalidDnsName,
+
+	/// DNS lookup failed for the URL's host.
+	#[error("DNS lookup failed")]
+	DnsLookup(#[source] std::io::Error),
+
+	/// DNS lookup succeeded but returned no usable address.
+	#[error("no DNS entries found")]
+	NoDnsEntries,
 
 	#[doc(hidden)]
 	#[deprecated(note = "fingerprint verification over http:// is now supported; this is never returned")]
@@ -58,12 +66,13 @@ pub enum Error {
 	#[error("url scheme must be 'https', 'moqt', or 'moql'")]
 	InvalidScheme,
 
-	/// quiche resolves the dial target and the TLS SNI from the same host, so the
-	/// two cannot be decoupled. Drop the override or use the quinn backend.
+	#[doc(hidden)]
+	#[deprecated(note = "TLS hostname overrides are now supported; this is never returned")]
 	#[error("client tls host_name override is not supported with the quiche backend")]
 	HostNameUnsupported,
 
-	/// quiche probes GSO from the socket and offers no knob to force it off.
+	#[doc(hidden)]
+	#[deprecated(note = "GSO can now be disabled; this is never returned")]
 	#[error("the quiche backend cannot disable GSO; drop --*-quic-gso=false or use the quinn backend")]
 	GsoUnsupported,
 
@@ -135,19 +144,59 @@ pub enum Error {
 	/// The TLS configuration was invalid. See [`crate::tls::Error`].
 	#[error(transparent)]
 	Tls(#[from] crate::tls::Error),
+
+	/// Two or more addresses were raced and every attempt failed, each paired
+	/// with its own error in dial order. All of them are kept: picking one to
+	/// report would bury a rejected certificate or a refused port behind
+	/// whichever address happened to be unroutable or to blackhole until its
+	/// timeout. A host with a single address reports that error directly instead.
+	#[error("all {} connection attempts failed: {}", .0.len(), crate::failover::describe(.0))]
+	Failover(Vec<crate::failover::Failure<Error>>),
+}
+
+impl crate::failover::Aggregate for Error {
+	fn aggregate(failures: Vec<crate::failover::Failure<Self>>) -> Self {
+		Self::Failover(failures)
+	}
+
+	fn resolve(error: Option<std::io::Error>) -> Self {
+		match error {
+			Some(error) => Self::DnsLookup(error),
+			None => Self::NoDnsEntries,
+		}
+	}
 }
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// Apply the resolved quic knobs quiche can honor to its settings.
+/// Apply the resolved QUIC settings that live in quiche's transport configuration.
 ///
-/// quiche has no keep-alive interval knob, so [`Resolved::keep_alive`] is ignored;
-/// GSO is probed from the socket and rejected up front (see [`Error::GsoUnsupported`]).
-fn apply_settings(settings: &mut web_transport_quiche::Settings, quic: Resolved) {
+/// Keep-alive and GSO are socket-driver settings, so they are applied to the
+/// client/server builders instead.
+fn apply_settings(settings: &mut web_transport_quiche::Settings, quic: &Resolved) -> Result<()> {
 	settings.initial_max_streams_bidi = quic.max_streams;
 	settings.initial_max_streams_uni = quic.max_streams;
 	settings.max_idle_timeout = Some(quic.idle_timeout);
 	settings.discover_path_mtu = quic.mtu_discovery;
+
+	settings.cc_algorithm = cc_algorithm(quic.congestion()).to_owned();
+
+	// quiche writes one file per connection itself, named after the connection ID.
+	if let Some(dir) = quic.qlog_dir() {
+		settings.qlog_dir = Some(dir.to_string_lossy().into_owned());
+		tracing::info!(dir = %dir.display(), "writing qlog");
+	}
+
+	Ok(())
+}
+
+/// The quiche controller name for a congestion control family. quiche's BBR is the
+/// v2 gcongestion port, and it takes the algorithm by name rather than by type.
+fn cc_algorithm(family: CongestionControl) -> &'static str {
+	match family {
+		CongestionControl::Loss => "cubic",
+		CongestionControl::Delay => "bbr2_gcongestion",
+	}
 }
 
 // ── Client ──────────────────────────────────────────────────────────
@@ -160,22 +209,39 @@ pub(crate) struct QuicheClient {
 	/// Whether an `http://` URL may bootstrap a pin (see [crate::tls::Client::allows_http_bootstrap]).
 	pub http_bootstrap: bool,
 	pub quic: Resolved,
+	pub host_name: Option<String>,
+	/// Stagger between Happy Eyeballs connection attempts (see [`crate::failover`]).
+	pub failover_delay: std::time::Duration,
+	/// How long the first candidate waits for the full DNS answer, RFC 8305's
+	/// Resolution Delay (see [`crate::ClientConfig::resolution_delay`]).
+	pub resolution_delay: std::time::Duration,
+	identity: Option<Arc<ClientIdentity>>,
+}
+
+struct ClientIdentity {
+	chain: Vec<CertificateDer<'static>>,
+	key: PrivateKeyDer<'static>,
 }
 
 impl QuicheClient {
 	pub fn new(config: &ClientConfig) -> Result<Self> {
-		// web-transport-quiche's ClientBuilder::connect(host, port) uses `host` for BOTH
-		// DNS resolution (the dial target) AND the TLS SNI, so a host_name override that
-		// decouples them can't be applied without an upstream API change. Fail fast at
-		// init rather than silently ignoring the override on the first connect.
-		if config.tls.host_name.is_some() {
-			return Err(Error::HostNameUnsupported);
-		}
-
 		let quic = config.quic.resolve();
-		// quiche probes GSO from the socket and has no knob to force it off.
-		if quic.gso_disabled() {
-			return Err(Error::GsoUnsupported);
+		let identity = match (&config.tls.cert, &config.tls.key) {
+			(Some(cert), Some(key)) => {
+				let (chain, key) = load_quiche_cert(cert, key)?;
+				Some(Arc::new(ClientIdentity { chain, key }))
+			}
+			(None, None) => None,
+			_ => return Err(crate::tls::Error::IncompleteClientAuth.into()),
+		};
+
+		// Warn once here rather than on every dial: the constraint is a property of
+		// the config, and a relay reconnecting to its peers would repeat it forever.
+		if config.bind.port() != 0 {
+			tracing::warn!(
+				bind = %config.bind,
+				"pinned client bind port; only the first resolved address is dialed (address failover needs an ephemeral port on this backend)"
+			);
 		}
 
 		Ok(Self {
@@ -183,6 +249,10 @@ impl QuicheClient {
 			verification: config.tls.verification()?,
 			http_bootstrap: config.tls.allows_http_bootstrap(),
 			quic,
+			host_name: config.tls.host_name.clone(),
+			failover_delay: config.resolved_failover_delay(),
+			resolution_delay: config.resolved_resolution_delay(),
+			identity,
 		})
 	}
 
@@ -220,58 +290,93 @@ impl QuicheClient {
 			_ => return Err(Error::InvalidScheme),
 		};
 
-		let mut settings = web_transport_quiche::Settings::default();
-		settings.verify_peer = !matches!(verification, Verification::Disabled);
-		settings.alpn = alpns;
-		apply_settings(&mut settings, self.quic);
-
-		let mut builder = web_transport_quiche::ez::ClientBuilder::default()
-			.with_settings(settings)
-			.with_bind(self.bind)?;
-
-		match verification {
-			// No hook: tokio-quiche's default config with verify_peer = false.
-			Verification::Disabled => {}
-			Verification::Fingerprints(hashes) => {
-				builder = builder.with_server_certificate_hashes(hashes);
-			}
+		// Resolve the trust anchors once: loading the native root store can hit the
+		// disk, which shouldn't repeat for every raced address.
+		//
+		// quiche/boringssl takes a concrete root list rather than a rustls
+		// verifier, so the platform verifier the other backends use isn't
+		// available here. Trust the native store for system roots; on
+		// platforms without one (iOS/Android) this yields nothing and the
+		// handshake fails closed.
+		let roots = match &verification {
 			Verification::Roots { custom, system } => {
-				// quiche/boringssl takes a concrete root list rather than a rustls
-				// verifier, so the platform verifier the other backends use isn't
-				// available here. Trust the native store for system roots; on
-				// platforms without one (iOS/Android) this yields nothing and the
-				// handshake fails closed.
-				let mut roots = custom;
-				if system {
+				// Quiche takes concrete trust anchors per connection rather than a
+				// verifier, so refresh the custom bundle before each handshake.
+				let mut roots = custom.refresh();
+				if *system {
 					let native = rustls_native_certs::load_native_certs();
 					for err in native.errors {
 						tracing::warn!(%err, "failed to load native root cert");
 					}
 					roots.extend(native.certs);
 				}
-				if !roots.is_empty() {
-					builder = builder.with_root_certificates(roots);
-				}
+				roots
 			}
+			_ => Vec::new(),
+		};
+
+		// Bind the first attempt now so candidate selection uses the socket's actual
+		// family and dual-stack state. Later attempts bind their own ephemeral
+		// sockets because each quiche connection must own its socket.
+		let socket = crate::bind::udp(self.bind)?;
+		let local = socket.local_addr()?;
+		let dual_stack = crate::bind::udp_is_dual_stack(&socket);
+
+		// Resolve, adapted to the bound socket's reachability; the dial below races
+		// the answers Happy Eyeballs style as they land, so neither a broken family
+		// nor a lookup still waiting on its AAAA record can stall the connect.
+		let target = url.host().ok_or(Error::InvalidDnsName)?;
+		let mut candidates =
+			crate::resolve::Candidates::resolve(target, port, self.resolution_delay).with_local(local, dual_stack);
+
+		// Each attempt binds its own socket, and a pinned non-zero source port only
+		// fits one socket at a time: an overlapping attempt would fail its bind with
+		// AddrInUse and burn a candidate for nothing. The attempts can't share a
+		// socket either (each quiche instance owns its socket and would consume the
+		// other's packets), so keep the preferred candidate only, the same single
+		// dial as before failover existed. `new` warns about this once.
+		if self.bind.port() != 0 {
+			candidates = candidates.with_limit(1);
 		}
 
-		tracing::debug!(%url, "connecting via quiche");
+		tracing::debug!(url = %RedactedUrl::new(&url), "connecting via quiche");
 
-		let mut request = web_transport_quiche::proto::ConnectRequest::new(url.clone());
-		for alpn in versions.alpns() {
-			request = request.with_protocol(alpn.to_string());
-		}
-
-		match url.scheme() {
-			"https" => {
-				// WebTransport over HTTP/3
+		// Race only the QUIC handshake: the winner alone performs the WebTransport
+		// CONNECT below, so the server sees a single request no matter how many
+		// addresses were dialed.
+		let mut first_socket = Some(socket);
+		let conn = crate::failover::race(candidates, self.failover_delay, |addr| {
+			let socket = first_socket.take();
+			let this = self.clone();
+			let alpns = alpns.clone();
+			let verification = verification.clone();
+			let roots = roots.clone();
+			let host = host.clone();
+			async move {
+				let socket = match socket {
+					Some(socket) => socket,
+					None => crate::bind::udp(this.bind)?,
+				};
+				let builder = this.builder(socket, alpns, &verification, roots, &host)?;
 				let conn = builder
-					.connect(&host, port)
+					.connect(&addr.ip().to_string(), addr.port())
 					.await
 					.map_err(Error::Connect)?
 					.established()
 					.await
 					.map_err(Error::Establish)?;
+				Ok::<_, Error>(conn)
+			}
+		})
+		.await?;
+
+		match url.scheme() {
+			"https" => {
+				// WebTransport over HTTP/3
+				let mut request = web_transport_quiche::proto::ConnectRequest::new(url.clone());
+				for alpn in versions.alpns() {
+					request = request.with_protocol(alpn.to_string());
+				}
 				let session = web_transport_quiche::Connection::connect(conn, request)
 					.await
 					.map_err(map_client_error)?;
@@ -279,22 +384,64 @@ impl QuicheClient {
 			}
 			"moqt" | "moql" => {
 				// Raw QUIC mode
-				let conn = builder
-					.connect(&host, port)
-					.await
-					.map_err(Error::Connect)?
-					.established()
-					.await
-					.map_err(Error::Establish)?;
-
 				let alpn = conn.alpn().ok_or(Error::MissingAlpn)?;
-				let alpn = std::str::from_utf8(&alpn)?;
+				std::str::from_utf8(&alpn)?;
 
-				let response = web_transport_quiche::proto::ConnectResponse::OK.with_protocol(alpn);
-				Ok(web_transport_quiche::Connection::raw(conn, request, response))
+				Ok(web_transport_quiche::Connection::raw(conn))
 			}
 			_ => unreachable!("unsupported URL scheme: {}", url.scheme()),
 		}
+	}
+
+	/// Assemble the per-attempt client builder: settings, its bound socket, SNI,
+	/// client identity, and the verification policy
+	/// (with `roots` already resolved by the caller).
+	fn builder(
+		&self,
+		socket: net::UdpSocket,
+		alpns: Vec<Vec<u8>>,
+		verification: &crate::tls::Verification,
+		roots: Vec<CertificateDer<'static>>,
+		host: &str,
+	) -> Result<web_transport_quiche::ez::ClientBuilder> {
+		use crate::tls::Verification;
+
+		let mut settings = web_transport_quiche::Settings::default();
+		settings.verify_peer = !matches!(verification, Verification::Disabled);
+		settings.alpn = alpns;
+		apply_settings(&mut settings, &self.quic)?;
+
+		let mut builder = web_transport_quiche::ez::ClientBuilder::default()
+			.with_settings(settings)
+			.with_gso(self.quic.gso.unwrap_or(true))
+			.with_socket(socket)?;
+
+		if let Some(interval) = self.quic.keep_alive {
+			builder = builder.with_keep_alive(interval);
+		}
+
+		// The builder dials a resolved IP, so always set the original hostname
+		// explicitly for SNI and verification unless the caller overrides it.
+		builder = builder.with_server_name(self.host_name.as_deref().unwrap_or(host));
+
+		if let Some(identity) = &self.identity {
+			builder = builder.with_single_cert(identity.chain.clone(), identity.key.clone_key());
+		}
+
+		match verification {
+			// No hook: tokio-quiche's default config with verify_peer = false.
+			Verification::Disabled => {}
+			Verification::Fingerprints(hashes) => {
+				builder = builder.with_server_certificate_hashes(hashes.clone());
+			}
+			Verification::Roots { .. } => {
+				if !roots.is_empty() {
+					builder = builder.with_root_certificates(roots);
+				}
+			}
+		}
+
+		Ok(builder)
 	}
 }
 
@@ -308,7 +455,7 @@ async fn fetch_fingerprint(url: &Url) -> Result<[u8; 32]> {
 	fp.set_query(None);
 	fp.set_fragment(None);
 
-	tracing::warn!(url = %fp, "performing insecure HTTP request for certificate fingerprint");
+	tracing::warn!(url = %RedactedUrl::new(&fp), "performing insecure HTTP request for certificate fingerprint");
 
 	let resp = reqwest::get(fp.as_str())
 		.await
@@ -325,6 +472,34 @@ impl Error {
 		match self {
 			Self::ConnectRejected(err) => Some(*err),
 			Self::ClientConnect(err) => classify_client_error(err),
+			Self::Failover(failures) => failures.iter().find_map(|failure| failure.error.connect_error()),
+			_ => None,
+		}
+	}
+
+	/// The HTTP status a server answered with, if it answered with one at all.
+	///
+	/// Two places see a real status: the insecure `http://` fingerprint bootstrap, and the
+	/// WebTransport CONNECT response. See [`crate::Error::status`].
+	pub(crate) fn status(&self) -> Option<u16> {
+		match self {
+			Self::FetchFingerprint(err) | Self::FingerprintStatus(err) | Self::ReadFingerprint(err) => {
+				err.status().map(|status| status.as_u16())
+			}
+			Self::ClientConnect(err) => client_status(err),
+			// Every raced address has to have answered, and answered with something not worth
+			// repeating, before the set counts as settled: one address refusing says nothing about
+			// the others, which may simply have been unroutable.
+			Self::Failover(failures) => {
+				let mut settled = None;
+				for failure in failures {
+					match failure.error.status() {
+						Some(status) if !crate::error::status_retryable(status) => settled = Some(status),
+						_ => return None,
+					}
+				}
+				settled
+			}
 			_ => None,
 		}
 	}
@@ -339,26 +514,35 @@ fn map_client_error(err: web_transport_quiche::ClientError) -> Error {
 }
 
 fn classify_client_error(err: &web_transport_quiche::ClientError) -> Option<crate::ConnectError> {
+	client_status(err).and_then(crate::ConnectError::from_status_u16)
+}
+
+/// The HTTP status the server answered the WebTransport CONNECT with, when it answered with one at
+/// all (as opposed to the connection failing underneath the request).
+///
+/// Both classifications read this: [`classify_client_error`] turns an auth status into a
+/// [`crate::ConnectError`], and [`Error::status`] hands it to the caller, whose backoff consults
+/// the status. A `404` or `405` is the server's settled answer, so retrying
+/// it just burns the reconnect budget on a URL that will never work.
+fn client_status(err: &web_transport_quiche::ClientError) -> Option<u16> {
 	match err {
-		web_transport_quiche::ClientError::Connect(err) => classify_connect_error(err),
+		web_transport_quiche::ClientError::Connect(err) => connect_status(err),
 		_ => None,
 	}
 }
 
-fn classify_connect_error(err: &web_transport_quiche::h3::ConnectError) -> Option<crate::ConnectError> {
+fn connect_status(err: &web_transport_quiche::h3::ConnectError) -> Option<u16> {
 	match err {
-		web_transport_quiche::h3::ConnectError::Status(status) => crate::ConnectError::from_status_u16(status.as_u16()),
-		web_transport_quiche::h3::ConnectError::Proto(err) => classify_proto_error(err),
+		web_transport_quiche::h3::ConnectError::Status(status) => Some(status.as_u16()),
+		web_transport_quiche::h3::ConnectError::Proto(err) => proto_status(err),
 		_ => None,
 	}
 }
 
-fn classify_proto_error(err: &web_transport_quiche::proto::ConnectError) -> Option<crate::ConnectError> {
+fn proto_status(err: &web_transport_quiche::proto::ConnectError) -> Option<u16> {
 	match err {
 		web_transport_quiche::proto::ConnectError::ErrorStatus(status)
-		| web_transport_quiche::proto::ConnectError::WrongStatus(Some(status)) => {
-			crate::ConnectError::from_status_u16(status.as_u16())
-		}
+		| web_transport_quiche::proto::ConnectError::WrongStatus(Some(status)) => Some(status.as_u16()),
 		_ => None,
 	}
 }
@@ -377,13 +561,10 @@ impl QuicheServer {
 		}
 
 		let quic = config.quic.resolve();
-		// quiche probes GSO from the socket and has no knob to force it off.
-		if quic.gso_disabled() {
-			return Err(Error::GsoUnsupported);
-		}
 
 		let listen =
 			crate::util::resolve(config.bind.as_deref(), crate::server::DEFAULT_BIND).map_err(Error::ResolveBind)?;
+		let socket = crate::bind::udp(listen)?;
 
 		let (chain, key) = if !config.tls.generate.is_empty() {
 			generate_quiche_cert(&config.tls.generate)?
@@ -423,11 +604,32 @@ impl QuicheServer {
 
 		let mut settings = web_transport_quiche::Settings::default();
 		settings.alpn = alpns;
-		apply_settings(&mut settings, quic);
+		apply_settings(&mut settings, &quic)?;
 
-		let server = web_transport_quiche::ez::ServerBuilder::default()
+		let mut builder = web_transport_quiche::ez::ServerBuilder::default()
 			.with_settings(settings)
-			.with_bind(listen)?
+			.with_gso(quic.gso.unwrap_or(true));
+
+		if let Some(interval) = quic.keep_alive {
+			builder = builder.with_keep_alive(interval);
+		}
+
+		if !config.tls.root.is_empty() {
+			tracing::warn!("the quiche backend snapshots server mTLS roots; restart after rotating --server-tls-root");
+			let roots = config
+				.tls
+				.root
+				.iter()
+				.map(|path| crate::tls::read_certs(path))
+				.collect::<crate::tls::Result<Vec<_>>>()?
+				.into_iter()
+				.flatten()
+				.collect();
+			builder = builder.with_client_auth(web_transport_quiche::ClientAuth::Optional(roots));
+		}
+
+		let server = builder
+			.with_socket(socket)?
 			.with_single_cert(chain, key)
 			.map_err(Error::ServerBuild)?;
 
@@ -497,17 +699,14 @@ fn generate_quiche_cert(
 
 /// A raw QUIC connection request via the quiche backend (not using HTTP/3).
 /// Accept a quiche QUIC connection, negotiate WebTransport or raw moq, and complete the
-/// handshake (a `200 OK` for WebTransport). Returns the established connection plus the
-/// request URL. The quiche backend exposes no client-cert identity, so the identity is
-/// always `None`; raw QUIC carries no request URL (the path rides the SETUP instead).
+/// handshake (a `200 OK` for WebTransport). Returns the established connection, the request
+/// URL and any validated client identity, and the dialed authority (the CONNECT authority
+/// on WebTransport, the TLS SNI on raw QUIC). Raw QUIC carries no request URL because the
+/// path rides the SETUP instead.
 pub(crate) async fn accept(
 	incoming: web_transport_quiche::ez::Incoming,
 	alpns: Vec<&'static str>,
-) -> Result<(
-	web_transport_quiche::Connection,
-	Option<Url>,
-	Option<crate::tls::PeerIdentity>,
-)> {
+) -> Result<crate::server::Accepted<web_transport_quiche::Connection>> {
 	tracing::debug!(ip = %incoming.peer_addr(), "accepting via quiche");
 
 	// Accept the connection and wait for it to be established
@@ -516,6 +715,7 @@ pub(crate) async fn accept(
 	// Get the negotiated ALPN from the established connection
 	let alpn = conn.alpn().ok_or(Error::MissingAlpn)?;
 	let alpn = std::str::from_utf8(&alpn)?;
+	let identity = conn.peer_certificates().map(crate::tls::PeerIdentity::from_chain);
 	tracing::debug!(ip = %conn.peer_addr(), ?alpn, "accepted via quiche");
 
 	match alpn {
@@ -525,6 +725,8 @@ pub(crate) async fn accept(
 				.await
 				.map_err(Error::AcceptRequest)?;
 			let url = Some(request.url.clone());
+			// The authority the client put in its CONNECT URL.
+			let authority = request.url.host_str().filter(|h| !h.is_empty()).map(str::to_owned);
 
 			let mut response = web_transport_quiche::proto::ConnectResponse::OK;
 			// Pick the first sub-protocol that we actually support.
@@ -533,18 +735,57 @@ pub(crate) async fn accept(
 				response = response.with_protocol(protocol);
 			}
 			let session = request.respond(response).await.map_err(Error::Accept)?;
-			Ok((session, url, None))
+			Ok(crate::server::Accepted {
+				session,
+				url,
+				identity,
+				authority,
+			})
 		}
 		// Recognize any moq ALPN this server actually offered (its configured versions),
 		// not the global default set, so opt-in / work-in-progress versions (e.g.
 		// moq-lite-06-wip) that are deliberately absent from `moq_net::ALPNS` still work.
 		alpn if alpns.contains(&alpn) => {
-			let request = ConnectRequest::new("moqt://".to_string().parse::<Url>().unwrap());
-			let response = web_transport_quiche::proto::ConnectResponse::OK.with_protocol(alpn);
-			// Raw QUIC carries no request URL; the path rides the SETUP.
-			let session = web_transport_quiche::Connection::raw(conn, request, response);
-			Ok((session, None, None))
+			// Raw QUIC carries no request URL; the path rides the SETUP. The TLS SNI is the
+			// only authority the client can offer here, and it is optional.
+			let authority = conn.server_name().filter(|h| !h.is_empty());
+			let session = web_transport_quiche::Connection::raw(conn);
+			Ok(crate::server::Accepted {
+				session,
+				url: None,
+				identity,
+				authority,
+			})
 		}
 		_ => Err(Error::UnsupportedAlpn(alpn.to_string())),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// quiche takes its controller by name, so a typo here is only caught when a
+	/// connection is built. Pin the strings against the set quiche's
+	/// `CongestionControlAlgorithm::from_str` accepts.
+	#[test]
+	fn cc_algorithm_names_are_valid() {
+		assert_eq!(cc_algorithm(CongestionControl::Loss), "cubic");
+		assert_eq!(cc_algorithm(CongestionControl::Delay), "bbr2_gcongestion");
+	}
+
+	/// A selected family must reach the settings quiche is built from, and an unset
+	/// one must land on BBR rather than quiche's own CUBIC default.
+	#[test]
+	fn apply_settings_writes_cc_algorithm() {
+		let mut quic = crate::quic::Client::default();
+		let mut settings = web_transport_quiche::Settings::default();
+
+		apply_settings(&mut settings, &quic.resolve()).unwrap();
+		assert_eq!(settings.cc_algorithm, "bbr2_gcongestion");
+
+		quic.congestion_control = Some(CongestionControl::Loss);
+		apply_settings(&mut settings, &quic.resolve()).unwrap();
+		assert_eq!(settings.cc_algorithm, "cubic");
 	}
 }

@@ -7,6 +7,118 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.12](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.11...moq-gst-v0.3.12) - 2026-09-17
+
+### Added
+
+- *(moq-gst)* expose connection statistics ([#3679](https://github.com/moq-dev/moq/pull/3679))
+
+## [0.3.11](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.10...moq-gst-v0.3.11) - 2026-09-13
+
+### Other
+
+- updated the following local packages: moq-net, moq-native, hang, moq-mux
+
+## [0.3.10](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.9...moq-gst-v0.3.10) - 2026-09-09
+
+### Fixed
+
+- *(moq-net)* answer for a name the broadcast never served ([#3366](https://github.com/moq-dev/moq/pull/3366))
+
+## [0.3.9](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.8...moq-gst-v0.3.9) - 2026-09-02
+
+### Fixed
+
+- *(packaging)* render nfpm environment variables ([#3340](https://github.com/moq-dev/moq/pull/3340))
+
+## [0.3.8](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.7...moq-gst-v0.3.8) - 2026-09-01
+
+### Added
+
+- *(moq-gst)* expose sink-pad publication lifecycle ([#2998](https://github.com/moq-dev/moq/pull/2998))
+
+### Fixed
+
+- *(moq-gst)* keep one rendition's subscribe off the catalog loop ([#3130](https://github.com/moq-dev/moq/pull/3130))
+- *(moq-gst)* tie the session's lifetime to the state transition ([#3101](https://github.com/moq-dev/moq/pull/3101))
+- *(moq-gst)* let a flush restart a pad that already sent EOS ([#3104](https://github.com/moq-dev/moq/pull/3104))
+- *(moq-gst)* scope a terminal session error to the session that earned it ([#3102](https://github.com/moq-dev/moq/pull/3102))
+
+### Other
+
+- *(rs)* point shared dependencies at [workspace.dependencies] ([#3098](https://github.com/moq-dev/moq/pull/3098))
+
+## [0.3.7](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.6...moq-gst-v0.3.7) - 2026-08-24
+
+### Added
+
+- *(moq-gst)* publish opaque application data tracks
+- *(moq-gst)* let sink pads name the track they publish ([#2983](https://github.com/moq-dev/moq/pull/2983))
+
+### Fixed
+
+- *(moq-gst)* make startup properties READY-only ([#2982](https://github.com/moq-dev/moq/pull/2982))
+
+### Other
+
+- name release archives after their tag and publish SHA256SUMS ([#2995](https://github.com/moq-dev/moq/pull/2995))
+
+## [0.3.6](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.5...moq-gst-v0.3.6) - 2026-08-20
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.3.5](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.4...moq-gst-v0.3.5) - 2026-08-07
+
+### Other
+
+- drop Intel macOS release targets ([#2715](https://github.com/moq-dev/moq/pull/2715))
+
+## [0.3.4](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.3...moq-gst-v0.3.4) - 2026-08-06
+
+### Added
+
+- fail-fast retries: jittered backoff bounded by time, not error type ([#2647](https://github.com/moq-dev/moq/pull/2647))
+
+## [0.3.3](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.2...moq-gst-v0.3.3) - 2026-07-25
+
+### Fixed
+
+- *(opus)* propagate pre-skip and encoder controls ([#2492](https://github.com/moq-dev/moq/pull/2492))
+
+## [0.3.2](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.1...moq-gst-v0.3.2) - 2026-07-24
+
+### Other
+
+- updated the following local packages: moq-mux
+
+## [0.3.1](https://github.com/moq-dev/moq/compare/moq-gst-v0.3.0...moq-gst-v0.3.1) - 2026-07-23
+
+### Other
+
+- *(rust)* pin the toolchain and correct the MSRV claims ([#2462](https://github.com/moq-dev/moq/pull/2462))
+
+## [0.3.0](https://github.com/moq-dev/moq/compare/moq-gst-v0.2.12...moq-gst-v0.3.0) - 2026-07-22
+
+### Added
+
+- *(net)* unannounce as soon as the last route detaches ([#2419](https://github.com/moq-dev/moq/pull/2419))
+- *(moq-video)* [**breaking**] adapt the encoder bitrate to the congestion-control estimate ([#2303](https://github.com/moq-dev/moq/pull/2303))
+
+### Fixed
+
+- [**breaking**] correct catalog, timeline, token, and teardown contracts found in API review ([#2439](https://github.com/moq-dev/moq/pull/2439))
+
+### Other
+
+- [**breaking**] pre-bump API polish across the release batch ([#2423](https://github.com/moq-dev/moq/pull/2423))
+- compile doc examples across the workspace ([#2421](https://github.com/moq-dev/moq/pull/2421))
+- *(net)* [**breaking**] route everything through create_broadcast, gate announce on Route.live ([#2396](https://github.com/moq-dev/moq/pull/2396))
+- *(hang)* [**breaking**] non_exhaustive catalog sections, shared container::track_info, hang draft catch-up ([#2341](https://github.com/moq-dev/moq/pull/2341))
+- Merge branch 'main' into dev
+- Merge branch 'main' into dev
+
 ## [0.2.12](https://github.com/moq-dev/moq/compare/moq-gst-v0.2.11...moq-gst-v0.2.12) - 2026-07-15
 
 ### Fixed

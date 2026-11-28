@@ -1,7 +1,7 @@
 use crate::origin;
 use crate::{
-	ALPN_14, ALPN_15, ALPN_16, ALPN_17, ALPN_18, ALPN_19, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05,
-	ALPN_LITE_06_WIP, Consume, Driver, Error, NEGOTIATED, Session, Version, Versions,
+	ALPN_14, ALPN_15, ALPN_16, ALPN_17, ALPN_18, ALPN_19, ALPN_20, ALPN_21, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04,
+	ALPN_LITE_05, ALPN_LITE_06_WIP, Consume, Driver, Error, NEGOTIATED, Session, Version, Versions,
 	coding::{self, Decode, Encode, Stream},
 	ietf, lite, setup, stats,
 };
@@ -11,9 +11,11 @@ use crate::{
 pub struct Client {
 	publish: Option<origin::Consumer>,
 	subscribe: Option<origin::Producer>,
-	stats: stats::Handle,
+	stats: stats::Session,
 	versions: Versions,
 	setup_path: Option<String>,
+	cost: Option<u64>,
+	peer_origin: Option<crate::Origin>,
 }
 
 impl Client {
@@ -37,10 +39,11 @@ impl Client {
 		self
 	}
 
-	/// Attach a tier-scoped [`stats::Handle`]. Per-broadcast and per-subscription
-	/// counters will be bumped through this handle for the lifetime of the session.
-	/// Pass [`stats::Handle::default`] (a no-op handle) to opt out.
-	pub fn with_stats(mut self, stats: stats::Handle) -> Self {
+	/// Attach a per-connection [`stats::Session`] context. The session's publish
+	/// (egress) and subscribe (ingress) origin handles are tagged with it, so all
+	/// traffic counters are attributed through the model for this session's lifetime.
+	/// Pass [`stats::Session::default`] (a no-op context) to opt out.
+	pub fn with_stats(mut self, stats: stats::Session) -> Self {
 		self.stats = stats;
 		self
 	}
@@ -65,12 +68,57 @@ impl Client {
 	///
 	/// Only for transports that carry no request URI of their own (native QUIC, qmux
 	/// over TCP/TLS, unix sockets), so the server learns which path the client wants.
+	/// Append `?` and the URI query when there is one: that is how a credential in the
+	/// query (`?jwt=`) reaches the server.
 	/// Bindings that already carry a URI (WebTransport, qmux over WebSocket) convey
 	/// the path there and MUST NOT send this; a server is entitled to treat it as a
 	/// protocol violation. An empty path is equivalent to omitting it. Ignored by
 	/// versions with no in-band request path (lite 01-04).
 	pub fn with_path(mut self, path: impl Into<String>) -> Self {
 		self.setup_path = Some(path.into());
+		self
+	}
+
+	/// Price this link, in the units the rest of the mesh uses (moq-lite-06+, and
+	/// `moqt-17`+ via the MoQ Cluster extension).
+	///
+	/// The dialer is the side that knows what a link costs, because it chose the peer:
+	/// use `0` for a sibling in the same datacenter and something large for another
+	/// region across a metered backbone. So this prices both directions. We add it to
+	/// the route cost of every announcement the peer sends us, and declare it in our
+	/// SETUP so the peer adds it to every announcement we send, which is what a server
+	/// accepting an anonymous connection needs: it cannot tell a sibling from a
+	/// stranger, so it has no price of its own to apply.
+	///
+	/// A price the peer declares applies only where we set none. An unpriced link costs
+	/// `1`, which makes the cost track the hop count and so reproduces plain
+	/// shortest-path routing.
+	pub fn with_cost(mut self, cost: u64) -> Self {
+		self.cost = Some(cost);
+		self
+	}
+
+	/// Assign an origin (hop) id to the peer, used whenever the peer doesn't declare
+	/// one itself.
+	///
+	/// Some relays never declare their identity: moq-lite peers without the hops
+	/// extension, and moq-transport peers that don't negotiate the MoQ Cluster
+	/// extension (or predate it, on `moqt-16` and earlier).
+	/// Broadcasts received from such a peer are normally attributed to the reserved
+	/// origin 0 ("unknown"), which identifies nothing: it never proves continuity,
+	/// so their advertisements neither splice nor survive a restart in place. This
+	/// knob pins a real identity instead, exactly as if the peer had declared it:
+	///
+	/// - broadcasts received from the peer carry `origin` in their hop chains, so
+	///   every session dialing the same relay (with the same id) resolves to one
+	///   route and loop checks can recognize it;
+	/// - broadcasts whose hop chain already contains `origin` are neither announced
+	///   nor served back to the peer, preventing an echo through a relay that does
+	///   no loop detection of its own.
+	///
+	/// An identity the peer does declare wins over this one.
+	pub fn with_peer_origin(mut self, origin: crate::Origin) -> Self {
+		self.peer_origin = Some(origin);
 		self
 	}
 
@@ -82,76 +130,55 @@ impl Client {
 			tracing::warn!("not publishing or consuming anything");
 		}
 
+		// Tag the origin pair with the stats context: reads through the publish
+		// (egress) consumer and writes through the subscribe (ingress) producer are
+		// then attributed by the model. One shared context, so presence and viewer
+		// counts are never double-attributed across the two halves.
+		let publish = self.publish.clone().map(|origin| origin.with_stats(self.stats.clone()));
+		let subscribe = self
+			.subscribe
+			.clone()
+			.map(|origin| origin.with_stats(self.stats.clone()));
+
+		// An assigned peer identity means subscriptions from the peer resolve to a
+		// source whose hop chain excludes it, the same split-horizon rule applied
+		// when a peer declares its own id. Announce filtering is per-protocol and
+		// handled inside each publisher.
+		let publish = match self.peer_origin {
+			Some(peer) => publish.map(|origin| origin.excluding(peer)),
+			None => publish,
+		};
+
 		// If ALPN was used to negotiate the version, use the appropriate encoding.
 		// Default to IETF 14 if no ALPN was used and we'll negotiate the version later.
 		let (encoding, supported) = match session.protocol() {
-			Some(ALPN_19) => {
-				let v = self
-					.versions
-					.select(Version::Ietf(ietf::Version::Draft19))
-					.ok_or(Error::Version)?;
+			Some(alpn @ (ALPN_21 | ALPN_20 | ALPN_19 | ALPN_18 | ALPN_17)) => {
+				let draft = match alpn {
+					ALPN_21 => ietf::Version::Draft21,
+					ALPN_20 => ietf::Version::Draft20,
+					ALPN_19 => ietf::Version::Draft19,
+					ALPN_18 => ietf::Version::Draft18,
+					_ => ietf::Version::Draft17,
+				};
 
-				// Draft-17+: SETUP is exchanged by the connection driver.
-				let protocol = ietf::start(
-					session.clone(),
-					None,
-					None,
-					true,
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
-					ietf::Version::Draft19,
-					self.setup_path.clone(),
-					None,
-				)?;
-
-				tracing::debug!(version = ?v, "connected");
-				return Ok(Session::new(session, v, None, protocol));
-			}
-			Some(ALPN_18) => {
-				let v = self
-					.versions
-					.select(Version::Ietf(ietf::Version::Draft18))
-					.ok_or(Error::Version)?;
+				let v = self.versions.select(Version::Ietf(draft)).ok_or(Error::Version)?;
 
 				// Draft-17+: SETUP is exchanged by the connection driver.
 				// We advertise the request path in our SETUP for URL-less transports.
-				let protocol = ietf::start(
-					session.clone(),
-					None,
-					None,
-					true,
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
-					ietf::Version::Draft18,
-					self.setup_path.clone(),
-					None,
-				)?;
-
-				tracing::debug!(version = ?v, "connected");
-				return Ok(Session::new(session, v, None, protocol));
-			}
-			Some(ALPN_17) => {
-				let v = self
-					.versions
-					.select(Version::Ietf(ietf::Version::Draft17))
-					.ok_or(Error::Version)?;
-
-				// Draft-17+: SETUP is exchanged by the connection driver.
-				// We advertise the request path in our SETUP for URL-less transports.
-				let protocol = ietf::start(
-					session.clone(),
-					None,
-					None,
-					true,
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
-					ietf::Version::Draft17,
-					self.setup_path.clone(),
-					None,
-				)?;
+				let protocol = ietf::start(ietf::Config {
+					session: session.clone(),
+					setup: None,
+					request_id_max: None,
+					client: true,
+					publish: publish.clone(),
+					subscribe: subscribe.clone(),
+					peer_origin: self.peer_origin,
+					cost: self.cost,
+					version: draft,
+					path: self.setup_path.clone(),
+					peer_setup_stream: None,
+					peer_declared: None,
+				})?;
 
 				tracing::debug!(version = ?v, "connected");
 				return Ok(Session::new(session, v, None, protocol));
@@ -184,61 +211,60 @@ impl Client {
 				};
 				self.versions.select(Version::Lite(version)).ok_or(Error::Version)?;
 
-				// Advertise our capabilities (we report send bitrate; we don't pad) plus
+				// Advertise our capabilities (we report what the transport measures; we
+				// don't pad) plus
 				// the request path on URI-less transports, and the direction we intend to
 				// use so the server can reject a token that lacks the matching scope during
 				// the handshake instead of silently carrying no media.
 				let our_setup = lite::Setup {
-					probe: lite::ProbeLevel::Report,
+					probe: lite::ProbeLevel::detect(&session),
 					path: self.setup_path.clone(),
 					role: lite::Role::from_origins(self.publish.is_some(), self.subscribe.is_some()),
+					cost: self.cost,
+					// Filled by `lite::start` from the attached origin handles.
+					origin: None,
 				};
 
-				let start = lite::start(
-					session.clone(),
-					None,
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
+				let start = lite::start(lite::Config {
+					session: session.clone(),
+					setup_stream: None,
+					publish: publish.clone(),
+					subscribe: subscribe.clone(),
+					peer_origin: self.peer_origin,
 					version,
 					our_setup,
-					None,
-				)?;
+					peer_setup: None,
+				})?;
 
-				// Block until the initial announce set has landed (Lite05+ reports it
-				// via AnnounceOk + N), so a `request_broadcast()` for a live path resolves
-				// immediately instead of racing announcement gossip.
-				let (session, mut driver) = Session::new(session, version.into(), start.recv_bandwidth, start.driver);
-				driver.wait_ready(start.connecting.ready()).await;
-
-				return Ok((session, driver));
+				return Ok(Session::new(
+					session,
+					version.into(),
+					start.recv_bandwidth,
+					start.driver,
+				));
 			}
 			Some(ALPN_LITE_04) => {
 				self.versions
 					.select(Version::Lite(lite::Version::Lite04))
 					.ok_or(Error::Version)?;
 
-				let start = lite::start(
-					session.clone(),
-					None,
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
-					lite::Version::Lite04,
-					lite::Setup::default(),
-					None,
-				)?;
+				let start = lite::start(lite::Config {
+					session: session.clone(),
+					setup_stream: None,
+					publish: publish.clone(),
+					subscribe: subscribe.clone(),
+					peer_origin: self.peer_origin,
+					version: lite::Version::Lite04,
+					our_setup: lite::Setup::default(),
+					peer_setup: None,
+				})?;
 
-				// Lite04 has no initial-set boundary, so this resolves immediately.
-				let (session, mut driver) = Session::new(
+				return Ok(Session::new(
 					session,
 					lite::Version::Lite04.into(),
 					start.recv_bandwidth,
 					start.driver,
-				);
-				driver.wait_ready(start.connecting.ready()).await;
-
-				return Ok((session, driver));
+				));
 			}
 			Some(ALPN_LITE_03) => {
 				self.versions
@@ -246,27 +272,23 @@ impl Client {
 					.ok_or(Error::Version)?;
 
 				// Starting with draft-03, there's no more SETUP control stream.
-				let start = lite::start(
-					session.clone(),
-					None,
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
-					lite::Version::Lite03,
-					lite::Setup::default(),
-					None,
-				)?;
+				let start = lite::start(lite::Config {
+					session: session.clone(),
+					setup_stream: None,
+					publish: publish.clone(),
+					subscribe: subscribe.clone(),
+					peer_origin: self.peer_origin,
+					version: lite::Version::Lite03,
+					our_setup: lite::Setup::default(),
+					peer_setup: None,
+				})?;
 
-				// Lite03 has no initial-set boundary, so this resolves immediately.
-				let (session, mut driver) = Session::new(
+				return Ok(Session::new(
 					session,
 					lite::Version::Lite03.into(),
 					start.recv_bandwidth,
 					start.driver,
-				);
-				driver.wait_ready(start.connecting.ready()).await;
-
-				return Ok((session, driver));
+				));
 			}
 			Some(ALPN_LITE) | None => {
 				let supported = self.versions.filter(&NEGOTIATED.into()).ok_or(Error::Version)?;
@@ -287,6 +309,7 @@ impl Client {
 		if let Some(path) = &self.setup_path {
 			parameters.set_bytes(ietf::ParameterBytes::Path, path.clone().into_bytes());
 		}
+		ietf::solicit::into_setup(&mut parameters, ietf_encoding);
 		let parameters = parameters.encode_bytes(ietf_encoding)?;
 
 		let client = setup::Client {
@@ -304,57 +327,57 @@ impl Client {
 			.copied()
 			.ok_or(Error::Version)?;
 
-		let (recv_bw, protocol, connecting) = match version {
+		let (recv_bw, protocol) = match version {
 			Version::Lite(v) => {
 				let stream = stream.with_version(v);
-				let start = lite::start(
-					session.clone(),
-					Some(stream),
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
-					v,
+				let start = lite::start(lite::Config {
+					session: session.clone(),
+					setup_stream: Some(stream),
+					publish: publish.clone(),
+					subscribe: subscribe.clone(),
+					peer_origin: self.peer_origin,
+					version: v,
 					// This path only handles versions negotiated via the bidi SETUP exchange
 					// (pre-lite-05), which have no Setup Stream.
-					lite::Setup::default(),
-					None,
-				)?;
+					our_setup: lite::Setup::default(),
+					peer_setup: None,
+				})?;
 
-				(start.recv_bandwidth, start.driver, Some(start.connecting))
+				(start.recv_bandwidth, start.driver)
 			}
 			Version::Ietf(v) => {
-				// Decode the parameters to get the initial request ID.
+				// Decode the parameters to get the initial request ID and what the server
+				// requires of us.
 				let parameters = ietf::Parameters::decode(&mut server.parameters, v)?;
 				let request_id_max = parameters
 					.get_varint(ietf::ParameterVarInt::MaxRequestId)
 					.map(ietf::RequestId);
+				let peer_declared = ietf::peer::Peer {
+					solicit: ietf::solicit::from_setup(&parameters, v)?,
+					..Default::default()
+				};
 
 				let stream = stream.with_version(v);
 				// Draft 14-16: the path rode in the bidi SETUP above, not the uni one.
-				let protocol = ietf::start(
-					session.clone(),
-					Some(stream),
+				let protocol = ietf::start(ietf::Config {
+					session: session.clone(),
+					setup: Some(stream),
 					request_id_max,
-					true,
-					self.publish.clone(),
-					self.subscribe.clone(),
-					self.stats.clone(),
-					v,
-					None,
-					None,
-				)?;
-				(None, protocol, None)
+					client: true,
+					publish: publish.clone(),
+					subscribe: subscribe.clone(),
+					peer_origin: self.peer_origin,
+					cost: self.cost,
+					version: v,
+					path: None,
+					peer_setup_stream: None,
+					peer_declared: Some(peer_declared),
+				})?;
+				(None, protocol)
 			}
 		};
 
-		let (session, mut driver) = Session::new(session, version, recv_bw, protocol);
-		if let Some(connecting) = connecting {
-			// Block until the initial announce set has landed (for versions that
-			// report one); resolves immediately otherwise.
-			driver.wait_ready(connecting.ready()).await;
-		}
-
-		Ok((session, driver))
+		Ok(Session::new(session, version, recv_bw, protocol))
 	}
 }
 
@@ -589,7 +612,10 @@ mod tests {
 			.into(),
 		);
 
-		let _connection = client.connect(fake.clone()).await.unwrap();
+		// `connect` returns as soon as the handshake completes and never polls the driver,
+		// so the session makes no progress (and never closes) unless we drive it here.
+		let (_session, driver) = client.connect(fake.clone()).await.unwrap();
+		let _driver = tokio::spawn(driver);
 
 		// Verify the client setup was encoded using Draft14 framing (ALPN_LITE fallback path).
 		let mut setup_bytes = Bytes::from(fake.control_writes());
@@ -612,6 +638,32 @@ mod tests {
 		// auto-created origin's first interaction with a Lite01 peer trips.
 		let (code, _) = fake.wait_for_first_close().await;
 		assert_ne!(code, Error::Version.to_code(), "SessionInfo failed to decode");
+	}
+
+	/// `connect` must not depend on the peer answering. A peer that opens the announce
+	/// stream and then says nothing (or promises a count it never delivers) used to hold
+	/// `connect` for the life of the session, since it waited for the initial announce
+	/// set. Resolving a path you need is `announced_broadcast`'s job, which waits for
+	/// that path rather than for the peer to finish talking.
+	#[tokio::test(start_paused = true)]
+	async fn connect_does_not_wait_for_the_peer_to_announce() {
+		// Serves bidi streams, so the announce stream opens, and never answers on them.
+		let gate = kio::Producer::new(true);
+		let transport = crate::lite::test_transport::SinkSession::gated_bi(gate.consume())
+			.with_protocol(crate::version::ALPN_LITE_05);
+
+		// A subscribe origin is what makes the client open an announce stream at all.
+		let origin = crate::origin::Info::new(crate::Origin::new(1).unwrap()).produce();
+		let client = Client::new()
+			.with_versions([Version::Lite(lite::Version::Lite05)].into())
+			.with_subscriber(origin);
+
+		// Paused time auto-advances while every task is idle, so a `connect` that waits
+		// on the silent peer trips this rather than hanging the suite.
+		tokio::time::timeout(std::time::Duration::from_secs(30), client.connect(transport))
+			.await
+			.expect("connect waited on a peer that never announced")
+			.expect("connect failed");
 	}
 
 	#[tokio::test(start_paused = true)]

@@ -25,6 +25,16 @@ function encodeLegacyFrame(timestamp: Time.Micro, payload: Uint8Array): Uint8Arr
 	return data;
 }
 
+/** A one-byte CMAF sample at `timestamp` ticks, lasting one 3000-tick (33_333µs) frame. */
+function encodeCmafFrame(data: number, timestamp: number, sequence: number): Uint8Array {
+	return encodeDataSegment({ data: new Uint8Array([data]), timestamp, duration: 3000, keyframe: true, sequence });
+}
+
+/** Yield long enough for the consumer's spawned group readers to drain what's been written. */
+function settle(ms = 20): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 // --- LegacyFormat ---
 
 test("LegacyFormat decodes a valid frame", () => {
@@ -41,13 +51,13 @@ test("LegacyFormat decodes a valid frame", () => {
 	expect(result[0].keyframe).toBe(false);
 });
 
-test("LegacyFormat skips a marker instead of decoding an empty chunk", () => {
+test("LegacyFormat preserves an endpoint marker", () => {
 	const format = new LegacyFormat();
 	const frame = encodeLegacyFrame(1000 as Time.Micro, new Uint8Array());
 
-	// An empty payload is a marker: no media, so no frames -- and no throw. A
-	// publisher emitting these must not break an older decoder.
-	expect(format.decode(frame)).toEqual([]);
+	const [marker] = format.decode(frame);
+	expect(marker.timestamp).toBe(1000 as Time.Micro);
+	expect(marker.payload).toHaveLength(0);
 });
 
 test("LegacyFormat always returns keyframe: false", () => {
@@ -380,6 +390,232 @@ test("Consumer next() returns group-done signals", async () => {
 	consumer.close();
 });
 
+test("Consumer returns legacy endpoint markers as ordered metadata", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 500 as Time.Milli });
+
+	const group = new Group.Producer(0);
+	group.writeFrame({
+		payload: encodeLegacyFrame(20_000 as Time.Micro, new Uint8Array()),
+		timestamp: Time.Timestamp.now(),
+	});
+	group.writeFrame({
+		payload: encodeLegacyFrame(20_000 as Time.Micro, new Uint8Array([0xde, 0xad])),
+		timestamp: Time.Timestamp.now(),
+	});
+	group.close();
+	track.writeGroup(group);
+	track.close();
+
+	const marker = await consumer.next();
+	expect(marker?.frame).toBeUndefined();
+	expect(marker?.end).toBe(20_000 as Time.Micro);
+
+	const media = await consumer.next();
+	expect(media?.frame?.payload).toEqual(new Uint8Array([0xde, 0xad]));
+	expect(media?.frame?.keyframe).toBe(true);
+	expect(media?.end).toBeUndefined();
+	consumer.close();
+});
+
+test("Consumer delivers a rewound endpoint before its terminal packet", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 500 as Time.Milli });
+
+	const previous = new Group.Producer(0);
+	previous.writeFrame({
+		payload: encodeLegacyFrame(100_000 as Time.Micro, new Uint8Array([0xca, 0xfe])),
+		timestamp: Time.Timestamp.now(),
+	});
+	track.writeGroup(previous);
+	const first = await consumer.next();
+	expect(first?.frame?.timestamp).toBe(100_000 as Time.Micro);
+
+	const group = new Group.Producer(1);
+	group.writeFrame({
+		payload: encodeLegacyFrame(0 as Time.Micro, new Uint8Array()),
+		timestamp: Time.Timestamp.now(),
+	});
+	group.writeFrame({
+		payload: encodeLegacyFrame(0 as Time.Micro, new Uint8Array([0xde, 0xad])),
+		timestamp: Time.Timestamp.now(),
+	});
+	group.close();
+	track.writeGroup(group);
+	await settle();
+
+	let marker: { end?: Time.Micro; discontinuity: number } | undefined;
+	for (;;) {
+		const next = await consumer.next();
+		if (!next || next.end !== undefined) {
+			marker = next;
+			break;
+		}
+	}
+	expect(marker?.end).toBe(0 as Time.Micro);
+	expect(marker?.discontinuity).toBe(1);
+
+	const terminal = await consumer.next();
+	expect(terminal?.frame?.keyframe).toBe(true);
+	expect(terminal?.discontinuity).toBe(1);
+	previous.close();
+	track.close();
+	consumer.close();
+});
+
+// --- Rewinds at the playback cursor ---
+
+/** Read until the next media frame, skipping the group-done and endpoint markers in between. */
+async function nextFrame(consumer: Consumer) {
+	for (;;) {
+		const result = await consumer.next();
+		if (!result || result.frame) return result;
+	}
+}
+
+// The cursor advances past a finished group before its successor arrives, so the successor is the
+// active sequence by the time it rewinds. Detection has to key on the group that supplied the
+// delivered live edge, not on the cursor, or the rewind goes unreported.
+test("Consumer signals a rewind carried by an already-buffered successor", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 30_000 as Time.Milli });
+
+	// Both groups buffer before anything is read, so the successor's frames arrive while the live
+	// edge is still unset and only a re-check after delivery can spot the jump. One sequential
+	// group, so no higher-sequence successor can reveal the reset instead.
+	writeGroupWithLegacyFrames(track, 0, [10_000_000 as Time.Micro]);
+	writeGroupWithLegacyFrames(track, 1, [0 as Time.Micro, 100_000 as Time.Micro]);
+	await settle();
+
+	expect((await nextFrame(consumer))?.frame?.timestamp).toBe(10_000_000 as Time.Micro);
+
+	const first = await nextFrame(consumer);
+	expect(first?.frame?.timestamp).toBe(0 as Time.Micro);
+	expect(first?.discontinuity).toBe(1);
+	expect(first?.continuous).toBe(false);
+
+	const second = await nextFrame(consumer);
+	expect(second?.frame?.timestamp).toBe(100_000 as Time.Micro);
+	expect(second?.discontinuity).toBe(1); // no duplicate reset within a group
+
+	consumer.close();
+});
+
+test("Consumer signals a rewind carried by a later arrival", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 30_000 as Time.Milli });
+
+	writeGroupWithLegacyFrames(track, 0, [10_000_000 as Time.Micro]);
+	await settle();
+	expect((await nextFrame(consumer))?.frame?.timestamp).toBe(10_000_000 as Time.Micro);
+	expect((await consumer.next())?.frame).toBeUndefined(); // group 0 done: the cursor moves to 1
+
+	// Park the reader with nothing buffered, then rewind into the sequence it is waiting on.
+	const pending = nextFrame(consumer);
+	await settle();
+	writeGroupWithLegacyFrames(track, 1, [0 as Time.Micro, 100_000 as Time.Micro]);
+
+	const first = await pending;
+	expect(first?.frame?.timestamp).toBe(0 as Time.Micro);
+	expect(first?.discontinuity).toBe(1);
+	expect(first?.continuous).toBe(false);
+
+	consumer.close();
+});
+
+// A reset resumes from the earliest survivor, which can be a group still ambiguous by sequence.
+// That puts the cursor on a group whose timestamps have yet to rule on it, so the stale check has
+// to run for the active sequence too.
+test("Consumer drops a reneged straggler that the reset left on the cursor", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 30_000 as Time.Milli });
+
+	// Group 10 supplies the live edge and stays open, so the cursor sits on it.
+	const previous = new Group.Producer(10);
+	previous.writeFrame({ payload: encodeLegacy(5_000_000 as Time.Micro), timestamp: Time.Timestamp.now() });
+	track.writeGroup(previous);
+	await settle();
+	expect((await nextFrame(consumer))?.frame?.timestamp).toBe(5_000_000 as Time.Micro);
+
+	// An ambiguous-sequence group opens with no frames, so the reset below cannot classify it.
+	const straggler = new Group.Producer(15);
+	track.writeGroup(straggler);
+	await settle();
+
+	// The rewind. Group 15 survives as ambiguous and, as the earliest survivor, takes the cursor.
+	writeGroupWithLegacyFrames(track, 20, [0 as Time.Micro, 100_000 as Time.Micro]);
+	await settle();
+
+	// Group 15 finally resolves as an old-epoch straggler; its frames must never play.
+	straggler.writeFrame({ payload: encodeLegacy(5_500_000 as Time.Micro), timestamp: Time.Timestamp.now() });
+	straggler.close();
+	await settle();
+
+	const first = await nextFrame(consumer);
+	expect(first?.frame?.timestamp).toBe(0 as Time.Micro);
+	expect(first?.discontinuity).toBe(1);
+	expect((await nextFrame(consumer))?.frame?.timestamp).toBe(100_000 as Time.Micro);
+
+	previous.close();
+	consumer.close();
+});
+
+test("Consumer preserves a new-epoch group after its first frame is consumed", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 30_000 as Time.Milli });
+	const previous = new Group.Producer(10);
+	previous.writeFrame({ payload: encodeLegacy(5_000_000 as Time.Micro), timestamp: Time.Timestamp.now() });
+	track.writeGroup(previous);
+	await settle();
+	expect((await nextFrame(consumer))?.frame?.timestamp).toBe(5_000_000 as Time.Micro);
+
+	const ambiguous = new Group.Producer(15);
+	track.writeGroup(ambiguous);
+	await settle();
+	writeGroupWithLegacyFrames(track, 20, [100_000 as Time.Micro]);
+	await settle();
+	ambiguous.writeFrame({ payload: encodeLegacy(50_000 as Time.Micro), timestamp: Time.Timestamp.now() });
+	await settle();
+	expect((await nextFrame(consumer))?.frame?.timestamp).toBe(50_000 as Time.Micro);
+
+	ambiguous.writeFrame({ payload: encodeLegacy(100_000 as Time.Micro), timestamp: Time.Timestamp.now() });
+	ambiguous.close();
+	await settle();
+	const remainder = await nextFrame(consumer);
+	expect(remainder?.group).toBe(15);
+	expect(remainder?.frame?.timestamp).toBe(100_000 as Time.Micro);
+	expect(remainder?.discontinuity).toBe(1);
+	previous.close();
+	consumer.close();
+});
+
+// Decode order dips below presentation order inside every group with B-frames. That is not a
+// rewind, so the live edge the detector compares against has to be the group's own.
+test("Consumer treats B-frame reordering within a group as continuous", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 30_000 as Time.Milli });
+
+	writeGroupWithLegacyFrames(track, 0, [0 as Time.Micro, 66_000 as Time.Micro, 33_000 as Time.Micro]);
+	await settle();
+	for (const timestamp of [0, 66_000, 33_000]) {
+		const result = await nextFrame(consumer);
+		expect(result?.frame?.timestamp).toBe(timestamp as Time.Micro);
+		expect(result?.discontinuity).toBe(0);
+	}
+
+	// The cursor is now on group 1, whose own frames reorder the same way.
+	writeGroupWithLegacyFrames(track, 1, [100_000 as Time.Micro, 166_000 as Time.Micro, 133_000 as Time.Micro]);
+	await settle();
+	for (const timestamp of [100_000, 166_000, 133_000]) {
+		const result = await nextFrame(consumer);
+		expect(result?.frame?.timestamp).toBe(timestamp as Time.Micro);
+		expect(result?.discontinuity).toBe(0);
+		expect(result?.continuous).toBe(true);
+	}
+
+	consumer.close();
+});
+
 // --- Buffered signal ---
 
 test("Consumer buffered signal updates as frames arrive", async () => {
@@ -452,6 +688,26 @@ test("Consumer handles empty decode result without deadlock", async () => {
 	// So the next frame's first sample gets index=0 → keyframe=true.
 	expect(frames).toHaveLength(1);
 	expect(frames[0].keyframe).toBe(true);
+	consumer.close();
+});
+
+test("Consumer preserves empty media from formats without endpoint markers", async () => {
+	const format: ContainerFormat = {
+		decode(): Frame[] {
+			return [{ payload: new Uint8Array(), timestamp: 0 as Time.Micro, keyframe: false }];
+		},
+	};
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format, latency: 500 as Time.Milli });
+	const group = new Group.Producer(0);
+	group.writeFrame({ payload: new Uint8Array([1]), timestamp: Time.Timestamp.now() });
+	group.close();
+	track.writeGroup(group);
+	track.close();
+
+	const result = await consumer.next();
+	expect(result?.frame?.payload).toHaveLength(0);
+	expect(result?.end).toBeUndefined();
 	consumer.close();
 });
 
@@ -592,5 +848,365 @@ test("Consumer does not duration-skip when the gap is not covered", async () => 
 	const frames = await drainFrames(consumer, 200);
 	expect(frames.map((f) => f.timestamp as number)).toEqual([0, 20_000, 33_000]);
 	expect(frames.map((f) => f.group)).toEqual([0, 0, 1]);
+	consumer.close();
+});
+
+// --- Non-sequential group ids: PTS-timeline-gated incremental delivery (regression) ---
+
+// Group numbers may be non-sequential (large, non-+1 jumps). Delivery follows the PTS *timeline*,
+// not the numbering: a next group whose first frame continues where the active group ended must
+// surface immediately, even while still open.
+test("Consumer delivers a PTS-contiguous next group whose sequence jumped (CMAF)", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new CmafFormat(TEST_INIT), latency: 500 as Time.Milli });
+
+	// Group A (seq 1_000_000): one 3000-tick sample, so its content ends at 33_333µs (3000/90000 * 1e6).
+	const a = new Group.Producer(1_000_000);
+	a.writeFrame({
+		payload: encodeDataSegment({
+			data: new Uint8Array([0x01]),
+			timestamp: 0,
+			duration: 3000,
+			keyframe: true,
+			sequence: 0,
+		}),
+		timestamp: Time.Timestamp.now(),
+	});
+	a.close();
+	track.writeGroup(a);
+
+	const firstFrame = await consumer.next();
+	expect(firstFrame?.frame?.payload).toEqual(new Uint8Array([0x01]));
+	await consumer.next(); // group-done marker
+
+	const pending = consumer.next();
+
+	// Group B: sequence jumps +90_000, and its first PTS (3045 ticks ~= 33_833µs) sits ~500µs past
+	// A.end (33_333µs) -- the sub-millisecond skew a genuinely contiguous CMAF boundary shows because
+	// per-sample durations and base-decode-times round to µs independently. It's within the contiguity
+	// tolerance, so the timeline is unbroken and B must deliver immediately even while still open.
+	const b = new Group.Producer(1_090_000);
+	track.writeGroup(b);
+	b.writeFrame({
+		payload: encodeDataSegment({
+			data: new Uint8Array([0x02]),
+			timestamp: 3045,
+			duration: 3000,
+			keyframe: true,
+			sequence: 1,
+		}),
+		timestamp: Time.Timestamp.now(),
+	});
+
+	const result = await Promise.race([
+		pending,
+		new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 500)),
+	]);
+	expect(result).not.toBe("timeout");
+	expect((result as { frame?: Frame } | undefined)?.frame?.payload).toEqual(new Uint8Array([0x02]));
+
+	consumer.close();
+});
+
+// A real PTS gap (the active group's end does NOT reach the next buffered group's first frame) means
+// an intermediate group may still be in transit, so we must NOT skip ahead and wreck ordering.
+// Delivery resumes only once the missing, timeline-continuous group arrives.
+test("Consumer waits on a PTS gap instead of skipping to a later buffered group (CMAF)", async () => {
+	const track = new Track.Producer("test");
+	// Large latency so the gap can't be latency-skipped during the test window.
+	const consumer = new Consumer(track.subscribe(), {
+		format: new CmafFormat(TEST_INIT),
+		latency: 10_000 as Time.Milli,
+	});
+
+	// Group A (seq 1_000_000): content ends at 33_333µs.
+	const a = new Group.Producer(1_000_000);
+	a.writeFrame({
+		payload: encodeDataSegment({
+			data: new Uint8Array([0x01]),
+			timestamp: 0,
+			duration: 3000,
+			keyframe: true,
+			sequence: 0,
+		}),
+		timestamp: Time.Timestamp.now(),
+	});
+	a.close();
+	track.writeGroup(a);
+
+	const firstFrame = await consumer.next();
+	expect(firstFrame?.frame?.payload).toEqual(new Uint8Array([0x01]));
+	await consumer.next(); // group-done marker
+
+	const pending = consumer.next();
+
+	// Group C (seq 1_090_000) starts at 90_000 ticks (1_000_000µs) -- far past A.end (33_333µs), a real
+	// gap. An intermediate group may still be in transit, so C must NOT be delivered yet.
+	const c = new Group.Producer(1_090_000);
+	track.writeGroup(c);
+	c.writeFrame({
+		payload: encodeDataSegment({
+			data: new Uint8Array([0x03]),
+			timestamp: 90_000,
+			duration: 3000,
+			keyframe: true,
+			sequence: 1,
+		}),
+		timestamp: Time.Timestamp.now(),
+	});
+
+	const gap = await Promise.race([
+		pending,
+		new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 300)),
+	]);
+	expect(gap).toBe("timeout"); // held: the gap is not eagerly skipped
+
+	// The missing group B arrives, contiguous with A (first PTS 3000 ticks = 33_333µs = A.end); it
+	// continues the timeline, so delivery resumes with B's frame.
+	const b = new Group.Producer(1_045_000);
+	track.writeGroup(b);
+	b.writeFrame({
+		payload: encodeDataSegment({
+			data: new Uint8Array([0x02]),
+			timestamp: 3000,
+			duration: 3000,
+			keyframe: true,
+			sequence: 2,
+		}),
+		timestamp: Time.Timestamp.now(),
+	});
+
+	const result = await pending;
+	expect((result as { frame?: Frame } | undefined)?.frame?.payload).toEqual(new Uint8Array([0x02]));
+
+	consumer.close();
+});
+
+// A group can finish before it becomes the active one (it arrived and completed while an earlier
+// group was still open). The cursor then moves past it in next() rather than in #runGroup, so that
+// is where its presentation end has to be recorded. Miss it and the stale end from the group before
+// blocks every later contiguous group.
+test("Consumer delivers a contiguous group after one that completed out of order (CMAF)", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), {
+		format: new CmafFormat(TEST_INIT),
+		latency: 10_000 as Time.Milli,
+	});
+
+	// A (seq 1_000_000) stays open so it remains the active group.
+	const a = new Group.Producer(1_000_000);
+	track.writeGroup(a);
+	a.writeFrame({ payload: encodeCmafFrame(0x01, 0, 0), timestamp: Time.Timestamp.now() });
+
+	expect((await consumer.next())?.frame?.payload).toEqual(new Uint8Array([0x01]));
+
+	// A's second frame stays buffered so A can't be duration-skipped. A ends at 6000 ticks (66_666µs).
+	a.writeFrame({ payload: encodeCmafFrame(0x02, 3000, 1), timestamp: Time.Timestamp.now() });
+	await settle();
+
+	// B (seq 1_045_000) starts at A's end and is CLOSED while A is still active, so B's own finally
+	// block sees sequence !== #active and never records anything. B ends at 9000 ticks (100_000µs).
+	const b = new Group.Producer(1_045_000);
+	track.writeGroup(b);
+	b.writeFrame({ payload: encodeCmafFrame(0x03, 6000, 2), timestamp: Time.Timestamp.now() });
+	b.close();
+	await settle();
+
+	a.close();
+	expect((await consumer.next())?.frame?.payload).toEqual(new Uint8Array([0x02]));
+	expect((await consumer.next())?.frame).toBeUndefined(); // A group-done
+	expect((await consumer.next())?.frame?.payload).toEqual(new Uint8Array([0x03]));
+	expect((await consumer.next())?.frame).toBeUndefined(); // B group-done
+
+	// C (seq 1_090_000) starts at B's end, so it continues the timeline and must deliver.
+	const pending = consumer.next();
+	const c = new Group.Producer(1_090_000);
+	track.writeGroup(c);
+	c.writeFrame({ payload: encodeCmafFrame(0x04, 9000, 3), timestamp: Time.Timestamp.now() });
+
+	const result = await Promise.race([pending, settle(300).then(() => "timeout" as const)]);
+	expect(result).not.toBe("timeout");
+	expect((result as { frame?: Frame } | undefined)?.frame?.payload).toEqual(new Uint8Array([0x04]));
+
+	consumer.close();
+});
+
+// While the cursor sits below every buffered group (a real PTS gap it is waiting out), the delivery
+// head still has to run the latency check on each frame. If only the head is receiving frames,
+// that check is the only thing left that can break the stall.
+test("Consumer latency-skips a waited-out gap when only the head receives frames (CMAF)", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new CmafFormat(TEST_INIT), latency: 100 as Time.Milli });
+
+	// A (seq 1000): one frame, ends at 3000 ticks (33_333µs).
+	const a = new Group.Producer(1000);
+	track.writeGroup(a);
+	a.writeFrame({ payload: encodeCmafFrame(0x01, 0, 0), timestamp: Time.Timestamp.now() });
+	expect((await consumer.next())?.frame?.payload).toEqual(new Uint8Array([0x01]));
+	a.close();
+	expect((await consumer.next())?.frame).toBeUndefined(); // #active falls back to the 1001 phantom
+
+	// B (seq 2000) starts at 90_000 ticks (1_000_000µs), far past A's end: a real gap, so the cursor
+	// stays on the phantom and B is never promoted.
+	const b = new Group.Producer(2000);
+	track.writeGroup(b);
+	b.writeFrame({ payload: encodeCmafFrame(0x02, 90_000, 1), timestamp: Time.Timestamp.now() });
+	await settle();
+
+	// C (seq 3000) lands just behind B, inside the 100ms budget, then goes silent for the rest of
+	// the test. So C's frames can't be what re-runs the latency check.
+	const c = new Group.Producer(3000);
+	track.writeGroup(c);
+	c.writeFrame({ payload: encodeCmafFrame(0x03, 93_000, 2), timestamp: Time.Timestamp.now() });
+	await settle();
+
+	const pending = consumer.next();
+
+	// B alone grows past the budget (90_000 -> 108_000 ticks, a 200ms span).
+	for (let i = 1; i <= 6; i++) {
+		b.writeFrame({ payload: encodeCmafFrame(0x02, 90_000 + i * 3000, 3 + i), timestamp: Time.Timestamp.now() });
+		await settle(10);
+	}
+
+	// The latency check drops B as the oldest and delivery resumes at C.
+	const result = await Promise.race([pending, settle(300).then(() => "timeout" as const)]);
+	expect(result).not.toBe("timeout");
+	const delivered = result as { frame?: Frame; continuous?: boolean } | undefined;
+	expect(delivered?.frame?.payload).toEqual(new Uint8Array([0x03]));
+	// B's content was thrown away, so downstream must not treat the span as delivered.
+	expect(delivered?.continuous).toBe(false);
+
+	consumer.close();
+});
+
+// --- Continuity reporting ---
+
+// `continuous` is what downstream buffer accounting keys on, so it must be false exactly when the
+// consumer dropped something. Group numbers can't answer that: they aren't required to be
+// sequential, and adjacency doesn't rule out a group the latency check dropped on the way past.
+test("Consumer reports continuity while nothing is dropped", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 100 as Time.Milli });
+
+	writeGroupWithLegacyFrames(track, 0, [0 as Time.Micro, 33_000 as Time.Micro]);
+	await settle();
+
+	expect((await consumer.next())?.continuous).toBe(false); // nothing precedes the first frame
+	expect((await consumer.next())?.continuous).toBe(true); // same group: consecutive by protocol
+	expect((await consumer.next())?.frame).toBeUndefined(); // group 0 done
+
+	writeGroupWithLegacyFrames(track, 1, [66_000 as Time.Micro]);
+	await settle();
+	expect((await consumer.next())?.continuous).toBe(true); // group 1 continues group 0
+
+	consumer.close();
+});
+
+test("Consumer reports an empty group as a codec discontinuity", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 500 as Time.Milli });
+
+	writeGroupWithLegacyFrames(track, 0, [0 as Time.Micro]);
+	const marker = new Group.Producer(1);
+	track.writeGroup(marker);
+	marker.close();
+	writeGroupWithLegacyFrames(track, 2, [1_000_000 as Time.Micro]);
+	await settle();
+
+	expect((await consumer.next())?.discontinuity).toBe(0);
+	expect((await consumer.next())?.discontinuity).toBe(0); // group 0 done
+	const reset = await consumer.next();
+	expect(reset?.frame).toBeUndefined();
+	expect(reset?.discontinuity).toBe(1);
+	expect(reset?.continuous).toBe(false);
+	expect((await consumer.next())?.discontinuity).toBe(1);
+
+	consumer.close();
+});
+
+test("Consumer advances a completed empty group across a sequence gap", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 0 as Time.Milli });
+
+	writeGroupWithLegacyFrames(track, 0, [0 as Time.Micro]);
+	await settle();
+	expect((await consumer.next())?.frame?.timestamp).toBe(0 as Time.Micro);
+	expect((await consumer.next())?.frame).toBeUndefined();
+
+	const marker = new Group.Producer(2);
+	track.writeGroup(marker);
+	marker.close();
+	await settle();
+
+	writeGroupWithLegacyFrames(track, 3, [1_000_000 as Time.Micro]);
+	await settle();
+
+	const reset = await consumer.next();
+	expect(reset?.frame).toBeUndefined();
+	expect(reset?.discontinuity).toBe(1);
+	const resumed = await consumer.next();
+	expect(resumed?.frame?.timestamp).toBe(1_000_000 as Time.Micro);
+	expect(resumed?.discontinuity).toBe(1);
+
+	consumer.close();
+});
+
+test("Consumer waits for an empty-group FIN before latency-skipping it", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), { format: new LegacyFormat(), latency: 0 as Time.Milli });
+
+	writeGroupWithLegacyFrames(track, 0, [0 as Time.Micro]);
+	await settle();
+	expect((await consumer.next())?.frame?.timestamp).toBe(0 as Time.Micro);
+	expect((await consumer.next())?.frame).toBeUndefined();
+
+	const marker = new Group.Producer(2);
+	track.writeGroup(marker);
+	writeGroupWithLegacyFrames(track, 3, [1_000_000 as Time.Micro, 1_100_000 as Time.Micro]);
+	await settle();
+
+	const pending = consumer.next();
+	const beforeFin = await Promise.race([
+		pending.then(() => "ready" as const),
+		settle(50).then(() => "pending" as const),
+	]);
+	expect(beforeFin).toBe("pending");
+
+	marker.close();
+	const reset = await pending;
+	expect(reset?.frame).toBeUndefined();
+	expect(reset?.discontinuity).toBe(1);
+	const resumed = await consumer.next();
+	expect(resumed?.frame?.timestamp).toBe(1_000_000 as Time.Micro);
+	expect(resumed?.discontinuity).toBe(1);
+
+	consumer.close();
+});
+
+// The case the group-number heuristic got backwards: ids jump, but the PTS timeline is unbroken.
+test("Consumer reports continuity across a PTS-contiguous group id jump (CMAF)", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer(track.subscribe(), {
+		format: new CmafFormat(TEST_INIT),
+		latency: 10_000 as Time.Milli,
+	});
+
+	const a = new Group.Producer(1_000_000);
+	track.writeGroup(a);
+	a.writeFrame({ payload: encodeCmafFrame(0x01, 0, 0), timestamp: Time.Timestamp.now() });
+	a.close();
+
+	expect((await consumer.next())?.frame?.payload).toEqual(new Uint8Array([0x01]));
+	expect((await consumer.next())?.frame).toBeUndefined(); // group-done
+
+	// Sequence jumps +90_000 but the first PTS meets A's end, so nothing is missing.
+	const b = new Group.Producer(1_090_000);
+	track.writeGroup(b);
+	b.writeFrame({ payload: encodeCmafFrame(0x02, 3000, 1), timestamp: Time.Timestamp.now() });
+
+	const result = await consumer.next();
+	expect(result?.frame?.payload).toEqual(new Uint8Array([0x02]));
+	expect(result?.continuous).toBe(true);
+
 	consumer.close();
 });

@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.48](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.47...moq-token-cli-v0.5.48) - 2026-09-13
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.47](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.46...moq-token-cli-v0.5.47) - 2026-09-09
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.46](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.45...moq-token-cli-v0.5.46) - 2026-09-01
+
+### Fixed
+
+- *(rs)* gate doc output-name collisions instead of hitting them in CI ([#3157](https://github.com/moq-dev/moq/pull/3157))
+
+### Other
+
+- *(rs)* point shared dependencies at [workspace.dependencies] ([#3098](https://github.com/moq-dev/moq/pull/3098))
+
+## [0.5.45](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.44...moq-token-cli-v0.5.45) - 2026-08-24
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.44](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.43...moq-token-cli-v0.5.44) - 2026-08-14
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.43](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.42...moq-token-cli-v0.5.43) - 2026-08-07
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.42](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.41...moq-token-cli-v0.5.42) - 2026-08-05
+
+### Other
+
+- *(rs)* clean up pedantic clippy warnings ([#2621](https://github.com/moq-dev/moq/pull/2621))
+
+## [0.5.41](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.40...moq-token-cli-v0.5.41) - 2026-08-03
+
+### Added
+
+- *(cli)* add a `token` subcommand to moq-cli ([#2593](https://github.com/moq-dev/moq/pull/2593))
+
+## [0.5.40](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.39...moq-token-cli-v0.5.40) - 2026-07-29
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.39](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.38...moq-token-cli-v0.5.39) - 2026-07-25
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.5.38](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.37...moq-token-cli-v0.5.38) - 2026-07-22
+
+### Added
+
+- *(token)* scope signing keys to publish/subscribe paths ([#2416](https://github.com/moq-dev/moq/pull/2416))
+
+### Other
+
+- Merge branch 'main' into dev
+
 ## [0.5.37](https://github.com/moq-dev/moq/compare/moq-token-cli-v0.5.36...moq-token-cli-v0.5.37) - 2026-07-18
 
 ### Other

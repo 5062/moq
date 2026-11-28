@@ -12,6 +12,24 @@ export const Version = {
 
 export type Version = (typeof Version)[keyof typeof Version];
 
+/**
+ * Whether the PROBE message carries the RTT field.
+ *
+ * Added in lite-04. Lite-03 carries the bitrate alone, so a report with only an RTT to
+ * give says nothing there and must not be sent.
+ */
+export function hasProbeRtt(version: Version): boolean {
+	// Explicitly list older versions so future versions default to carrying RTT.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+			return false;
+		default:
+			return true;
+	}
+}
+
 /// Whether the session opens a unidirectional Setup Stream carrying a single SETUP message
 /// (capabilities + optional Path). Added in lite-05; older drafts have no Setup Stream.
 export function hasSetupStream(version: Version): boolean {
@@ -57,11 +75,65 @@ export function hasAnnounceOk(version: Version): boolean {
 	}
 }
 
+/** Whether the version can replace an advertisement in place rather than retracting and
+ * re-announcing it. Added in lite-05 as a duplicate ANNOUNCE; lite-06 gave it a message of
+ * its own (ANNOUNCE_UPDATE) and made the duplicate a violation. */
+export function restartSupported(version: Version): boolean {
+	// Explicitly list older versions so future versions default to supported.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+			return false;
+		default:
+			return true;
+	}
+}
+
 /** Whether announcements carry implicit announce ids: each `active` assigns the next
  * per-stream ordinal, and `ended`/`restart` reference that id instead of repeating the
  * path. Added in lite-06. */
 export function hasAnnounceId(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-06+ announce behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/** Whether ANNOUNCE_REQUEST carries the Exclude Hop field: the subscriber's own
+ * origin id, which the publisher uses to skip announces whose hop chain already
+ * passed through the subscriber. Present in lite-04 and lite-05 only.
+ *
+ * The receiver's own reflected-announce check drops those announces anyway (and
+ * catches loops of any length, not just the two-hop case), so lite-06 drops the
+ * field and keeps the check.
+ *
+ * Unlike the gates above, this lists the versions that *have* the field: it was
+ * removed rather than added, so future versions default to not carrying it. */
+export function hasExcludeHop(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+			return true;
+		default:
+			return false;
+	}
+}
+
+/** Whether announcements carry a route cost varint alongside the hop chain: the
+ * marginal cost of pulling the broadcast via this route, accumulated per link.
+ * Added in lite-06. Older versions carry nothing, so a received route stays at
+ * zero and routing falls back to the hop-count tie-break. */
+export function hasRouteCost(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-06+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
 		case Version.DRAFT_02:

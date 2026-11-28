@@ -1,12 +1,12 @@
 //! Hardware H.264 / H.265 / AV1 decode via NVIDIA NVDEC (`moq-nvenc`'s cuvid table).
 //!
-//! Linux only, behind the default-on `nvdec` feature. Everything is dlopen'd at
+//! Linux only, behind the default-on `nvidia` feature. Everything is dlopen'd at
 //! runtime (cudarc loads libcuda, the cuvid table loads libnvcuvid), so the
 //! binary links on a GPU-less builder and a driverless host falls back to the
 //! next decoder (see [`backend::open`](super::open)).
 //!
 //! Decoded 8-bit 4:2:0 frames come back as NV12 in CUDA device memory
-//! ([`Frame::Cuda`]).
+//! ([`Surface::Cuda`]).
 //! Each mapped cuvid surface is copied device-to-device into an owned buffer
 //! (surfaces come from a small fixed pool, so holding them across calls would
 //! stall the decoder), which the NVENC encode backend then registers directly:
@@ -14,12 +14,12 @@
 //! rides the decoder itself: [`Config::resize`] maps to cuvid's target size, so
 //! the hardware emits frames already at the output resolution.
 //!
-//! The cuvid parser is driven synchronously: each access unit is pushed with
-//! `CUVID_PKT_ENDOFPICTURE` and zero display delay, so its callbacks (sequence /
-//! decode / display) all fire inside `cuvidParseVideoData` on the calling
-//! thread, and the display queue is drained before `decode` returns. Timestamps
-//! are threaded through the parser (`ulClockRate` is set to microseconds), so
-//! output frames keep correct presentation times even across reordering.
+//! The cuvid parser is driven synchronously: callbacks (sequence / decode /
+//! display) fire inside `cuvidParseVideoData` on the calling thread. Each access
+//! unit uses `CUVID_PKT_ENDOFPICTURE`, and an explicit end-of-stream packet drains
+//! any pictures the display queue still holds. Timestamps are threaded through
+//! the parser (`ulClockRate` is set to microseconds), so output frames keep
+//! correct presentation times even across reordering.
 
 use core::ffi::{c_int, c_uint, c_ulong, c_ulonglong, c_void};
 use std::ptr;
@@ -37,9 +37,9 @@ use moq_nvenc::sys::nvcuvid::{
 	CUVIDEOFORMAT, CUVIDPARSERDISPINFO, CUVIDPARSERPARAMS, CUVIDSOURCEDATAPACKET, CUvideopacketflags, CUvideoparser,
 };
 
-use super::{Backend, Codec, Decoded};
-use crate::Error;
-use crate::frame::{Frame, cuda};
+use super::{Backend, Codec};
+use crate::frame::{Surface, cuda};
+use crate::{Error, Frame};
 
 pub(crate) const NAME: &str = "nvdec";
 
@@ -52,6 +52,8 @@ pub(crate) struct Nvdec {
 	/// Boxed so its address is stable: the parser holds a raw pointer to it for
 	/// the lifetime of the parser (callbacks dereference it during parse).
 	state: Box<State>,
+	/// Mark the first access unit after a drain as a new parser epoch.
+	discontinuity: bool,
 }
 
 // Used from one thread at a time (the decode loop); the CUDA context is rebound
@@ -157,43 +159,74 @@ impl Nvdec {
 		}
 
 		tracing::info!(decoder = NAME, codec = ?codec, resize = ?config.resize, "opened video decoder");
-		Ok(Box::new(Self { parser, state }))
+		Ok(Box::new(Self {
+			parser,
+			state,
+			discontinuity: false,
+		}))
 	}
-}
 
-impl Backend for Nvdec {
-	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<Vec<Decoded>, Error> {
-		// The parser callbacks (decoder create, decode) and the map/copy below
-		// all need the CUDA context current on this thread.
+	/// Submit one parser packet and copy every picture its display callback made
+	/// ready before returning.
+	fn parse(&mut self, packet: &mut CUVIDSOURCEDATAPACKET) -> Result<Vec<Frame>, Error> {
+		// Parser callbacks and the map/copy below all need the CUDA context current
+		// on this thread.
 		self.state
 			.ctx
 			.bind_to_thread()
 			.map_err(|e| codec_err(format!("CUDA bind: {e:?}")))?;
 
+		// SAFETY: parser and packet are valid. A non-null payload is owned by the
+		// caller for the duration of this synchronous call.
+		let result = unsafe { (self.state.api.parse_video_data)(self.parser, packet) };
+		if let Some(error) = self.state.error.take() {
+			self.state.ready.clear();
+			return Err(codec_err(error));
+		}
+		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+			self.state.ready.clear();
+			return Err(codec_err(format!("cuvidParseVideoData: {result:?}")));
+		}
+
+		let ready = std::mem::take(&mut self.state.ready);
+		ready.iter().map(|disp| self.state.map_frame(disp)).collect()
+	}
+}
+
+impl Backend for Nvdec {
+	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<Vec<Frame>, Error> {
+		let mut flags = (CUvideopacketflags::CUVID_PKT_TIMESTAMP as c_ulong)
+			| (CUvideopacketflags::CUVID_PKT_ENDOFPICTURE as c_ulong);
+		if self.discontinuity {
+			flags |= CUvideopacketflags::CUVID_PKT_DISCONTINUITY as c_ulong;
+		}
 		let mut packet = CUVIDSOURCEDATAPACKET {
 			// ENDOFPICTURE: each payload is one complete access unit, so the
-			// parser emits it immediately instead of waiting for the next AU to
-			// detect the picture boundary (one-in one-out latency).
-			flags: (CUvideopacketflags::CUVID_PKT_TIMESTAMP as c_ulong)
-				| (CUvideopacketflags::CUVID_PKT_ENDOFPICTURE as c_ulong),
+			// parser sees the picture boundary without waiting for the next AU.
+			flags,
 			payload_size: access_unit.len() as c_ulong,
 			payload: access_unit.as_ptr(),
 			// cuvid's clock rate is microseconds (set at parser creation).
 			timestamp: timestamp.as_micros() as i64,
 		};
 
-		// SAFETY: parser and packet are valid; the payload outlives the call
-		// (the parser copies what it needs before returning).
-		let result = unsafe { (self.state.api.parse_video_data)(self.parser, &mut packet) };
-		if let Some(error) = self.state.error.take() {
-			return Err(codec_err(error));
-		}
-		if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
-			return Err(codec_err(format!("cuvidParseVideoData: {result:?}")));
-		}
+		let frames = self.parse(&mut packet)?;
+		self.discontinuity = false;
+		Ok(frames)
+	}
 
-		let ready = std::mem::take(&mut self.state.ready);
-		ready.iter().map(|disp| self.state.map_frame(disp)).collect()
+	fn flush(&mut self) -> Result<Vec<Frame>, Error> {
+		let mut packet = CUVIDSOURCEDATAPACKET {
+			// NVIDIA requires an explicit EOS packet to release every picture still
+			// waiting in display order, even with zero display delay.
+			flags: CUvideopacketflags::CUVID_PKT_ENDOFSTREAM as c_ulong,
+			payload_size: 0,
+			payload: ptr::null(),
+			timestamp: 0,
+		};
+		let frames = self.parse(&mut packet)?;
+		self.discontinuity = true;
+		Ok(frames)
 	}
 
 	fn name(&self) -> &str {
@@ -271,13 +304,12 @@ impl State {
 		// keyframe) keeps the existing decoder. The display crop matters even at
 		// the same coded and target sizes: it selects the source rect the scaler
 		// reads from.
-		if let Some(decoder) = &self.decoder {
-			if decoder.coded == coded
-				&& decoder.display_area == display_area
-				&& (decoder.width, decoder.height) == (width, height)
-			{
-				return Ok(surfaces);
-			}
+		if let Some(decoder) = &self.decoder
+			&& decoder.coded == coded
+			&& decoder.display_area == display_area
+			&& (decoder.width, decoder.height) == (width, height)
+		{
+			return Ok(surfaces);
 		}
 		self.decoder = None;
 
@@ -338,7 +370,7 @@ impl State {
 
 	/// Map one decoded picture and copy it device-to-device into an owned CUDA
 	/// buffer, so the fixed surface pool is released before the next decode.
-	fn map_frame(&self, disp: &CUVIDPARSERDISPINFO) -> Result<Decoded, Error> {
+	fn map_frame(&self, disp: &CUVIDPARSERDISPINFO) -> Result<Frame, Error> {
 		let decoder = self
 			.decoder
 			.as_ref()
@@ -384,11 +416,9 @@ impl State {
 		// copy failed; a leaked mapping would starve the output-surface pool.
 		unsafe { (self.api.unmap_video_frame)(decoder.handle, dev_ptr) };
 
-		Ok(Decoded {
-			// Timestamps rode the parser from `decode` (microseconds, unsigned).
-			timestamp: Timestamp::from_micros(disp.timestamp.max(0) as u64).unwrap_or(Timestamp::ZERO),
-			frame: Frame::Cuda(copied?),
-		})
+		// Timestamps rode the parser from `decode` (microseconds, unsigned).
+		let timestamp = Timestamp::from_micros(disp.timestamp.max(0) as u64).unwrap_or(Timestamp::ZERO);
+		Ok(Frame::new(Surface::Cuda(copied?), timestamp))
 	}
 }
 
@@ -502,6 +532,12 @@ mod tests {
 		buf
 	}
 
+	/// Wrap a gradient RGBA buffer as the `index`th frame of a 30fps stream.
+	fn gradient_frame(rgba: &[u8], w: u32, h: u32, index: u64) -> crate::Frame {
+		let surface = crate::Surface::rgba(rgba, crate::Size::new(w, h)).unwrap();
+		crate::Frame::new(surface, Timestamp::from_micros(index * 33_333).unwrap())
+	}
+
 	/// Mean absolute error between two equal-length planes.
 	fn mae(a: &[u8], b: &[u8]) -> u64 {
 		assert_eq!(a.len(), b.len());
@@ -514,13 +550,19 @@ mod tests {
 		let rgba = gradient_rgba(w, h);
 		let mut out = Vec::new();
 		for i in 0..10u64 {
-			let timestamp = Timestamp::from_micros(i * 33_333).unwrap();
-			for packet in encoder.encode_rgba(&rgba, crate::Size::new(w, h), i == 0).unwrap() {
-				for decoded in decoder.decode(packet, timestamp, i == 0).unwrap() {
-					let i420 = decoded.frame.to_i420().unwrap().into_owned();
+			if i == 0 {
+				encoder.keyframe();
+			}
+			for encoded in encoder.encode(&gradient_frame(&rgba, w, h, i)).unwrap() {
+				for decoded in decoder.decode(encoded.payload, encoded.timestamp, i == 0).unwrap() {
+					let i420 = decoded.surface.to_i420().unwrap().into_owned();
 					out.push((decoded.timestamp.as_micros() as u64, i420));
 				}
 			}
+		}
+		for decoded in decoder.flush().unwrap() {
+			let i420 = decoded.surface.to_i420().unwrap().into_owned();
+			out.push((decoded.timestamp.as_micros() as u64, i420));
 		}
 		assert!(!out.is_empty(), "NVDEC produced no frames");
 		out
@@ -651,9 +693,11 @@ mod tests {
 			let mut decoder = decoder;
 			let mut frames = Vec::new();
 			for i in 0..10u64 {
-				let timestamp = Timestamp::from_micros(i * 33_333).unwrap();
-				for packet in source.encode_rgba(&rgba, crate::Size::new(w, h), i == 0).unwrap() {
-					frames.extend(decoder.decode(packet, timestamp, i == 0).unwrap());
+				if i == 0 {
+					source.keyframe();
+				}
+				for encoded in source.encode(&gradient_frame(&rgba, w, h, i)).unwrap() {
+					frames.extend(decoder.decode(encoded.payload, encoded.timestamp, i == 0).unwrap());
 				}
 			}
 			frames
@@ -661,12 +705,15 @@ mod tests {
 		assert!(!decoded.is_empty());
 
 		let mut packets = Vec::new();
-		for (i, out) in decoded.iter().enumerate() {
+		for (i, out) in decoded.into_iter().enumerate() {
 			assert!(
-				matches!(out.frame, Frame::Cuda(_)),
+				matches!(out.surface, Surface::Cuda(_)),
 				"NVDEC produced a non-CUDA frame; the zero-copy path is not exercised"
 			);
-			packets.extend(nvenc.encode_raw(&out.frame, i == 0).unwrap());
+			if i == 0 {
+				nvenc.keyframe();
+			}
+			packets.extend(nvenc.encode(&out).unwrap());
 		}
 		packets.extend(nvenc.finish().unwrap());
 		assert!(!packets.is_empty(), "NVENC produced no packets from CUDA frames");
@@ -691,12 +738,9 @@ mod tests {
 		)
 		.unwrap();
 		let mut last = None;
-		for (i, packet) in packets.into_iter().enumerate() {
-			for out in check
-				.decode(packet, Timestamp::from_micros(i as u64).unwrap(), i == 0)
-				.unwrap()
-			{
-				last = Some(out.frame.to_i420().unwrap().into_owned());
+		for (i, encoded) in packets.into_iter().enumerate() {
+			for out in check.decode(encoded.payload, encoded.timestamp, i == 0).unwrap() {
+				last = Some(out.surface.to_i420().unwrap().into_owned());
 			}
 		}
 		let last = last.expect("software decoder produced no frames");

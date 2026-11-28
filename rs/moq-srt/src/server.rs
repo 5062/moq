@@ -23,6 +23,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
+use moq_mux::container::Frame;
 use moq_net::origin;
 use srt_tokio::access::{
 	AccessControlList, ConnectionMode, RejectReason, ServerRejectReason, StandardAccessControlEntry,
@@ -39,6 +40,103 @@ pub(crate) const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
 /// SRT payload size for egress: 7 MPEG-TS packets (7 x 188), the de-facto
 /// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
 const SRT_PAYLOAD: usize = 7 * 188;
+
+/// Coalesce TS bytes that share one SRT pacing instant.
+#[derive(Default)]
+struct SrtChunker {
+	buffer: bytes::BytesMut,
+	send_at: Option<Instant>,
+}
+
+impl SrtChunker {
+	/// Add one muxer frame, flushing a partial chunk before its pacing instant changes.
+	fn push(&mut self, send_at: Instant, payload: &[u8]) -> Vec<(Instant, bytes::Bytes)> {
+		if payload.is_empty() {
+			return Vec::new();
+		}
+
+		let mut chunks = Vec::new();
+		if self.send_at.is_some_and(|buffered_at| buffered_at != send_at) {
+			chunks.extend(self.flush());
+		}
+
+		self.send_at = Some(send_at);
+		self.buffer.extend_from_slice(payload);
+		while self.buffer.len() >= SRT_PAYLOAD {
+			chunks.push((send_at, self.buffer.split_to(SRT_PAYLOAD).freeze()));
+		}
+
+		if self.buffer.is_empty() {
+			self.send_at = None;
+		}
+		chunks
+	}
+
+	/// Flush the final partial payload, if any.
+	fn flush(&mut self) -> Option<(Instant, bytes::Bytes)> {
+		let send_at = self.send_at.take()?;
+		debug_assert!(!self.buffer.is_empty());
+		Some((send_at, self.buffer.split().freeze()))
+	}
+}
+
+/// Turns the muxer's frames into SRT payloads stamped with the instant each
+/// should be transmitted at.
+///
+/// MPEG-TS is a continuous byte stream, so bytes that share a pacing instant are
+/// coalesced and sliced on a fixed boundary. A partial payload is flushed before
+/// the instant changes: one SRT message has only one TSBPD timestamp, so mixing
+/// frames would re-stamp the earlier bytes with the frame that completed the chunk.
+///
+/// Each payload is paced on the media clock: the [`Instant`] handed to `send` is
+/// the payload's origin time feeding the receiver's TSBPD, which reconstructs the
+/// inter-frame spacing from it. We don't know the live playhead when a subscriber
+/// attaches, so the pacer anchors it for us -- the newest frame is "now" and
+/// earlier frames map to proportionally earlier instants, re-anchoring whenever
+/// the media outruns wall-clock (a tune-in burst, a catch-up, or producer drift).
+/// The default zero lead is deliberate: the receiver owns the jitter buffer (the
+/// SRT latency parameter), so the sender adds no lookahead of its own.
+#[derive(Default)]
+struct Egress {
+	pacer: moq_mux::Pacer,
+	/// The first payload's send instant, the floor every later one is clamped up to
+	/// (see [`clamp_to_floor`]).
+	floor: Option<Instant>,
+	chunker: SrtChunker,
+	/// The muxer generation the pacer's anchor belongs to.
+	discontinuity: u64,
+}
+
+impl Egress {
+	/// Pace one muxer frame, returning the SRT payloads it completed.
+	///
+	/// `discontinuity` is the muxer's counter for `frame`. A change means the
+	/// publisher rewound and the muxer restarted its program clock, so the anchor
+	/// this pacer holds now belongs to a timeline that no longer exists: mapping the
+	/// new generation through it puts every frame of the rewound span before the
+	/// first packet, where the floor collapses all of them onto one instant and the
+	/// receiver sees the program stop until the media climbs back. Make the frame
+	/// the live edge instead, and pace the rest of the generation off it.
+	fn push(&mut self, frame: &Frame, discontinuity: u64, now: Instant) -> Vec<(Instant, bytes::Bytes)> {
+		if discontinuity == self.discontinuity {
+			let send_at = clamp_to_floor(self.pacer.pace(frame.timestamp, now), &mut self.floor);
+			return self.chunker.push(send_at, &frame.payload);
+		}
+
+		self.discontinuity = discontinuity;
+		// The old generation's tail keeps the instant it was paced at: it is media that
+		// already happened, and the new generation's stamp would claim otherwise.
+		let mut chunks = Vec::from_iter(self.chunker.flush());
+		let send_at = clamp_to_floor(self.pacer.hurry(frame.timestamp, now), &mut self.floor);
+		chunks.extend(self.chunker.push(send_at, &frame.payload));
+		chunks
+	}
+
+	/// Flush the final partial payload, if any.
+	fn flush(&mut self) -> Option<(Instant, bytes::Bytes)> {
+		self.chunker.flush()
+	}
+}
 
 /// Match libsrt's standard send-buffer window.
 const SRT_BUFFER_PACKETS: PacketCount = PacketCount(8192);
@@ -343,93 +441,35 @@ pub(crate) async fn serve_subscribe(
 		return Ok(());
 	};
 
-	// MPEG-TS is a continuous byte stream, so we coalesce the muxer's per-frame
-	// output and slice it on a fixed boundary rather than preserving frames.
-	//
-	// Pace each payload on the media clock: the Instant handed to `send` is the
-	// payload's origin time feeding the receiver's TSBPD, which reconstructs the
-	// inter-frame spacing from it. We don't know the live playhead when a subscriber
-	// attaches, so `pace` anchors it for us -- the newest frame is "now" and earlier
-	// frames map to proportionally earlier instants, re-anchoring whenever the media
-	// outruns wall-clock (a tune-in burst, a catch-up, or producer drift). `anchor`
-	// and `base` are that media-clock anchor (`base`'s media time maps to `anchor`),
-	// carried across frames and moved forward by `pace`.
-	let mut anchor = Instant::now();
-	let mut base = None;
-	let mut send_at = anchor;
-	let mut buffer = bytes::BytesMut::new();
+	let mut egress = Egress::default();
 	while let Some(frame) = subscriber.next().await? {
-		// The media zero-point the rest pace against; `pace` re-anchors it forward to
-		// the live edge whenever the media outruns wall-clock.
-		let zero = *base.get_or_insert(frame.timestamp);
-		let paced = pace(anchor, zero, frame.timestamp, Instant::now());
-		send_at = paced.send_at;
-		anchor = paced.anchor;
-		base = Some(paced.base);
-
-		buffer.extend_from_slice(&frame.payload);
-		while buffer.len() >= SRT_PAYLOAD {
-			socket.send((send_at, buffer.split_to(SRT_PAYLOAD).freeze())).await?;
+		// Sample the muxer's generation alongside the frame it describes, so a
+		// publisher rewind re-anchors the pacing rather than mapping the new timeline
+		// through the old anchor.
+		for chunk in egress.push(&frame, subscriber.discontinuity(), Instant::now()) {
+			socket.send(chunk).await?;
 		}
 	}
 
-	if !buffer.is_empty() {
-		socket.send((send_at, buffer.freeze())).await?;
+	if let Some(chunk) = egress.flush() {
+		socket.send(chunk).await?;
 	}
 	socket.close().await?;
 
 	Ok(())
 }
 
-/// One frame's SRT send time plus the media-clock anchor to carry into the next
-/// frame. `base`'s media time maps to `anchor` on the wall clock.
-struct Paced {
-	/// The Instant to stamp this payload with: its TSBPD origin time.
-	send_at: Instant,
-	anchor: Instant,
-	base: moq_net::Timestamp,
-}
-
-/// Pace one SRT payload on the media clock, re-anchored to the live edge.
+/// Clamp a paced send instant up to the connection's first one, seeding that floor
+/// on the first call.
 ///
-/// `send_at = anchor + (ts - base)` stamps the payload at its media time, so the
-/// receiver's TSBPD reconstructs inter-frame spacing from it. But when that runs
-/// ahead of `now` -- the media clock has outrun wall-clock: a subscriber tuning in
-/// bursts the current GOP plus any catch-up backlog (frames whose media timestamps
-/// span seconds, produced within milliseconds), or the producer drifts faster than
-/// real time -- re-anchor the live edge to `now` (this frame becomes the playhead).
-/// Otherwise the payload is stamped seconds into the future, where SRT holds it in
-/// the sender past the receiver's TSBPD latency window and playback stalls after
-/// ~one packet.
-///
-/// Re-anchoring only ever moves the anchor *forward*, so a frame that merely arrives
-/// late -- network/CPU jitter, or a reordered B-frame whose PTS trails the edge --
-/// keeps its earlier media instant instead of collapsing to its arrival instant, and
-/// TSBPD still smooths the jitter into even playout. The cap is "never lead `now`":
-/// the receiver owns the jitter buffer (the SRT latency parameter), so the sender
-/// adds no lookahead of its own (a deliberate lead would just be `now + lead` here).
-fn pace(anchor: Instant, base: moq_net::Timestamp, ts: moq_net::Timestamp, now: Instant) -> Paced {
-	let send_at = match ts.checked_sub(base) {
-		Ok(offset) => anchor + Duration::from(offset),
-		// A reordered B-frame can carry a PTS before the anchor: pace it at that earlier
-		// instant instead of collapsing it onto the anchor. `ts.checked_sub(base)` failed,
-		// so `base >= ts` (same scale); fall back to the anchor if it can't be expressed.
-		Err(_) => base
-			.checked_sub(ts)
-			.ok()
-			.and_then(|behind| anchor.checked_sub(Duration::from(behind)))
-			.unwrap_or(anchor),
-	};
-	if send_at > now {
-		// Media outran wall-clock: re-anchor so this newest frame is the live edge.
-		Paced {
-			send_at: now,
-			anchor: now,
-			base: ts,
-		}
-	} else {
-		Paced { send_at, anchor, base }
-	}
+/// The receiver anchors its TSBPD clock on the first packet, and an SRT packet
+/// timestamp is `u32` microseconds relative to the socket epoch, so a later payload
+/// stamped *before* the first underflows on the receiver -- it wraps ~4295s into the
+/// future, and in-order TSBPD delivery stalls behind it after ~one packet. `pace`
+/// paces a reordered B-frame *before* the current anchor, and at tune-in the anchor
+/// sits at the first packet, so without this clamp that reorder underflows.
+fn clamp_to_floor(send_at: Instant, floor: &mut Option<Instant>) -> Instant {
+	send_at.max(*floor.get_or_insert(send_at))
 }
 
 /// Resolve once the SRT caller hangs up (a clean close or an error), draining and
@@ -491,13 +531,40 @@ mod tests {
 		);
 	}
 
+	/// Regression for #2978: a frame that completes a chunk must not re-stamp bytes
+	/// already buffered from an earlier pacing instant.
+	#[test]
+	fn chunker_flushes_before_the_pacing_instant_changes() {
+		let first = Instant::now();
+		let second = first + Duration::from_millis(25);
+		let mut chunker = SrtChunker::default();
+
+		assert!(chunker.push(first, &[1; 188]).is_empty());
+		let flushed = chunker.push(second, &[2; SRT_PAYLOAD - 188]);
+		assert_eq!(flushed.len(), 1);
+		assert_eq!(flushed[0].0, first);
+		assert_eq!(flushed[0].1.as_ref(), &[1; 188]);
+
+		let completed = chunker.push(second, &[3; 188]);
+		assert_eq!(completed.len(), 1);
+		assert_eq!(completed[0].0, second);
+		assert_eq!(&completed[0].1[..SRT_PAYLOAD - 188], &[2; SRT_PAYLOAD - 188]);
+		assert_eq!(&completed[0].1[SRT_PAYLOAD - 188..], &[3; 188]);
+		assert!(chunker.flush().is_none());
+	}
+
+	/// Regression: srt-tokio's 32-packet default sender buffer evicts unsent packets
+	/// once a burst overflows it, wedging the connection within the first few messages
+	/// (see [`configure_buffers`]).
 	#[tokio::test]
 	async fn accepted_socket_sends_a_burst_larger_than_srt_tokio_default() {
 		let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		let addr: SocketAddr = probe.local_addr().unwrap();
 		drop(probe);
 
-		let mut server = Server::bind(addr, None).await.unwrap();
+		// TSBPD holds every payload for the negotiated latency before releasing it, so
+		// ask for a short one: this asserts buffering, not delay.
+		let mut server = Server::bind(addr, Duration::from_millis(50)).await.unwrap();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
 				.call(addr, Some("#!::r=buffer-test,m=request"))
@@ -512,7 +579,12 @@ mod tests {
 		let mut sender = subscribe.0.request.accept(None).await.unwrap();
 		let mut receiver = caller.await.unwrap();
 
-		const MESSAGES: usize = 1024;
+		// Several times srt-tokio's 32-packet default, which stalls before the tenth
+		// message. Keep it well under the ~1000 packets the sender paces out per second
+		// while its send buffer ages: past that, SRT drops the tail of the burst as too
+		// late and (silently, in srt-tokio) never retransmits it, which is a property of
+		// the burst size rather than of the buffer under test.
+		const MESSAGES: usize = 128;
 		for sequence in 0..MESSAGES {
 			sender
 				.send((Instant::now(), Bytes::copy_from_slice(&sequence.to_be_bytes())))
@@ -530,60 +602,287 @@ mod tests {
 		}
 	}
 
+	/// One muxer frame of `payload` bytes at `micros` of media time.
+	fn frame(micros: u64, payload: &[u8]) -> Frame {
+		Frame {
+			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+			duration: None,
+			payload: Bytes::copy_from_slice(payload),
+			keyframe: false,
+		}
+	}
+
+	/// Regression: a reordered frame paced before the first packet must be clamped up
+	/// to it, not transmitted with an earlier SRT timestamp. Reproduces the tune-in
+	/// sequence a looping TS source triggers intermittently: a fast first delivery
+	/// leaves the anchor at the live edge, then a newer frame re-anchors and an older
+	/// (reordered) frame paces behind it -- below the first packet, which would
+	/// underflow the receiver's u32 timestamp and stall in-order delivery after ~one
+	/// packet.
 	#[test]
-	fn pace_re_anchors_to_live_edge() {
+	fn reordered_frame_is_clamped_to_the_first_packet() {
 		use moq_net::Timestamp;
-		use std::time::{Duration, Instant};
 		let ms = |m: u64| Timestamp::from_micros(m * 1_000).unwrap();
 
-		// Tune-in burst: the live edge (4132ms of media) is produced ~8ms after the
-		// first frame (1400ms). It must re-anchor to `now` rather than stamp ~2.7s
-		// into the future, which would stall the receiver's TSBPD after ~one payload.
+		// Drive pace + clamp exactly like `serve_subscribe`, with controlled `now`s so
+		// the second frame re-anchors (its media outruns wall-clock) and the third is a
+		// reorder whose media trails the new anchor.
 		let start = Instant::now();
-		let now = start + Duration::from_millis(8);
-		let edge = pace(start, ms(1_400), ms(4_132), now);
-		assert_eq!(edge.send_at, now, "live edge should pace to now");
-		assert_eq!(edge.anchor, now);
-		assert_eq!(
-			edge.base.as_micros(),
-			ms(4_132).as_micros(),
-			"anchor moves up to the live edge"
+		let mut pacer = moq_mux::Pacer::default();
+		let mut floor = None;
+
+		// i0: first frame, delivered ~instantly -> stamped at the live edge.
+		let first = clamp_to_floor(pacer.pace(ms(1_400), start), &mut floor);
+		// i1: 83ms newer in media, produced ~1ms later -> re-anchors to `now`.
+		let _ = clamp_to_floor(pacer.pace(ms(1_483), start + Duration::from_millis(1)), &mut floor);
+		// i2: a reordered B-frame 41ms behind the new anchor.
+		let unclamped = pacer.pace(ms(1_442), start + Duration::from_millis(2));
+		let clamped = clamp_to_floor(unclamped, &mut floor);
+
+		assert!(
+			unclamped < first,
+			"the reorder paces before the first packet without the clamp (the bug)"
+		);
+		assert_eq!(clamped, first, "the clamp holds it at the first packet's instant");
+	}
+
+	/// A reordered (B-frame) timestamp arrives on the same generation, so it must be
+	/// clamped to the first packet rather than re-anchored: treating every backwards
+	/// step as a rewind would drag the whole stream onto the reorder's instant.
+	#[test]
+	fn a_reorder_is_not_a_rewind() {
+		let start = Instant::now();
+		let mut egress = Egress::default();
+
+		let first = egress.push(&frame(1_400_000, &[1; SRT_PAYLOAD]), 0, start);
+		let edge = egress.push(
+			&frame(1_483_000, &[2; SRT_PAYLOAD]),
+			0,
+			start + Duration::from_millis(1),
+		);
+		let reorder = egress.push(
+			&frame(1_442_000, &[3; SRT_PAYLOAD]),
+			0,
+			start + Duration::from_millis(2),
 		);
 
-		// Part 1 moved the anchor to the live edge (now / 4132ms). A frame 33ms newer in
-		// MEDIA that arrives 80ms later in WALL-clock (jitter) paces from that carried-
-		// forward anchor -- its media instant (+33ms off the edge), not its 80ms arrival
-		// instant -- so TSBPD still reconstructs smooth spacing.
-		let jittered = pace(
-			edge.anchor,
-			edge.base,
-			ms(4_165),
-			edge.anchor + Duration::from_millis(80),
-		);
-		assert_eq!(
-			jittered.send_at,
-			edge.anchor + Duration::from_millis(33),
-			"a late frame keeps its media instant, not its arrival instant"
-		);
-		assert_eq!(
-			jittered.anchor, edge.anchor,
-			"no re-anchor when media is behind wall-clock"
+		assert_eq!(first[0].0, start, "the first payload anchors the connection");
+		assert_eq!(edge[0].0, start + Duration::from_millis(1), "the live edge re-anchors");
+		assert_eq!(reorder[0].0, first[0].0, "the reorder is clamped, not re-anchored");
+	}
+
+	/// The 33-bit PTS wrap lives in the TS packets the muxer writes, not in the media
+	/// timestamps it stamps its frames with, so it never bumps the generation counter
+	/// and pacing runs straight through it.
+	#[test]
+	fn the_33_bit_wrap_is_not_a_rewind() {
+		// 2^33 ticks of the 90 kHz TS clock, in microseconds: where a PTS wraps.
+		const WRAP: u64 = (1u64 << 33) * 100 / 9;
+		let start = Instant::now();
+		let mut egress = Egress::default();
+
+		let before = egress.push(&frame(WRAP - 25_000, &[1; SRT_PAYLOAD]), 0, start);
+		let after = egress.push(
+			&frame(WRAP + 25_000, &[2; SRT_PAYLOAD]),
+			0,
+			start + Duration::from_millis(50),
 		);
 
-		// A reordered B-frame can carry a PTS before the re-anchored live edge. Keep that
-		// earlier media instant instead of flattening it onto the anchor.
-		let reordered = pace(
-			edge.anchor,
-			edge.base,
-			ms(4_099),
-			edge.anchor + Duration::from_millis(20),
-		);
+		assert_eq!(before[0].0, start);
 		assert_eq!(
-			reordered.send_at,
-			edge.anchor - Duration::from_millis(33),
-			"a reordered frame can pace before the anchor"
+			after[0].0,
+			start + Duration::from_millis(50),
+			"the wrap paces like any other 50ms step"
 		);
-		assert_eq!(reordered.anchor, edge.anchor, "no re-anchor when media trails the edge");
+	}
+
+	/// Regression for the SRT half of #2833: the muxer restarts its program clock on a
+	/// publisher rewind, so an egress that keeps its old anchor maps the whole rewound
+	/// span into the past, where the first-packet floor collapses it onto one instant.
+	/// The receiver then sees the program stop until the media climbs back to where it
+	/// left off, then the accumulated backlog arrive at once.
+	#[test]
+	fn a_rewind_re_anchors_the_pacing() {
+		const SLOT: Duration = Duration::from_millis(25);
+		let start = Instant::now();
+		let mut egress = Egress::default();
+
+		// Ten minutes into the program, on the muxer's 25ms grid.
+		let first = egress.push(&frame(600_000_000, &[1; SRT_PAYLOAD]), 0, start);
+		let second = egress.push(&frame(600_025_000, &[1; SRT_PAYLOAD]), 0, start + SLOT);
+		assert_eq!(first[0].0, start, "the first payload anchors the connection");
+		assert_eq!(second[0].0, start + SLOT);
+
+		// The publisher rewinds to the top of its source.
+		let mut now = start + 2 * SLOT;
+		let rewound = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, now);
+		assert_eq!(rewound[0].0, now, "the new generation becomes the live edge");
+
+		// The grid slots that follow pace off the new anchor. Against the old one every
+		// one of them is ten minutes in the past and clamps to `start`, so the receiver
+		// gets the next ten minutes of program under a single timestamp.
+		for slot in 1..=8u64 {
+			now += SLOT;
+			let chunks = egress.push(&frame(slot * 25_000, &[3; SRT_PAYLOAD]), 1, now);
+			assert_eq!(chunks[0].0, now, "slot {slot} paces off the new anchor");
+		}
+	}
+
+	/// The old generation's buffered tail goes out under the instant it was paced at.
+	/// One SRT message carries one TSBPD timestamp, and the chunker only splits when
+	/// the instant changes, so the flush has to be explicit: a rewind paced within the
+	/// same clock tick would otherwise fold media that already played into the new
+	/// program's first payload.
+	#[test]
+	fn a_rewind_flushes_the_partial_chunk_first() {
+		const SLOT: Duration = Duration::from_millis(25);
+		let start = Instant::now();
+		let mut egress = Egress::default();
+
+		// A partial chunk buffered under the first generation, then a rewind paced at
+		// the very same instant.
+		assert!(egress.push(&frame(600_000_000, &[1; 188]), 0, start).is_empty());
+		let chunks = egress.push(&frame(0, &[2; SRT_PAYLOAD]), 1, start);
+		assert_eq!(chunks.len(), 2, "the old tail is its own payload");
+		assert_eq!(chunks[0].1.as_ref(), [1u8; 188].as_slice());
+		assert_eq!(chunks[1].1.as_ref(), [2u8; SRT_PAYLOAD].as_slice());
+
+		// And a tail paced earlier keeps that earlier instant rather than the rewind's.
+		assert!(egress.push(&frame(25_000, &[3; 188]), 1, start + SLOT).is_empty());
+		let chunks = egress.push(&frame(0, &[4; SRT_PAYLOAD]), 2, start + 2 * SLOT);
+		assert_eq!(chunks[0].0, start + SLOT, "the old tail keeps its own instant");
+		assert_eq!(chunks[0].1.as_ref(), [3u8; 188].as_slice());
+		assert_eq!(chunks[1].0, start + 2 * SLOT, "the new generation is the live edge");
+	}
+
+	/// End to end over a real SRT receiver: a publisher that rewinds ten minutes must
+	/// keep the program flowing, with the new generation stamped at the wall clock it
+	/// was muxed at rather than back at the connection's first packet.
+	///
+	/// The receiver's TSBPD releases each message at the origin instant the sender
+	/// stamped, so what it observes is exactly the pacing decision under test: with a
+	/// stale anchor the new generation carries the first packet's timestamp, which is
+	/// already a latency in the past by the time it is sent, so it is released at once
+	/// (or dropped as too late) instead of on the media clock.
+	#[tokio::test]
+	async fn a_publisher_rewind_keeps_an_srt_receiver_playing() {
+		use moq_mux::catalog::hang::Container as MuxContainer;
+		use moq_mux::container::{Producer, ts};
+		use moq_net::Timestamp;
+
+		// Short enough to keep the test quick, long enough that the release instants
+		// either side of the rewind are separated by more than clock noise.
+		const LATENCY: Duration = Duration::from_millis(300);
+		// Ten minutes in, the span from the controlled-rewind evidence on #2833.
+		const OFFSET: u64 = 600_000_000;
+
+		let origin = moq_net::Origin::random().produce();
+		let mut broadcast = origin
+			.create_broadcast("rewind", moq_net::broadcast::Route::new().with_announce(true))
+			.unwrap();
+		let mut catalog = moq_mux::catalog::Producer::with_catalog(
+			&mut broadcast,
+			moq_mux::catalog::hang::Catalog::<ts::Ext>::default(),
+		)
+		.unwrap();
+		let track = broadcast
+			.create_track(broadcast.unique_name(".aac"), hang::container::track_info())
+			.unwrap();
+		{
+			let mut guard = catalog.lock();
+			let mut config = hang::catalog::AudioConfig::new(hang::catalog::AAC { profile: 2 }, 48_000, 2);
+			config.container = hang::catalog::Container::Legacy;
+			guard.audio.renditions.insert(track.name().to_string(), config);
+		}
+		let mut producer = Producer::new(track, MuxContainer::Legacy);
+
+		// 100ms audio frames in one-second groups.
+		let mut write = |count: u64, offset: u64| {
+			for i in 0..count {
+				producer
+					.write(Frame {
+						timestamp: Timestamp::from_micros(offset + i * 100_000).unwrap(),
+						duration: None,
+						payload: Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
+						keyframe: i % 10 == 0,
+					})
+					.unwrap();
+				if i % 10 == 9 {
+					producer.cut(None).unwrap();
+				}
+			}
+		};
+
+		let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let addr: SocketAddr = probe.local_addr().unwrap();
+		drop(probe);
+
+		let mut server = Server::bind(addr, LATENCY).await.unwrap();
+		let caller = tokio::spawn(async move {
+			SrtSocket::builder()
+				.call(addr, Some("#!::r=rewind,m=request"))
+				.await
+				.unwrap()
+		});
+
+		let Request::Subscribe(subscribe) = server.accept().await.expect("an SRT request") else {
+			panic!("m=request must create a subscribe request");
+		};
+		let consumer = origin.consume();
+		let egress = tokio::spawn(async move { subscribe.accept(&consumer, "rewind").await });
+		let mut receiver = caller.await.unwrap();
+
+		// Three seconds of program, then wait until the receiver is actually playing it
+		// so the rewind lands a real wall-clock distance after the first packet.
+		write(30, OFFSET);
+		let mut received = Vec::new();
+		let first = tokio::time::timeout(Duration::from_secs(10), receiver.next())
+			.await
+			.expect("the first payload never arrived")
+			.expect("the SRT egress closed early")
+			.unwrap();
+		received.push(first);
+
+		// The publisher restarts at the top of its source.
+		write(30, 0);
+
+		// Drain until the muxer flags the break, which it does exactly once, on the new
+		// generation's leading clock packet.
+		let boundary = loop {
+			let payload = tokio::time::timeout(Duration::from_secs(10), receiver.next())
+				.await
+				.expect("the rewound generation never arrived")
+				.expect("the SRT egress closed before the rewind")
+				.unwrap();
+			received.push(payload);
+			if let Some(index) = received.iter().position(|(_, payload)| flags_a_break(payload)) {
+				break index;
+			}
+		};
+
+		assert!(boundary > 0, "the break cannot be in the connection's first payload");
+		assert!(
+			received[boundary].0 > received[0].0 + Duration::from_millis(100),
+			"the rewound generation must be stamped at the wall clock it was muxed at, \
+			 not back at the first packet ({:?} after it)",
+			received[boundary].0.saturating_duration_since(received[0].0),
+		);
+		assert!(
+			received[boundary].0 > received[boundary - 1].0,
+			"the new generation starts its own payload rather than joining the old tail's",
+		);
+
+		drop(receiver);
+		egress.abort();
+	}
+
+	/// Whether a payload carries a TS packet whose adaptation field sets
+	/// `discontinuity_indicator`: the muxer flags the new generation's leading clock
+	/// packet with it and nothing else.
+	fn flags_a_break(payload: &[u8]) -> bool {
+		payload
+			.chunks_exact(188)
+			.any(|packet| packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x80 != 0)
 	}
 
 	fn sid(s: &str) -> StreamId {

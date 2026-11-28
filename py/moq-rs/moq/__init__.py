@@ -30,6 +30,7 @@ from .publish import (
     TrackDynamic,
     TrackProducer,
     TrackRequest,
+    VideoProducer,
 )
 from .server import Request, Server, Transport
 from .session import Session
@@ -41,6 +42,8 @@ from .subscribe import (
     JsonSnapshotConsumer,
     JsonStreamConsumer,
     MediaConsumer,
+    MediaGroupConsumer,
+    RouteWatch,
     TrackConsumer,
 )
 from .types import (
@@ -63,7 +66,14 @@ from .types import (
     Subscription,
     TrackInfo,
     Video,
+    VideoCodec,
+    VideoEncoderInput,
+    VideoEncoderKind,
+    VideoEncoderOutput,
+    VideoFrame,
     VideoHint,
+    VideoPixelFormat,
+    VideoProperties,
 )
 
 __all__ = [
@@ -102,6 +112,7 @@ __all__ = [
     "JsonStreamConsumer",
     "JsonStreamProducer",
     "MediaConsumer",
+    "MediaGroupConsumer",
     "MediaProducer",
     "MediaStreamProducer",
     "OriginConsumer",
@@ -109,6 +120,7 @@ __all__ = [
     "OriginProducer",
     "Request",
     "Route",
+    "RouteWatch",
     "Server",
     "Session",
     "Subscription",
@@ -119,7 +131,15 @@ __all__ = [
     "TrackRequest",
     "Transport",
     "Video",
+    "VideoCodec",
+    "VideoEncoderInput",
+    "VideoEncoderKind",
+    "VideoEncoderOutput",
+    "VideoFrame",
     "VideoHint",
+    "VideoPixelFormat",
+    "VideoProducer",
+    "VideoProperties",
     "connect",
     "is_auth",
     "is_shutdown",

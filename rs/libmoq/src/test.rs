@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::ffi::ReturnCode;
 use std::ffi::{c_char, c_void};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -203,6 +204,46 @@ fn publish_media_lifecycle() {
 }
 
 #[test]
+fn publish_media_hint_rejects_non_video_formats() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"hint-rejects-non-video");
+	let _guard = Guard(Some(|| {
+		moq_publish_finish(broadcast);
+	}));
+	let hint = moq_video_hint {
+		has_bitrate: true,
+		bitrate: 1_000_000,
+		..Default::default()
+	};
+	for format in [
+		"fmp4", "cmaf", "mkv", "webm", "matroska", "ts", "mpegts", "mpeg2ts", "m2ts", "flv", "opus", "aac", "flac",
+		"mp3",
+	] {
+		let ret =
+			unsafe { moq_publish_media_hint(broadcast, format.as_ptr().cast(), format.len(), b"".as_ptr(), 0, &hint) };
+		assert_eq!(
+			ret,
+			Error::InvalidConfig(String::new()).code(),
+			"{format}: reject the hint before parsing init"
+		);
+	}
+	let format = b"vp8";
+	let media =
+		id(unsafe { moq_publish_media_hint(broadcast, format.as_ptr().cast(), format.len(), b"".as_ptr(), 0, &hint) });
+	assert_eq!(moq_publish_media_finish(media), 0);
+}
+
+#[test]
+fn session_snapshot_error_preserves_destination() {
+	let mut dst: moq_connection_snapshot = unsafe { std::mem::zeroed() };
+	dst.stats.rtt_us = 123;
+	dst.protocol.len = 456;
+	assert!(unsafe { moq_session_snapshot(0, &mut dst) } < 0);
+	assert_eq!(dst.stats.rtt_us, 123);
+	assert_eq!(dst.protocol.len, 456);
+}
+
+#[test]
 fn publish_catalog_config_invalid_broadcast() {
 	let name = "video";
 	let codec = "vp8";
@@ -215,8 +256,10 @@ fn publish_catalog_config_invalid_broadcast() {
 		description_len: 0,
 		coded_width: std::ptr::null(),
 		coded_height: std::ptr::null(),
+		container: moq_container::default(),
 	};
 	assert!(unsafe { moq_publish_video_config(0, &video) } < 0);
+	assert!(unsafe { moq_publish_video_properties(0, &moq_video_properties::default()) } < 0);
 
 	let audio_codec = "opus";
 	let audio = moq_audio_config {
@@ -228,6 +271,7 @@ fn publish_catalog_config_invalid_broadcast() {
 		description_len: 0,
 		sample_rate: 48000,
 		channel_count: 2,
+		container: moq_container::default(),
 	};
 	assert!(unsafe { moq_publish_audio_config(0, &audio) } < 0);
 
@@ -243,6 +287,11 @@ fn publish_catalog_config_null_pointer() {
 		unsafe { moq_publish_video_config(broadcast, std::ptr::null()) },
 		-6,
 		"null config should return InvalidPointer (-6)"
+	);
+	assert_eq!(
+		unsafe { moq_publish_video_properties(broadcast, std::ptr::null()) },
+		-6,
+		"null properties should return InvalidPointer (-6)"
 	);
 	assert_eq!(
 		unsafe { moq_publish_audio_config(broadcast, std::ptr::null()) },
@@ -273,8 +322,43 @@ fn publish_catalog_roundtrip() {
 		description_len: description.len(),
 		coded_width: &width,
 		coded_height: &height,
+		container: moq_container::default(),
 	};
 	assert_eq!(unsafe { moq_publish_video_config(broadcast, &video) }, 0);
+	let stalled_video_name = "video-stalled";
+	let stalled_video = moq_video_config {
+		name: stalled_video_name.as_ptr() as *const c_char,
+		name_len: stalled_video_name.len(),
+		codec: video_codec.as_ptr() as *const c_char,
+		codec_len: video_codec.len(),
+		description: description.as_ptr(),
+		description_len: description.len(),
+		coded_width: &width,
+		coded_height: &height,
+		container: moq_container::default(),
+	};
+	assert_eq!(unsafe { moq_publish_video_config(broadcast, &stalled_video) }, 0);
+	{
+		let mut state = State::lock();
+		let (_, catalog) = state.publish.pair_mut(Id::try_from(broadcast).unwrap()).unwrap();
+		catalog
+			.lock()
+			.video
+			.renditions
+			.get_mut(stalled_video_name)
+			.unwrap()
+			.stalled = Some(true);
+	}
+	let properties = moq_video_properties {
+		display_width: 1080,
+		display_height: 1920,
+		has_display: true,
+		rotation: 315.0,
+		has_rotation: true,
+		flip: true,
+		has_flip: true,
+	};
+	assert_eq!(unsafe { moq_publish_video_properties(broadcast, &properties) }, 0);
 
 	let audio_name = "audio";
 	let audio_codec = "opus";
@@ -287,6 +371,7 @@ fn publish_catalog_roundtrip() {
 		description_len: 0,
 		sample_rate: 48000,
 		channel_count: 2,
+		container: moq_container::default(),
 	};
 	assert_eq!(unsafe { moq_publish_audio_config(broadcast, &audio) }, 0);
 
@@ -306,6 +391,7 @@ fn publish_catalog_roundtrip() {
 		description_len: 0,
 		coded_width: std::ptr::null(),
 		coded_height: std::ptr::null(),
+		container: moq_container::default(),
 	};
 	assert_eq!(unsafe { moq_consume_video_config(catalog_id, 0, &mut video_cfg) }, 0);
 	let codec = unsafe {
@@ -318,6 +404,45 @@ fn publish_catalog_roundtrip() {
 	assert_eq!(codec, "vp8");
 	assert_eq!(unsafe { *video_cfg.coded_width }, 1920);
 	assert_eq!(unsafe { *video_cfg.coded_height }, 1080);
+	let mut stalled = std::mem::MaybeUninit::<bool>::uninit();
+	assert_eq!(
+		unsafe { moq_consume_video_stalled(catalog_id, 0, stalled.as_mut_ptr()) },
+		0
+	);
+	assert!(!unsafe { stalled.assume_init() });
+
+	let mut stalled = std::mem::MaybeUninit::<bool>::uninit();
+	assert_eq!(
+		unsafe { moq_consume_video_stalled(catalog_id, 1, stalled.as_mut_ptr()) },
+		0
+	);
+	assert!(unsafe { stalled.assume_init() });
+	assert_eq!(
+		unsafe { moq_consume_video_stalled(catalog_id, 0, std::ptr::null_mut()) },
+		-6,
+		"null stalled pointer should return InvalidPointer (-6)"
+	);
+	assert_eq!(
+		unsafe {
+			moq_publish_video_remove(
+				broadcast,
+				stalled_video_name.as_ptr() as *const c_char,
+				stalled_video_name.len(),
+			)
+		},
+		0
+	);
+	let active_catalog_id = id(catalog_cb.recv());
+
+	let mut properties = moq_video_properties::default();
+	assert_eq!(unsafe { moq_consume_video_properties(catalog_id, &mut properties) }, 0);
+	assert!(properties.has_display);
+	assert_eq!(properties.display_width, 1080);
+	assert_eq!(properties.display_height, 1920);
+	assert!(properties.has_rotation);
+	assert_eq!(properties.rotation, 0.0);
+	assert!(properties.has_flip);
+	assert!(properties.flip);
 
 	// And so does the audio rendition.
 	let mut audio_cfg = moq_audio_config {
@@ -329,6 +454,7 @@ fn publish_catalog_roundtrip() {
 		description_len: 0,
 		sample_rate: 0,
 		channel_count: 0,
+		container: moq_container::default(),
 	};
 	assert_eq!(unsafe { moq_consume_audio_config(catalog_id, 0, &mut audio_cfg) }, 0);
 	assert_eq!(audio_cfg.sample_rate, 48000);
@@ -347,10 +473,221 @@ fn publish_catalog_roundtrip() {
 	assert_eq!(unsafe { moq_consume_audio_config(catalog_id2, 0, &mut audio_cfg) }, 0);
 
 	assert_eq!(moq_consume_catalog_free(catalog_id), 0);
+	assert_eq!(moq_consume_catalog_free(active_catalog_id), 0);
 	assert_eq!(moq_consume_catalog_free(catalog_id2), 0);
 	assert_eq!(moq_consume_catalog_close(catalog_task), 0);
 	assert_eq!(catalog_cb.recv_terminal(), 0, "catalog close delivers terminal 0");
 	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+#[test]
+fn raw_loc_video_uses_the_declared_catalog_container() {
+	let origin = id(moq_origin_create());
+	let path = b"raw-loc-video";
+	let broadcast = publish_broadcast(origin, path);
+
+	let name = b"video";
+	let track =
+		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+
+	let codec = b"vp8";
+	let video = moq_video_config {
+		name: name.as_ptr() as *const c_char,
+		name_len: name.len(),
+		codec: codec.as_ptr() as *const c_char,
+		codec_len: codec.len(),
+		description: std::ptr::null(),
+		description_len: 0,
+		coded_width: std::ptr::null(),
+		coded_height: std::ptr::null(),
+		container: moq_container {
+			kind: moq_container_kind::MOQ_CONTAINER_KIND_LOC as u32,
+			init: std::ptr::null(),
+			init_len: 0,
+		},
+	};
+	assert_eq!(unsafe { moq_publish_video_config(broadcast, &video) }, 0);
+
+	let consume = request_broadcast(origin, path);
+	let catalog_cb = Callback::new();
+	let catalog_task = id(unsafe { moq_consume_catalog(consume, Some(channel_callback), catalog_cb.ptr) });
+	let catalog = id(catalog_cb.recv());
+
+	// The declaration survives the round trip, so a consumer knows to parse LOC.
+	let mut video_cfg = moq_video_config {
+		name: std::ptr::null(),
+		name_len: 0,
+		codec: std::ptr::null(),
+		codec_len: 0,
+		description: std::ptr::null(),
+		description_len: 0,
+		coded_width: std::ptr::null(),
+		coded_height: std::ptr::null(),
+		container: moq_container::default(),
+	};
+	assert_eq!(unsafe { moq_consume_video_config(catalog, 0, &mut video_cfg) }, 0);
+	assert_eq!(
+		video_cfg.container.kind,
+		moq_container_kind::MOQ_CONTAINER_KIND_LOC as u32
+	);
+	assert!(video_cfg.container.init.is_null());
+
+	let frame_cb = Callback::new();
+	let consumer = id(unsafe { moq_consume_video(catalog, 0, 10_000, Some(channel_callback), frame_cb.ptr) });
+
+	let timestamp_us = 42_000;
+	let payload = b"codec frame";
+	let loc = moq_loc::encode(timestamp_us, payload).unwrap();
+	let group = id(moq_publish_track_group(track));
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, loc.as_ptr(), loc.len(), timestamp_us) },
+		0
+	);
+	assert_eq!(moq_publish_group_finish(group), 0);
+
+	let frame_id = id(frame_cb.recv());
+	let mut frame = moq_frame {
+		payload: std::ptr::null(),
+		payload_size: 0,
+		timestamp_us: 0,
+		keyframe: false,
+	};
+	assert_eq!(unsafe { moq_consume_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(frame.timestamp_us, timestamp_us);
+	assert!(frame.keyframe);
+	assert_eq!(
+		unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) },
+		payload
+	);
+
+	assert_eq!(moq_consume_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_video_close(consumer), 0);
+	assert_eq!(frame_cb.recv_terminal(), 0);
+	assert_eq!(moq_consume_catalog_free(catalog), 0);
+	assert_eq!(moq_consume_catalog_close(catalog_task), 0);
+	assert_eq!(catalog_cb.recv_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+#[test]
+fn cmaf_catalog_container_carries_its_init_segment() {
+	let origin = id(moq_origin_create());
+	let path = b"cmaf-container";
+	let broadcast = publish_broadcast(origin, path);
+
+	let name = "audio";
+	let codec = "opus";
+	let init: &[u8] = &[0x00, 0x01, 0x02, 0x03];
+	let audio = moq_audio_config {
+		name: name.as_ptr() as *const c_char,
+		name_len: name.len(),
+		codec: codec.as_ptr() as *const c_char,
+		codec_len: codec.len(),
+		description: std::ptr::null(),
+		description_len: 0,
+		sample_rate: 48000,
+		channel_count: 2,
+		container: moq_container {
+			kind: moq_container_kind::MOQ_CONTAINER_KIND_CMAF as u32,
+			init: init.as_ptr(),
+			init_len: init.len(),
+		},
+	};
+	assert_eq!(unsafe { moq_publish_audio_config(broadcast, &audio) }, 0);
+
+	let consume = request_broadcast(origin, path);
+	let catalog_cb = Callback::new();
+	let catalog_task = id(unsafe { moq_consume_catalog(consume, Some(channel_callback), catalog_cb.ptr) });
+	let catalog = id(catalog_cb.recv());
+
+	let mut audio_cfg = moq_audio_config {
+		name: std::ptr::null(),
+		name_len: 0,
+		codec: std::ptr::null(),
+		codec_len: 0,
+		description: std::ptr::null(),
+		description_len: 0,
+		sample_rate: 0,
+		channel_count: 0,
+		container: moq_container::default(),
+	};
+	assert_eq!(unsafe { moq_consume_audio_config(catalog, 0, &mut audio_cfg) }, 0);
+	assert_eq!(
+		audio_cfg.container.kind,
+		moq_container_kind::MOQ_CONTAINER_KIND_CMAF as u32
+	);
+	assert_eq!(
+		unsafe { std::slice::from_raw_parts(audio_cfg.container.init, audio_cfg.container.init_len) },
+		init
+	);
+
+	assert_eq!(moq_consume_catalog_free(catalog), 0);
+	assert_eq!(moq_consume_catalog_close(catalog_task), 0);
+	assert_eq!(catalog_cb.recv_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+#[test]
+fn unpublishable_catalog_containers_are_rejected() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"container-reject");
+
+	let name = "video";
+	let codec = "vp8";
+	let config = |container| moq_video_config {
+		name: name.as_ptr() as *const c_char,
+		name_len: name.len(),
+		codec: codec.as_ptr() as *const c_char,
+		codec_len: codec.len(),
+		description: std::ptr::null(),
+		description_len: 0,
+		coded_width: std::ptr::null(),
+		coded_height: std::ptr::null(),
+		container,
+	};
+
+	// UNKNOWN only ever comes out of a catalog: we keep none of the original JSON, so
+	// there is nothing to write back.
+	let unknown = config(moq_container {
+		kind: moq_container_kind::MOQ_CONTAINER_KIND_UNKNOWN as u32,
+		init: std::ptr::null(),
+		init_len: 0,
+	});
+	assert_eq!(
+		unsafe { moq_publish_video_config(broadcast, &unknown) },
+		-15,
+		"unknown container should return InvalidCode (-15)"
+	);
+
+	let garbage = config(moq_container {
+		kind: 12345,
+		init: std::ptr::null(),
+		init_len: 0,
+	});
+	assert_eq!(
+		unsafe { moq_publish_video_config(broadcast, &garbage) },
+		-15,
+		"out of range container should return InvalidCode (-15)"
+	);
+
+	let cmaf = config(moq_container {
+		kind: moq_container_kind::MOQ_CONTAINER_KIND_CMAF as u32,
+		init: std::ptr::null(),
+		init_len: 0,
+	});
+	assert_eq!(
+		unsafe { moq_publish_video_config(broadcast, &cmaf) },
+		-6,
+		"cmaf without an init segment should return InvalidPointer (-6)"
+	);
+
 	assert_eq!(moq_publish_finish(broadcast), 0);
 	assert_eq!(moq_origin_close(origin), 0);
 }
@@ -1232,6 +1569,7 @@ fn local_publish_consume() {
 		description_len: 0,
 		sample_rate: 0,
 		channel_count: 0,
+		container: moq_container::default(),
 	};
 	assert_eq!(unsafe { moq_consume_audio_config(catalog_id, 0, &mut audio_cfg) }, 0);
 	assert_eq!(audio_cfg.sample_rate, 48000);
@@ -1255,6 +1593,7 @@ fn local_publish_consume() {
 		description_len: 0,
 		coded_width: std::ptr::null(),
 		coded_height: std::ptr::null(),
+		container: moq_container::default(),
 	};
 	assert!(
 		unsafe { moq_consume_video_config(catalog_id, 0, &mut video_cfg) } < 0,
@@ -1346,6 +1685,7 @@ fn consume_announced_local() {
 		description_len: 0,
 		sample_rate: 0,
 		channel_count: 0,
+		container: moq_container::default(),
 	};
 	assert_eq!(unsafe { moq_consume_audio_config(catalog_id, 0, &mut audio_cfg) }, 0);
 	assert_eq!(audio_cfg.sample_rate, 48000);
@@ -1417,6 +1757,7 @@ fn video_publish_consume() {
 		description_len: 0,
 		coded_width: std::ptr::null(),
 		coded_height: std::ptr::null(),
+		container: moq_container::default(),
 	};
 	assert_eq!(
 		unsafe { moq_consume_video_config(catalog_id, 0, &mut video_cfg) },
@@ -1452,6 +1793,7 @@ fn video_publish_consume() {
 		description_len: 0,
 		sample_rate: 0,
 		channel_count: 0,
+		container: moq_container::default(),
 	};
 	assert!(
 		unsafe { moq_consume_audio_config(catalog_id, 0, &mut audio_cfg) } < 0,
@@ -1490,6 +1832,433 @@ fn video_publish_consume() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// The raw audio publish path: PCM in, an Opus track out. The decode half has
+/// its own coverage in moq-audio; this pins the producer lifecycle the C surface
+/// owns, including that a finished handle is gone.
+#[test]
+fn audio_raw_publish() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"audio-raw-publish-test");
+
+	let name = b"audio";
+	let input = moq_audio_encoder_input {
+		format: moq_audio_format::MOQ_AUDIO_FORMAT_F32 as u32,
+		sample_rate: 48_000,
+		channels: 2,
+	};
+	let codec = b"opus";
+	let output = moq_audio_encoder_output {
+		codec: codec.as_ptr() as *const c_char,
+		codec_len: codec.len(),
+		sample_rate: 0,
+		channels: 0,
+		bitrate: 0,
+		frame_duration_ms: 20,
+	};
+	let producer =
+		id(unsafe { moq_publish_audio_raw(broadcast, name.as_ptr() as *const c_char, name.len(), &input, &output) });
+
+	// 20 ms of silence: interleaved stereo f32 at 48 kHz, one encoded frame's worth.
+	let samples = vec![0.0f32; 960 * 2];
+	let pcm = unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), std::mem::size_of_val(&samples[..])) };
+	let frame = moq_audio_frame {
+		timestamp_us: 0,
+		data: pcm.as_ptr(),
+		data_size: pcm.len(),
+	};
+	assert_eq!(unsafe { moq_publish_audio_raw_frame(producer, &frame) }, 0);
+
+	assert_eq!(moq_publish_audio_raw_finish(producer), 0);
+	assert!(moq_publish_audio_raw_finish(producer) < 0, "double-finish should fail");
+	assert!(
+		unsafe { moq_publish_audio_raw_frame(producer, &frame) } < 0,
+		"a finished producer should take no more frames"
+	);
+
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A mid-gray RGBA frame, encodable without a camera.
+fn gray_rgba(width: u32, height: u32) -> Vec<u8> {
+	vec![0x80u8; width as usize * height as usize * 4]
+}
+
+/// The publish-side mirror of [`video_raw_decode`]: hand raw RGBA to
+/// `moq_publish_video_raw` and read decoded I420 back out of
+/// `moq_consume_video_raw`, so the encode and decode halves meet on the wire.
+#[test]
+fn video_raw_publish_consume() {
+	let origin = id(moq_origin_create());
+	let path = b"video-raw-publish-test";
+	let broadcast = publish_broadcast(origin, path);
+
+	let input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: 30,
+	};
+	// Software so the test is deterministic everywhere: `Auto` would reach for a
+	// hardware backend that CI runners don't have.
+	let output = moq_video_encoder_output {
+		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+		bitrate: 0,
+		gop: 0,
+		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		encoder: std::ptr::null(),
+		encoder_len: 0,
+	};
+	let producer = id(unsafe { moq_publish_video_raw(broadcast, &input, &output) });
+
+	let rgba = gray_rgba(320, 240);
+	let publish = |index: u64| {
+		let frame = moq_video_encoder_frame {
+			timestamp_us: index * 33_333,
+			data: rgba.as_ptr(),
+			data_size: rgba.len(),
+		};
+		assert_eq!(unsafe { moq_publish_video_raw_frame(producer, &frame) }, 0);
+	};
+
+	// The catalog rendition only exists once the importer has parsed the codec
+	// config out of an encoded keyframe, so publish before subscribing.
+	assert_eq!(moq_publish_video_raw_cut(producer), 0);
+	for i in 0..5u64 {
+		publish(i);
+	}
+
+	let consume = request_broadcast(origin, path);
+	let catalog_cb = Callback::new();
+	let catalog_task = id(unsafe { moq_consume_catalog(consume, Some(channel_callback), catalog_cb.ptr) });
+	let catalog_id = id(catalog_cb.recv());
+
+	let decoder = moq_video_decoder_output { latency_max_ms: 10_000 };
+	let frame_cb = Callback::new();
+	let consumer = id(unsafe { moq_consume_video_raw(catalog_id, 0, &decoder, Some(channel_callback), frame_cb.ptr) });
+
+	// Keep feeding the encoder so the subscriber has frames to decode after it
+	// joins, whatever the group boundary it landed on.
+	for i in 5..20u64 {
+		publish(i);
+	}
+
+	let frame_id = id(frame_cb.recv());
+	let mut frame = moq_video_frame {
+		timestamp_us: 0,
+		width: 0,
+		height: 0,
+		data: std::ptr::null(),
+		data_size: 0,
+	};
+	assert_eq!(unsafe { moq_consume_video_raw_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(frame.width, 320);
+	assert_eq!(frame.height, 240);
+	assert_eq!(frame.data_size, 320 * 240 * 3 / 2, "tightly-packed I420");
+
+	assert_eq!(moq_consume_video_raw_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_video_raw_close(consumer), 0);
+	loop {
+		let code = frame_cb.recv();
+		if code > 0 {
+			assert_eq!(moq_consume_video_raw_frame_free(id(code)), 0);
+		} else {
+			assert_eq!(code, 0, "raw video close delivers terminal 0");
+			break;
+		}
+	}
+
+	assert_eq!(moq_consume_catalog_free(catalog_id), 0);
+	assert_eq!(moq_consume_catalog_close(catalog_task), 0);
+	assert_eq!(catalog_cb.recv_catalog_terminal(), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_publish_video_raw_finish(producer), 0);
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// Regression: a producer handle is just an integer, so a C caller may drive it
+/// from any thread, and each call runs on the thread that made it. Holding a bare
+/// `Encoder` was therefore unsound on Windows, where the codec's COM apartment is
+/// per-thread: it was opened on the publishing thread and closed on whichever
+/// thread called finish. The confinement itself is asserted in moq-video
+/// (`encode::sink`); this pins that the C surface supports the usage, including
+/// the drain on finish.
+#[test]
+fn video_raw_publish_from_many_threads() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"video-raw-threads-test");
+
+	let input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: 30,
+	};
+	let output = moq_video_encoder_output {
+		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+		// An explicit ceiling so the retunes below stay under the rate the encoder
+		// opened at, which openh264 requires.
+		bitrate: 1_000_000,
+		gop: 0,
+		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		encoder: std::ptr::null(),
+		encoder_len: 0,
+	};
+	let producer = id(unsafe { moq_publish_video_raw(broadcast, &input, &output) });
+
+	// A fresh caller thread per frame, never the one that published.
+	let rgba = std::sync::Arc::new(gray_rgba(320, 240));
+	for i in 0..8u64 {
+		let rgba = rgba.clone();
+		std::thread::spawn(move || {
+			if i == 0 {
+				assert_eq!(moq_publish_video_raw_cut(producer), 0);
+			}
+			let frame = moq_video_encoder_frame {
+				timestamp_us: i * 33_333,
+				data: rgba.as_ptr(),
+				data_size: rgba.len(),
+			};
+			assert_eq!(unsafe { moq_publish_video_raw_frame(producer, &frame) }, 0);
+			assert_eq!(moq_publish_video_raw_bitrate(producer, 900_000 - i), 0);
+		})
+		.join()
+		.unwrap();
+	}
+
+	// ...and finished, so the encoder is drained and dropped, from yet another.
+	std::thread::spawn(move || assert_eq!(moq_publish_video_raw_finish(producer), 0))
+		.join()
+		.unwrap();
+
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// Publish one mid-gray frame to a raw video producer, returning the status code.
+fn publish_gray(producer: u32, rgba: &[u8]) -> i32 {
+	let frame = moq_video_encoder_frame {
+		timestamp_us: 0,
+		data: rgba.as_ptr(),
+		data_size: rgba.len(),
+	};
+	unsafe { moq_publish_video_raw_frame(producer, &frame) }
+}
+
+/// Regression: an encode is a round trip to the codec thread, and a wedged codec
+/// never comes back from it. It used to run under both of libmoq's process-wide
+/// locks, the `State` mutex and one wrapping the runtime handle, so a single
+/// stalled producer parked every unrelated call in the process behind it: another
+/// broadcast's publish, a consumer's frame free, a session close.
+///
+/// Stalling the codec itself would take a test-only backend, so this holds the
+/// per-producer lock an in-flight encode holds instead. From every other caller's
+/// point of view that is the same wait.
+#[test]
+fn a_stalled_encode_does_not_block_unrelated_calls() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"video-raw-stall-test");
+
+	let input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: 30,
+	};
+	let output = moq_video_encoder_output {
+		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+		bitrate: 0,
+		gop: 0,
+		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		encoder: std::ptr::null(),
+		encoder_len: 0,
+	};
+	let stalled = id(unsafe { moq_publish_video_raw(broadcast, &input, &output) });
+	let other = id(unsafe { moq_publish_video_raw(broadcast, &input, &output) });
+
+	// Hold the lock a publish takes for the duration of its encode.
+	let handle = State::lock().video.producer(Id::try_from(stalled).unwrap()).unwrap();
+	let held = handle.lock();
+
+	let rgba = std::sync::Arc::new(gray_rgba(320, 240));
+	let stalling = {
+		let rgba = rgba.clone();
+		std::thread::spawn(move || publish_gray(stalled, &rgba))
+	};
+
+	// Wait until it has resolved the handle, so it is genuinely inside the stalled
+	// call rather than still on its way in: the slab holds one reference, this test
+	// a second, and the parked publish is the third.
+	let deadline = std::time::Instant::now() + TIMEOUT;
+	while handle.holders() < 3 {
+		assert!(
+			std::time::Instant::now() < deadline,
+			"the publish never reached the encoder"
+		);
+		std::thread::yield_now();
+	}
+
+	// Unrelated work must not be queued behind it. On its own thread so a
+	// regression fails this assertion rather than hanging the test.
+	let (tx, rx) = mpsc::channel();
+	let unrelated = {
+		let rgba = rgba.clone();
+		std::thread::spawn(move || {
+			let _ = tx.send((moq_origin_create(), publish_gray(other, &rgba)));
+		})
+	};
+	let (created, published) = rx
+		.recv_timeout(TIMEOUT)
+		.expect("an unrelated call was waiting on the stalled encode");
+	assert!(created > 0, "creating an origin failed while a producer was stalled");
+	assert_eq!(
+		published, 0,
+		"a second producer could not encode while the first stalled"
+	);
+	unrelated.join().unwrap();
+
+	// ...and the stalled publish was still in flight the whole time, so the calls
+	// above really did overlap it.
+	assert_eq!(handle.holders(), 3, "the stalled publish finished early");
+
+	drop(held);
+	assert_eq!(stalling.join().unwrap(), 0);
+
+	assert_eq!(moq_origin_close(id(created)), 0);
+	assert_eq!(moq_publish_video_raw_finish(stalled), 0);
+	assert_eq!(moq_publish_video_raw_finish(other), 0);
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A raw video producer rejects a buffer that isn't one picture at the
+/// configured resolution, rather than reinterpreting it.
+#[test]
+fn video_raw_publish_rejects_frame_size_mismatch() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"video-raw-mismatch-test");
+
+	let input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA as u32,
+		width: 320,
+		height: 240,
+		framerate: 30,
+	};
+	let output = moq_video_encoder_output {
+		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+		bitrate: 0,
+		gop: 0,
+		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		encoder: std::ptr::null(),
+		encoder_len: 0,
+	};
+	let producer = id(unsafe { moq_publish_video_raw(broadcast, &input, &output) });
+
+	// A 640x480 buffer against a 320x240 encoder: the frame carries no dimensions
+	// of its own, so this is caught as a wrong-sized picture.
+	let rgba = gray_rgba(640, 480);
+	let frame = moq_video_encoder_frame {
+		timestamp_us: 0,
+		data: rgba.as_ptr(),
+		data_size: rgba.len(),
+	};
+	assert!(unsafe { moq_publish_video_raw_frame(producer, &frame) } < 0);
+
+	assert_eq!(moq_publish_video_raw_finish(producer), 0);
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// Bad discriminants and pointers are rejected at the boundary rather than
+/// reaching moq-video.
+#[test]
+fn video_raw_publish_rejects_invalid_config() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"video-raw-invalid-test");
+
+	let valid_input = moq_video_encoder_input {
+		format: moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_I420 as u32,
+		width: 320,
+		height: 240,
+		framerate: 30,
+	};
+	let valid_output = moq_video_encoder_output {
+		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
+		bitrate: 0,
+		gop: 0,
+		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		encoder: std::ptr::null(),
+		encoder_len: 0,
+	};
+
+	assert!(unsafe { moq_publish_video_raw(broadcast, std::ptr::null(), &valid_output) } < 0);
+	assert!(unsafe { moq_publish_video_raw(broadcast, &valid_input, std::ptr::null()) } < 0);
+
+	let bad_format = moq_video_encoder_input {
+		format: 99,
+		..valid_input
+	};
+	assert!(unsafe { moq_publish_video_raw(broadcast, &bad_format, &valid_output) } < 0);
+
+	let zero_framerate = moq_video_encoder_input {
+		framerate: 0,
+		..valid_input
+	};
+	assert!(unsafe { moq_publish_video_raw(broadcast, &zero_framerate, &valid_output) } < 0);
+
+	// Regression: dimensions arrive as a raw `u32` pair, and their product used to
+	// overflow the default-bitrate estimate inside the encoder. A panic here is an
+	// aborted host process, not an error return, since release builds are
+	// `panic = "abort"`. It has to come back as a negative code.
+	let unrepresentable = moq_video_encoder_input {
+		width: u32::MAX - 1,
+		height: u32::MAX - 1,
+		..valid_input
+	};
+	assert!(unsafe { moq_publish_video_raw(broadcast, &unrepresentable, &valid_output) } < 0);
+
+	// A size no encoder can take, but whose arithmetic is fine, is the backend's
+	// call rather than the boundary's: it must not be swept up by the check above.
+	// Asserted on the reason, not just the code, since a backend refusing it looks
+	// the same from the outside as the boundary refusing it.
+	let merely_huge = moq_video_encoder_input {
+		width: 65534,
+		height: 65534,
+		..valid_input
+	};
+	let huge = unsafe { moq_publish_video_raw(broadcast, &merely_huge, &valid_output) };
+	if huge > 0 {
+		assert_eq!(moq_publish_video_raw_finish(id(huge)), 0);
+	} else {
+		let reason = unsafe { std::ffi::CStr::from_ptr(moq_error()) }.to_str().unwrap();
+		assert!(
+			!reason.contains("too large to represent"),
+			"the representability check rejected a size it should have left to the backend: {reason}"
+		);
+	}
+
+	let bad_codec = moq_video_encoder_output {
+		codec: 99,
+		..valid_output
+	};
+	assert!(unsafe { moq_publish_video_raw(broadcast, &valid_input, &bad_codec) } < 0);
+
+	let bad_kind = moq_video_encoder_output {
+		kind: 99,
+		..valid_output
+	};
+	assert!(unsafe { moq_publish_video_raw(broadcast, &valid_input, &bad_kind) } < 0);
+
+	// Handles for a producer that was never created.
+	assert!(moq_publish_video_raw_cut(0) < 0);
+	assert!(moq_publish_video_raw_bitrate(0, 1_000_000) < 0);
+	assert!(moq_publish_video_raw_finish(0) < 0);
+
+	assert_eq!(moq_publish_finish(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 /// End-to-end native decode: publish real H.264 (encoded by moq-video) and
 /// consume it through `moq_consume_video_raw`, asserting decoded I420 frames.
 #[test]
@@ -1499,13 +2268,14 @@ fn video_raw_decode() {
 	config.kind = moq_video::encode::Kind::Software;
 	let mut encoder = moq_video::encode::Encoder::new(&config).expect("openh264 encoder");
 	let gray = vec![0x80u8; 320 * 240 * 4];
-	let mut frames: Vec<bytes::Bytes> = Vec::new();
-	for i in 0..5 {
-		frames.extend(
-			encoder
-				.encode_rgba(&gray, moq_video::Size::new(320, 240), i == 0)
-				.unwrap(),
-		);
+	let mut frames: Vec<moq_video::encode::Encoded> = Vec::new();
+	for i in 0..5u64 {
+		if i == 0 {
+			encoder.keyframe();
+		}
+		let surface = moq_video::Surface::rgba(&gray, moq_video::Size::new(320, 240)).unwrap();
+		let frame = moq_video::Frame::new(surface, moq_net::Timestamp::from_micros(i * 33_333).unwrap());
+		frames.extend(encoder.encode(&frame).unwrap());
 	}
 	frames.extend(encoder.finish().unwrap());
 	assert!(!frames.is_empty(), "encoder produced no frames");
@@ -1540,7 +2310,7 @@ fn video_raw_decode() {
 
 	for (i, frame) in frames.iter().enumerate() {
 		assert_eq!(
-			unsafe { moq_publish_media_frame(media, frame.as_ptr(), frame.len(), (i as u64) * 33_000) },
+			unsafe { moq_publish_media_frame(media, frame.payload.as_ptr(), frame.payload.len(), (i as u64) * 33_000) },
 			0
 		);
 	}
@@ -1692,6 +2462,7 @@ fn catalog_update_on_new_track() {
 		description_len: 0,
 		sample_rate: 0,
 		channel_count: 0,
+		container: moq_container::default(),
 	};
 	assert_eq!(unsafe { moq_consume_audio_config(catalog_id1, 0, &mut audio_cfg) }, 0);
 	assert!(unsafe { moq_consume_audio_config(catalog_id1, 1, &mut audio_cfg) } < 0);
@@ -1782,4 +2553,481 @@ fn session_connect_and_close() {
 	// user_data is safe to free.
 	assert_eq!(moq_session_close(session), 0);
 	assert!(cb.recv() <= 0, "session close delivers a terminal code");
+}
+
+/// A handle that parses but was never handed out: IDs come from a counter starting at 1,
+/// so the top of the range stays free. Distinct from 0, which is not a handle at all.
+const UNUSED_ID: u32 = i32::MAX as u32;
+
+/// Borrow a `&str` as the `moq_string` the list setters take.
+fn moq_str(s: &str) -> moq_string {
+	moq_string {
+		data: s.as_ptr() as *const c_char,
+		len: s.len(),
+	}
+}
+
+#[test]
+fn client_create_and_close() {
+	let client = id(moq_client_create());
+	assert_eq!(moq_client_close(client), 0);
+	assert!(
+		moq_client_close(client) < 0,
+		"closing a released client handle should fail"
+	);
+}
+
+#[test]
+fn client_setters_reject_unknown_handle() {
+	// Every setter funnels through the same lookup, so one is enough to pin the code.
+	// Zero is not a handle at all, so it fails the range check before the lookup;
+	// UNUSED_ID is in range and simply was never handed out.
+	assert_eq!(moq_client_set_tls_disable_verify(0, true), Error::InvalidId.code());
+	assert_eq!(
+		moq_client_set_connect_timeout(UNUSED_ID, 1000),
+		Error::ClientNotFound.code()
+	);
+}
+
+#[test]
+fn client_set_versions_round_trips() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	let versions = [moq_str("moq-lite-05"), moq_str("moq-transport-19")];
+	assert_eq!(
+		unsafe { moq_client_set_versions(client, versions.as_ptr(), versions.len()) },
+		0
+	);
+
+	// An empty list clears the pin, restoring the default of offering everything.
+	assert_eq!(unsafe { moq_client_set_versions(client, std::ptr::null(), 0) }, 0);
+}
+
+#[test]
+fn client_set_versions_rejects_unknown_name() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	let versions = [moq_str("moq-lite-05"), moq_str("moq-carrier-pigeon-01")];
+	let ret = unsafe { moq_client_set_versions(client, versions.as_ptr(), versions.len()) };
+	assert_eq!(ret, Error::InvalidConfig(String::new()).code());
+}
+
+#[test]
+fn client_set_bind_rejects_a_bad_address() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	let good = b"127.0.0.1:0";
+	assert_eq!(
+		unsafe { moq_client_set_bind(client, good.as_ptr() as *const c_char, good.len()) },
+		0
+	);
+
+	let bad = b"not-an-address";
+	let ret = unsafe { moq_client_set_bind(client, bad.as_ptr() as *const c_char, bad.len()) };
+	assert_eq!(ret, Error::InvalidConfig(String::new()).code());
+}
+
+#[test]
+fn client_optional_strings_clear_on_null() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	let name = b"relay.example.com";
+	assert_eq!(
+		unsafe { moq_client_set_tls_host_name(client, name.as_ptr() as *const c_char, name.len()) },
+		0
+	);
+	// NULL and empty both mean "unset", so one setter both sets and clears.
+	assert_eq!(unsafe { moq_client_set_tls_host_name(client, std::ptr::null(), 0) }, 0);
+	assert_eq!(
+		unsafe { moq_client_set_tls_host_name(client, b"".as_ptr() as *const c_char, 0) },
+		0
+	);
+}
+
+#[test]
+fn client_set_tls_fingerprints_rejects_malformed_values_before_mutating() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	for invalid in ["not-hex", "abcd"] {
+		let fingerprints = [moq_str(invalid)];
+		let ret = unsafe { moq_client_set_tls_fingerprints(client, fingerprints.as_ptr(), fingerprints.len()) };
+		assert_eq!(ret, Error::InvalidConfig(String::new()).code());
+		let client_id = ffi::parse_id(client).unwrap();
+		assert!(
+			State::lock()
+				.client
+				.get_mut(client_id)
+				.unwrap()
+				.tls
+				.fingerprint
+				.is_empty()
+		);
+	}
+
+	let valid_value = "ab".repeat(32);
+	let valid = [moq_str(&valid_value)];
+	assert_eq!(
+		unsafe { moq_client_set_tls_fingerprints(client, valid.as_ptr(), valid.len()) },
+		0
+	);
+}
+
+#[test]
+fn client_set_quic_rejects_unknown_congestion_control() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	let bogus = "sideways";
+	let ret = unsafe { moq_client_set_quic_congestion_control(client, bogus.as_ptr() as *const c_char, bogus.len()) };
+	assert_eq!(ret, Error::InvalidConfig(String::new()).code());
+
+	let delay = "delay";
+	assert_eq!(
+		unsafe { moq_client_set_quic_congestion_control(client, delay.as_ptr() as *const c_char, delay.len()) },
+		0
+	);
+
+	// NULL puts it back to the backend default, so the knob can return to automatic.
+	assert_eq!(
+		unsafe { moq_client_set_quic_congestion_control(client, std::ptr::null(), 0) },
+		0
+	);
+}
+
+/// Every QUIC and backoff knob is its own setter, so adding one stays additive. Nothing
+/// here is a struct field, which is what keeps a new knob off the ABI.
+#[test]
+fn client_quic_and_backoff_setters_apply() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	assert_eq!(moq_client_set_backoff_initial(client, 500), 0);
+	assert_eq!(moq_client_set_backoff_multiplier(client, 3), 0);
+	assert_eq!(moq_client_set_backoff_max(client, 10_000), 0);
+	assert_eq!(moq_client_set_backoff_timeout(client, 0), 0);
+
+	assert_eq!(moq_client_set_quic_max_streams(client, 4096), 0);
+	assert_eq!(moq_client_set_quic_idle_timeout(client, 15_000), 0);
+	assert_eq!(moq_client_set_quic_keep_alive(client, 0), 0);
+	assert_eq!(moq_client_set_quic_gso(client, false), 0);
+	assert_eq!(moq_client_set_quic_mtu_discovery(client, true), 0);
+
+	let dir = "/tmp/qlog";
+	assert_eq!(
+		unsafe { moq_client_set_quic_qlog(client, dir.as_ptr() as *const c_char, dir.len()) },
+		0
+	);
+	assert_eq!(unsafe { moq_client_set_quic_qlog(client, std::ptr::null(), 0) }, 0);
+
+	// Every one of them rejects an unknown handle rather than silently doing nothing.
+	assert_eq!(
+		moq_client_set_quic_max_streams(UNUSED_ID, 1),
+		Error::ClientNotFound.code()
+	);
+	assert_eq!(
+		moq_client_set_backoff_initial(UNUSED_ID, 1),
+		Error::ClientNotFound.code()
+	);
+}
+
+/// A knob never set reads back as its default, which is what lets a UI show the real
+/// ones. Pinned against the config each comes from rather than a literal copied here, so
+/// retuning a default without following through to C fails right here.
+#[test]
+fn a_fresh_handle_reads_back_the_defaults() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	let config = moq_native::ClientConfig::default();
+	let quic = moq_native::quic::Resolved::default();
+
+	let mut value = 0u64;
+	assert_eq!(unsafe { moq_client_get_connect_timeout(client, &mut value) }, 0);
+	assert_eq!(value, config.resolved_connect_timeout().as_millis() as u64);
+
+	assert_eq!(unsafe { moq_client_get_failover_delay(client, &mut value) }, 0);
+	assert_eq!(value, config.resolved_failover_delay().as_millis() as u64);
+
+	assert_eq!(unsafe { moq_client_get_resolution_delay(client, &mut value) }, 0);
+	assert_eq!(value, config.resolved_resolution_delay().as_millis() as u64);
+
+	assert_eq!(unsafe { moq_client_get_backoff_initial(client, &mut value) }, 0);
+	assert_eq!(value, config.backoff.initial.as_millis() as u64);
+
+	assert_eq!(unsafe { moq_client_get_backoff_max(client, &mut value) }, 0);
+	assert_eq!(value, config.backoff.max.as_millis() as u64);
+
+	assert_eq!(unsafe { moq_client_get_backoff_timeout(client, &mut value) }, 0);
+	assert_eq!(value, config.backoff.timeout.as_millis() as u64);
+
+	assert_eq!(unsafe { moq_client_get_quic_max_streams(client, &mut value) }, 0);
+	assert_eq!(value, quic.max_streams);
+
+	assert_eq!(unsafe { moq_client_get_quic_idle_timeout(client, &mut value) }, 0);
+	assert_eq!(value, quic.idle_timeout.as_millis() as u64);
+
+	assert_eq!(unsafe { moq_client_get_quic_keep_alive(client, &mut value) }, 0);
+	assert_eq!(value, quic.keep_alive.map(|d| d.as_millis() as u64).unwrap_or(0));
+
+	assert_eq!(unsafe { moq_client_get_websocket_delay(client, &mut value) }, 0);
+	assert_eq!(value, config.websocket.delay.map(|d| d.as_millis() as u64).unwrap_or(0));
+
+	let mut multiplier = 0u32;
+	assert_eq!(unsafe { moq_client_get_backoff_multiplier(client, &mut multiplier) }, 0);
+	assert_eq!(multiplier, config.backoff.multiplier);
+
+	let mut enabled = false;
+	assert_eq!(unsafe { moq_client_get_websocket_enabled(client, &mut enabled) }, 0);
+	assert_eq!(enabled, config.websocket.enabled);
+}
+
+/// A getter reports what the matching setter wrote, so the pair can't drift.
+#[test]
+fn getters_read_back_what_the_setters_wrote() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	assert_eq!(moq_client_set_quic_idle_timeout(client, 15_000), 0);
+	assert_eq!(moq_client_set_backoff_timeout(client, 0), 0);
+	assert_eq!(moq_client_set_quic_keep_alive(client, 0), 0);
+
+	let mut value = 0u64;
+	assert_eq!(unsafe { moq_client_get_quic_idle_timeout(client, &mut value) }, 0);
+	assert_eq!(value, 15_000);
+
+	// Zero is a real setting for both of these, not "unset": retry forever, and no
+	// keep-alive pings. So they must read back as zero rather than as their defaults.
+	assert_eq!(unsafe { moq_client_get_backoff_timeout(client, &mut value) }, 0);
+	assert_eq!(value, 0);
+	assert_eq!(unsafe { moq_client_get_quic_keep_alive(client, &mut value) }, 0);
+	assert_eq!(value, 0);
+
+	assert_eq!(
+		unsafe { moq_client_get_quic_idle_timeout(client, std::ptr::null_mut()) },
+		Error::InvalidPointer.code()
+	);
+	assert_eq!(
+		unsafe { moq_client_get_quic_idle_timeout(UNUSED_ID, &mut value) },
+		Error::ClientNotFound.code()
+	);
+}
+
+/// An idle timeout outside QUIC's millisecond varint returns an ordinary configuration
+/// error, and later client API calls remain usable.
+#[test]
+fn client_connect_rejects_an_unrepresentable_idle_timeout() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	assert_eq!(moq_client_set_quic_idle_timeout(client, u64::MAX), 0);
+
+	let url = b"moqt://localhost:1";
+	let ret = unsafe {
+		moq_client_connect(
+			url.as_ptr() as *const c_char,
+			url.len(),
+			client,
+			0,
+			0,
+			None,
+			std::ptr::null_mut(),
+		)
+	};
+	assert_eq!(ret, Error::InvalidConfig(String::new()).code());
+
+	// A rejected dial leaves the global client state usable.
+	let next = id(moq_client_create());
+	moq_client_close(next);
+}
+
+/// The backend variants are feature-gated, so a hardcoded menu offers options this
+/// build rejects. Every name reported must be one the setter takes, same contract as
+/// `moq_versions`.
+#[test]
+fn backends_lists_only_what_the_setter_accepts() {
+	let count = unsafe { moq_backends(std::ptr::null_mut(), 0) };
+	assert!(count > 0, "expected at least one compiled backend, got {count}");
+
+	let mut names = vec![
+		moq_string {
+			data: std::ptr::null(),
+			len: 0
+		};
+		count as usize
+	];
+	assert_eq!(unsafe { moq_backends(names.as_mut_ptr(), names.len()) }, count);
+
+	for name in &names {
+		let name = unsafe { ffi::parse_str(name.data, name.len) }.expect("backend name is UTF-8");
+		let client = id(moq_client_create());
+		assert_eq!(
+			unsafe { moq_client_set_backend(client, name.as_ptr() as *const c_char, name.len()) },
+			0,
+			"listed backend {name} must be settable"
+		);
+		moq_client_close(client);
+	}
+
+	// And the converse: a backend this build lacks is not listed, so the menu can't
+	// offer a dead option.
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+	for candidate in ["quinn", "quiche", "noq"] {
+		let listed = names.iter().any(|n| {
+			unsafe { ffi::parse_str(n.data, n.len) }
+				.map(|s| s == candidate)
+				.unwrap_or(false)
+		});
+		let accepted =
+			unsafe { moq_client_set_backend(client, candidate.as_ptr() as *const c_char, candidate.len()) } == 0;
+		assert_eq!(listed, accepted, "{candidate}: listed and accepted must agree");
+	}
+}
+
+/// Whether a qlog directory works at all is a compile-time feature, so the capability
+/// has to agree with what a dial does. Both branches matter: `just check` runs without
+/// `--all-features` and only ever sees the unsupported one, while CI runs with them and
+/// only sees the supported one.
+#[test]
+fn qlog_support_matches_what_a_dial_accepts() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	// A real directory: with capture compiled in, the dial creates a trace file inside
+	// it, so a path that doesn't exist would fail for that reason instead of the one
+	// under test. The pid keeps concurrent test binaries out of each other's way.
+	let dir = std::env::temp_dir().join(format!("moq-qlog-test-{}", std::process::id()));
+	std::fs::create_dir_all(&dir).expect("create the qlog directory");
+	let path = dir.to_str().expect("temp dir is UTF-8").to_string();
+
+	assert_eq!(
+		unsafe { moq_client_set_quic_qlog(client, path.as_ptr() as *const c_char, path.len()) },
+		0,
+		"the setter stores the path either way; the dial is what rejects it"
+	);
+
+	let url = b"moqt://localhost:1";
+	let ret = unsafe {
+		moq_client_connect(
+			url.as_ptr() as *const c_char,
+			url.len(),
+			client,
+			0,
+			0,
+			None,
+			std::ptr::null_mut(),
+		)
+	};
+
+	match moq_qlog_supported() {
+		true => {
+			assert!(ret > 0, "qlog is supported, so the dial must start: {ret}");
+			moq_session_close(id(ret));
+		}
+		false => assert!(ret < 0, "qlog is unsupported, so the dial must be refused"),
+	}
+
+	std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn versions_lists_the_offered_set() {
+	let count = unsafe { moq_versions(std::ptr::null_mut(), 0) };
+	assert!(count > 0, "expected at least one offered version, got {count}");
+
+	let mut names = vec![
+		moq_string {
+			data: std::ptr::null(),
+			len: 0
+		};
+		count as usize
+	];
+	assert_eq!(unsafe { moq_versions(names.as_mut_ptr(), names.len()) }, count);
+
+	for name in &names {
+		let name = unsafe { ffi::parse_str(name.data, name.len) }.expect("version name is UTF-8");
+		// Every listed name must be one the setter accepts, or the menu it builds is a lie.
+		let one = [moq_str(name)];
+		let client = id(moq_client_create());
+		assert_eq!(unsafe { moq_client_set_versions(client, one.as_ptr(), one.len()) }, 0);
+		moq_client_close(client);
+	}
+}
+
+#[test]
+fn client_connect_applies_the_config() {
+	let client = id(moq_client_create());
+	let _guard = Guard(Some(|| {
+		moq_client_close(client);
+	}));
+
+	let versions = [moq_str("moq-lite-05")];
+	assert_eq!(
+		unsafe { moq_client_set_versions(client, versions.as_ptr(), versions.len()) },
+		0
+	);
+	assert_eq!(moq_client_set_connect_timeout(client, 100), 0);
+
+	let cb = Callback::new();
+	let url = b"moqt://localhost:1";
+	let session = id(unsafe {
+		moq_client_connect(
+			url.as_ptr() as *const c_char,
+			url.len(),
+			client,
+			0,
+			0,
+			Some(channel_callback),
+			cb.ptr,
+		)
+	});
+
+	assert_eq!(moq_session_close(session), 0);
+	assert!(cb.recv() <= 0, "session close delivers a terminal code");
+}
+
+#[test]
+fn client_connect_rejects_unknown_client() {
+	let url = b"moqt://localhost:1";
+	let ret = unsafe {
+		moq_client_connect(
+			url.as_ptr() as *const c_char,
+			url.len(),
+			UNUSED_ID,
+			0,
+			0,
+			None,
+			std::ptr::null_mut(),
+		)
+	};
+	assert_eq!(ret, Error::ClientNotFound.code());
 }

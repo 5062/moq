@@ -75,11 +75,13 @@ pub struct MoqAnnounced {
 }
 
 #[derive(uniffi::Object)]
+/// A dynamic origin handler that serves broadcast requests not resolved by an existing route.
 pub struct MoqOriginDynamic {
-	task: Task<OriginDynamic>,
+	task: std::sync::Mutex<Option<Arc<Task<OriginDynamic>>>>,
 }
 
 #[derive(uniffi::Object)]
+/// A pending dynamic broadcast request that must be accepted or aborted.
 pub struct MoqBroadcastRequest {
 	inner: std::sync::Mutex<Option<moq_net::origin::Request>>,
 }
@@ -202,13 +204,13 @@ impl MoqOriginProducer {
 	/// Create a new origin for publishing and/or consuming broadcasts.
 	#[uniffi::constructor]
 	pub fn new(options: MoqOriginOptions) -> Arc<Self> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		Arc::new(Self::from_options(options))
 	}
 
 	/// Create a consumer for this origin.
 	pub fn consume(&self) -> Arc<MoqOriginConsumer> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		Arc::new(MoqOriginConsumer {
 			inner: self.inner.consume(),
 		})
@@ -219,11 +221,11 @@ impl MoqOriginProducer {
 	/// Hold the returned object while missing broadcast requests should be accepted.
 	/// Dropping it makes future requests to unknown broadcasts fail.
 	pub fn dynamic(&self) -> Arc<MoqOriginDynamic> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		Arc::new(MoqOriginDynamic {
-			task: Task::new(OriginDynamic {
+			task: std::sync::Mutex::new(Some(Arc::new(Task::new(OriginDynamic {
 				inner: self.inner.dynamic(),
-			}),
+			})))),
 		})
 	}
 
@@ -238,7 +240,7 @@ impl MoqOriginProducer {
 	/// without finishing is treated as a failure: the path lingers briefly so a
 	/// replacement publisher can take over without subscribers noticing.
 	pub fn create_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastProducer>, MoqError> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		// Surfaces Error::Unauthorized (out of scope) via the MoqError::Protocol conversion.
 		let broadcast = self
 			.inner
@@ -251,7 +253,7 @@ impl MoqOriginProducer {
 impl MoqOriginConsumer {
 	/// Subscribe to all broadcast announcements under a prefix.
 	pub fn announced(&self, prefix: String) -> Result<Arc<MoqAnnounced>, MoqError> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		let origin = self.inner.with_root(prefix).ok_or(MoqError::Unauthorized)?;
 		Ok(Arc::new(MoqAnnounced {
 			task: Task::new(Announced {
@@ -261,8 +263,11 @@ impl MoqOriginConsumer {
 	}
 
 	/// Wait for a specific broadcast to be announced by path.
+	///
+	/// This is how you resolve a path right after connecting: announcements arrive over the
+	/// session after it opens, so `request_broadcast` on its own races them.
 	pub fn announced_broadcast(&self, path: String) -> Result<Arc<MoqAnnouncedBroadcast>, MoqError> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		let origin = self.inner.with_root(path).ok_or(MoqError::Unauthorized)?;
 		Ok(Arc::new(MoqAnnouncedBroadcast {
 			task: Task::new(Announced {
@@ -273,11 +278,13 @@ impl MoqOriginConsumer {
 
 	/// Request a broadcast by path, resolving as soon as it can be served.
 	///
-	/// Returns the announced broadcast immediately if one exists; otherwise falls back to a
-	/// dynamic handler on the origin (if any) and resolves once it serves the broadcast, or
-	/// errors if nothing can serve it. Unlike `announced_broadcast`, this does *not* wait
-	/// indefinitely for a future announcement: it resolves or fails based on what is
-	/// announced now plus any dynamic fallback. Drop the returned future to cancel.
+	/// Returns a broadcast already reachable by exact path immediately, whether announced or not;
+	/// otherwise falls back to a dynamic handler on the origin (if any) and resolves once it serves
+	/// the broadcast, or errors if nothing can serve it. Unlike `announced_broadcast`, this does
+	/// *not* wait indefinitely for a future announcement. Drop the returned future to cancel.
+	///
+	/// Calling this straight after connecting therefore races the session's announcements
+	/// and can report a live broadcast as unroutable. Await `announced_broadcast` first.
 	pub async fn request_broadcast(&self, path: String) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
 		let broadcast = self.inner.request_broadcast(path.as_str()).await?;
 		Ok(Arc::new(MoqBroadcastConsumer::new(broadcast)))
@@ -293,14 +300,16 @@ impl MoqOriginDynamic {
 	/// Returns a [`MoqBroadcastRequest`]: accept it with a broadcast producer or abort
 	/// it with an application error code. The requesting consumer stays pending until then.
 	pub async fn requested_broadcast(&self) -> Result<Arc<MoqBroadcastRequest>, MoqError> {
-		self.task
-			.run(|mut state| async move { state.requested_broadcast().await })
+		let task = self.task.lock().unwrap().clone().ok_or(MoqError::Closed)?;
+		task.run(|mut state| async move { state.requested_broadcast().await })
 			.await
 	}
 
-	/// Cancel all current and future `requested_broadcast()` calls.
+	/// Stop serving dynamic requests and cancel all current `requested_broadcast()` calls.
 	pub fn cancel(&self) {
-		self.task.cancel();
+		if let Some(task) = self.task.lock().unwrap().take() {
+			task.cancel();
+		}
 	}
 }
 
@@ -329,7 +338,7 @@ impl MoqBroadcastRequest {
 
 	/// Accept the request with an unannounced broadcast.
 	pub fn accept(&self, broadcast: &MoqBroadcastProducer) -> Result<(), MoqError> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		let consumer = broadcast.consume_inner()?;
 		let request = self.take()?;
 		request.accept(&consumer);
@@ -338,7 +347,7 @@ impl MoqBroadcastRequest {
 
 	/// Abort the request with an application error code.
 	pub fn abort(&self, error_code: u16) -> Result<(), MoqError> {
-		let _guard = crate::ffi::RUNTIME.enter();
+		let _guard = crate::ffi::enter();
 		let request = self.take()?;
 		request.reject(moq_net::Error::App(error_code));
 		Ok(())

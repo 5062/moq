@@ -4,11 +4,21 @@ use std::time::Duration;
 use moq_net::Version;
 use moq_net::bandwidth::{Consumer as BandwidthConsumer, Producer as BandwidthProducer};
 use moq_net::kio;
+use rand::RngExt;
 use url::Url;
 
-use crate::{Client, Error};
+use crate::{Client, Error, RedactedUrl};
 
 /// Exponential backoff configuration for reconnection attempts.
+///
+/// This decides how long to wait between reconnect attempts and when to give up. The delays carry
+/// jitter, so a fleet knocked offline together doesn't reconnect in lockstep.
+///
+/// [`timeout`](Self::timeout) is what ends a hopeless loop: every failure rides the same backoff,
+/// and the short default budget is what surfaces a broken target instead of hiding it. The only
+/// failures short-circuited are answers a server actually gave (an auth rejection, or a CONNECT
+/// status that isn't an invitation to retry). A zero timeout removes the backstop, so it belongs
+/// only where an unattended process must outlive an outage of any length.
 #[derive(Clone, Debug, clap::Args, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -32,7 +42,7 @@ pub struct Backoff {
 	#[arg(
 		id = "backoff-max",
 		long,
-		default_value = "30s",
+		default_value = "5s",
 		env = "MOQ_BACKOFF_MAX",
 		value_parser = humantime::parse_duration,
 	)]
@@ -46,7 +56,7 @@ pub struct Backoff {
 	#[arg(
 		id = "backoff-timeout",
 		long,
-		default_value = "5m",
+		default_value = "10s",
 		env = "MOQ_BACKOFF_TIMEOUT",
 		value_parser = humantime::parse_duration,
 	)]
@@ -59,9 +69,54 @@ impl Default for Backoff {
 		Self {
 			initial: Duration::from_secs(1),
 			multiplier: 2,
-			max: Duration::from_secs(30),
-			timeout: Duration::from_secs(300),
+			max: Duration::from_secs(5),
+			timeout: Duration::from_secs(10),
 		}
+	}
+}
+
+impl Backoff {
+	/// Reject a backoff that would retry without pacing.
+	///
+	/// The loop sleeps `delay`, then `delay = min(delay * multiplier, max)`. A zero in
+	/// any of the three collapses that to zero forever, so a relay that is simply down
+	/// becomes a hot loop of dials and DNS lookups, unbounded when
+	/// [`timeout`](Self::timeout) is also zero. A zero `timeout` on its own is fine and
+	/// documented: it means retry forever, which is only a problem unpaced.
+	///
+	/// A `multiplier` of 1 is allowed: the delay stays at `initial`, which is a
+	/// constant-delay retry rather than an unpaced one.
+	pub(crate) fn validate(&self) -> crate::Result<()> {
+		match self.initial.is_zero() || self.multiplier == 0 || self.max.is_zero() {
+			true => Err(crate::Error::BackoffUnpaced),
+			false => Ok(()),
+		}
+	}
+
+	/// Grow the retry delay without overflowing before applying the configured cap.
+	fn next_delay(&self, delay: Duration) -> Duration {
+		delay.saturating_mul(self.multiplier.max(1)).min(self.max)
+	}
+
+	/// How long broadcasts fed by a reconnecting session should outlive a session
+	/// drop (see [`moq_net::origin::Info::linger`]): slightly past the give-up
+	/// [`timeout`](Self::timeout), so when the loop does give up its error surfaces
+	/// before the broadcasts tear down. A zero timeout retries forever, so the
+	/// broadcasts linger forever too.
+	pub fn linger(&self) -> Duration {
+		match self.timeout.is_zero() {
+			true => Duration::MAX,
+			false => self.timeout.saturating_add(Duration::from_secs(1)),
+		}
+	}
+}
+
+/// When a reconnect sequence gives up, or `None` when [`Backoff::timeout`] is zero and it never
+/// does. Measured from now, so it covers the connect attempts as well as the waits between them.
+fn deadline_from(backoff: &Backoff) -> Option<tokio::time::Instant> {
+	match backoff.timeout.is_zero() {
+		true => None,
+		false => Some(tokio::time::Instant::now() + backoff.timeout),
 	}
 }
 
@@ -83,13 +138,26 @@ pub enum Status {
 struct State {
 	/// Current connection status, or `None` before the first connect.
 	status: Option<Status>,
+	/// Cumulative connects and disconnects, bumped by the reconnect loop itself so a session that
+	/// connects and drops before a consumer polls still counts.
+	presence: moq_net::stats::Presence,
 	/// The negotiated MoQ version of the live session, or `None` when disconnected.
 	version: Option<Version>,
-	/// Set when the reconnect loop permanently gives up (reconnect timeout exceeded).
+	/// Set when the reconnect loop permanently gives up: the backoff timeout expiring, or a server
+	/// answer that redialing cannot change.
 	error: Option<Error>,
 	/// The currently-connected session, or `None` while reconnecting. Read by
 	/// [`ConnectionStatsReader`] to snapshot live connection stats.
 	session: Option<moq_net::Session>,
+}
+
+/// Statistics and protocol sampled from the same live connection.
+#[non_exhaustive]
+pub struct ConnectionSnapshot {
+	/// Transport statistics at the time of the snapshot.
+	pub stats: moq_net::ConnectionStats,
+	/// Protocol negotiated by the connection that supplied these statistics.
+	pub version: Version,
 }
 
 /// A cloneable read handle for the live connection stats of a [`Reconnect`] loop.
@@ -99,19 +167,64 @@ struct State {
 #[derive(Clone)]
 pub struct ConnectionStatsReader {
 	state: kio::Consumer<State>,
+	last_presence: moq_net::stats::Presence,
 }
 
 impl ConnectionStatsReader {
+	/// Cumulative connects and disconnects of this reconnect loop, the same shape as a relay's
+	/// sessions track: `sessions - sessions_closed` is 1 while connected, and a rate is a delta over
+	/// any window.
+	pub fn presence(&self) -> moq_net::stats::Presence {
+		self.state.read().presence
+	}
+
+	/// Poll until either presence counter moves past what this handle last reported.
+	pub fn poll_presence(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<moq_net::stats::Presence>> {
+		let last = self.last_presence;
+		let presence = match ready!(self.state.poll(waiter, |state| match state.presence {
+			presence if presence != last => Poll::Ready(presence),
+			_ => Poll::Pending,
+		})) {
+			Ok(presence) => presence,
+			Err(state) => return Poll::Ready(Err(terminal(&state))),
+		};
+
+		self.last_presence = presence;
+		Poll::Ready(Ok(presence))
+	}
+
+	/// Wait until either presence counter moves past what this handle last reported.
+	///
+	/// Unlike [`Reconnect::status`], a connect and disconnect that both land before the caller polls
+	/// are not coalesced away: the counters still moved.
+	pub async fn presence_changed(&mut self) -> crate::Result<moq_net::stats::Presence> {
+		kio::wait(|waiter| self.poll_presence(waiter)).await
+	}
+
 	/// Snapshot the current connection's stats, or `None` if not currently connected.
 	pub fn stats(&self) -> Option<moq_net::ConnectionStats> {
 		self.state.read().session.as_ref().map(moq_net::Session::stats)
+	}
+
+	/// Snapshot statistics and protocol together, or `None` while disconnected.
+	pub fn snapshot(&self) -> Option<ConnectionSnapshot> {
+		let state = self.state.read();
+		let session = state.session.as_ref()?;
+		Some(ConnectionSnapshot {
+			stats: session.stats(),
+			version: session.version(),
+		})
 	}
 }
 
 /// Handle to a background reconnect loop.
 ///
 /// Spawns a tokio task that connects, waits for session close, then reconnects with exponential
-/// backoff. The read surface mirrors [`moq_net::Session`] so a caller can treat it like a session
+/// backoff until [`Backoff::timeout`] runs out. This loop is the only retry owner for the connection:
+/// a caller that rebuilds it on failure restarts the backoff from its initial delay, which turns the
+/// escalation back into a tight loop. Watch [`closed`](Self::closed) instead.
+///
+/// The read surface mirrors [`moq_net::Session`] so a caller can treat it like a session
 /// that transparently reconnects: [`version`](Self::version), [`send_bandwidth`](Self::send_bandwidth),
 /// and [`recv_bandwidth`](Self::recv_bandwidth) track the live session and reset while disconnected.
 /// The extra toggle a plain session doesn't have is the connection lifecycle: [`connected`](Self::connected)
@@ -166,26 +279,25 @@ impl Reconnect {
 		url: Url,
 		backoff: Backoff,
 	) -> crate::Result<()> {
+		// The escalating wait between attempts, and the instant the give-up budget expires. Both
+		// restart after a session that stayed healthy, so a one-off drop reconnects promptly. A zero
+		// timeout means no deadline at all: retry for as long as the process lives.
 		let mut delay = backoff.initial;
-		let mut retry_start = tokio::time::Instant::now();
+		let mut deadline = deadline_from(&backoff);
 		let mut last_error: Option<Error> = None;
 
-		loop {
-			if !backoff.timeout.is_zero() && retry_start.elapsed() > backoff.timeout {
-				let timeout = backoff.timeout;
-				let msg = match last_error {
-					Some(err) => format!("reconnect timed out after {timeout:?}: {err}"),
-					None => format!("reconnect timed out after {timeout:?}"),
-				};
-				return Err(Error::Reconnect(msg));
-			}
+		// The dial target usually carries an auth token in its query, so every line
+		// below logs the redacted form.
+		let url_log = RedactedUrl::new(&url);
 
-			tracing::info!(%url, "connecting");
+		loop {
+			tracing::info!(url = %url_log, "connecting");
 
 			match client.connect(url.clone()).await {
 				Ok(session) => {
-					tracing::info!(%url, "connected");
+					tracing::info!(url = %url_log, "connected");
 					if let Ok(mut state) = state.write() {
+						state.presence.sessions += 1;
 						state.status = Some(Status::Connected);
 						state.version = Some(session.version());
 						state.session = Some(session.clone());
@@ -196,6 +308,7 @@ impl Reconnect {
 					// persistent producers meanwhile so consumers track the live stats across the connection.
 					let closed = run_session(send_bw, recv_bw, &session).await;
 					if let Ok(mut state) = state.write() {
+						state.presence.sessions_closed += 1;
 						state.status = Some(Status::Disconnected);
 						state.version = None;
 						state.session = None;
@@ -207,9 +320,9 @@ impl Reconnect {
 					if connected.elapsed() >= backoff.initial {
 						// Stayed up past the initial backoff: a healthy session. Reset the backoff
 						// window so a one-off drop reconnects promptly.
-						tracing::warn!(%url, "session closed, reconnecting");
+						tracing::warn!(url = %url_log, "session closed, reconnecting");
 						delay = backoff.initial;
-						retry_start = tokio::time::Instant::now();
+						deadline = deadline_from(&backoff);
 						last_error = None;
 					} else {
 						// Connected then dropped almost immediately (e.g. the server accepts then
@@ -218,24 +331,50 @@ impl Reconnect {
 						// sleep below so repeated flaps escalate instead of spinning the CPU.
 						if let Err(err) = closed {
 							let err = Error::from(err);
-							tracing::warn!(%url, %err, "session severed immediately, retrying");
+							tracing::warn!(url = %url_log, %err, "session severed immediately, retrying");
 							last_error = Some(err);
 						} else {
-							tracing::warn!(%url, "session severed immediately, retrying");
+							tracing::warn!(url = %url_log, "session severed immediately, retrying");
 						}
 					}
 				}
 				Err(err) => {
+					// The two answers a server can give that redialing cannot change: it rejected our
+					// credentials, or it answered the CONNECT with a status that isn't an invitation
+					// to come back. Everything else falls through to the backoff, whose budget is
+					// what stops the loop.
 					if err.is_auth() {
+						return Err(err);
+					}
+					if let Some(status) = err.status()
+						&& !crate::error::status_retryable(status)
+					{
 						return Err(err);
 					}
 					last_error = Some(err);
 				}
 			}
 
-			tracing::warn!(%url, ?delay, "reconnecting after backoff");
-			tokio::time::sleep(delay).await;
-			delay = std::cmp::min(delay * backoff.multiplier, backoff.max);
+			let now = tokio::time::Instant::now();
+			if deadline.is_some_and(|deadline| now >= deadline) {
+				let timeout = backoff.timeout;
+				let msg = match last_error {
+					Some(err) => format!("reconnect timed out after {timeout:?}: {err}"),
+					None => format!("reconnect timed out after {timeout:?}"),
+				};
+				return Err(Error::Reconnect(msg));
+			}
+
+			// Jittered so a fleet knocked offline together doesn't reconnect on the same tick, and
+			// never past the deadline the budget promised.
+			let mut wait = delay.mul_f64(0.5 + rand::rng().random::<f64>() / 2.0);
+			if let Some(deadline) = deadline {
+				wait = wait.min(deadline - now);
+			}
+			delay = backoff.next_delay(delay);
+
+			tracing::warn!(url = %url_log, ?wait, "reconnecting after backoff");
+			tokio::time::sleep(wait).await;
 		}
 	}
 
@@ -301,8 +440,9 @@ impl Reconnect {
 
 	/// Poll whether the reconnect loop has stopped.
 	///
-	/// `Ready(Err)` if it permanently gave up (reconnect timeout exceeded), `Ready(Ok(()))` if
-	/// stopped by dropping the handle, `Pending` while it's still running.
+	/// `Ready(Err)` if it permanently gave up (a failure no retry can clear, or the backoff timeout
+	/// expiring), `Ready(Ok(()))` if stopped by dropping the handle, `Pending` while it's still
+	/// running.
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<crate::Result<()>> {
 		ready!(self.state.poll_closed(waiter));
 		Poll::Ready(match &self.state.read().error {
@@ -322,6 +462,7 @@ impl Reconnect {
 	pub fn stats(&self) -> ConnectionStatsReader {
 		ConnectionStatsReader {
 			state: self.state.clone(),
+			last_presence: moq_net::stats::Presence::default(),
 		}
 	}
 }
@@ -394,6 +535,122 @@ fn terminal(state: &State) -> Error {
 
 #[cfg(test)]
 mod tests {
+	#[tokio::test]
+	async fn snapshot_uses_one_live_session() {
+		let mut config = crate::ServerConfig {
+			bind: Some("[::]:0".into()),
+			..Default::default()
+		};
+		config.tls.generate = vec!["localhost".into()];
+		let mut server = config.init().unwrap();
+		let url = format!("moqt://localhost:{}", server.local_addr().unwrap().port())
+			.parse()
+			.unwrap();
+		let mut config = crate::ClientConfig::default();
+		config.tls.disable_verify = Some(true);
+		let client = config.init().unwrap();
+		let (accepted, connected) = tokio::time::timeout(Duration::from_secs(10), async {
+			tokio::join!(
+				async { server.accept().await.unwrap().ok().await.unwrap() },
+				client.connect(url)
+			)
+		})
+		.await
+		.unwrap();
+		let session = connected.unwrap();
+		let version = session.version();
+		let producer = kio::Producer::<State>::default();
+		let reader = ConnectionStatsReader {
+			state: producer.consume(),
+			last_presence: Default::default(),
+		};
+		assert_eq!(reader.presence().active(), 0);
+		assert!(reader.snapshot().is_none());
+		{
+			let mut state = producer.write().ok().unwrap();
+			state.presence.sessions = 2;
+			state.presence.sessions_closed = 1;
+			state.session = Some(session);
+		}
+		assert_eq!(reader.presence().sessions, 2);
+		assert_eq!(reader.presence().active(), 1);
+		// The snapshot must read the protocol from that same session, without a second state query.
+		assert_eq!(reader.snapshot().unwrap().version, version);
+		producer.write().ok().unwrap().session = None;
+		assert!(reader.snapshot().is_none());
+		drop(accepted);
+	}
+
+	/// A connect and disconnect that both land before the consumer polls leave the status where it
+	/// was, but the counters still report the flap.
+	#[tokio::test]
+	async fn presence_change_survives_coalesced_status() {
+		let producer = kio::Producer::<State>::default();
+		let mut reader = ConnectionStatsReader {
+			state: producer.consume(),
+			last_presence: Default::default(),
+		};
+		{
+			let mut state = producer.write().ok().unwrap();
+			state.presence.sessions = 1;
+			state.status = Some(Status::Connected);
+		}
+		{
+			let mut state = producer.write().ok().unwrap();
+			state.presence.sessions_closed = 1;
+			state.status = Some(Status::Disconnected);
+		}
+		let presence = reader.presence_changed().await.unwrap();
+		assert_eq!((presence.sessions, presence.sessions_closed), (1, 1));
+		assert_eq!(presence.active(), 0);
+	}
+
+	/// The retry loop is `delay = min(delay * multiplier, max)`, so a zero anywhere
+	/// pins the delay at zero and turns an unreachable relay into a hot dial loop,
+	/// unbounded when the give-up timeout is also zero.
+	#[test]
+	fn backoff_rejects_an_unpaced_retry() {
+		assert!(Backoff::default().validate().is_ok());
+
+		for bad in [
+			Backoff {
+				initial: Duration::ZERO,
+				..Default::default()
+			},
+			Backoff {
+				multiplier: 0,
+				..Default::default()
+			},
+			Backoff {
+				max: Duration::ZERO,
+				..Default::default()
+			},
+		] {
+			assert!(
+				matches!(bad.validate(), Err(crate::Error::BackoffUnpaced)),
+				"{bad:?} should be rejected"
+			);
+		}
+
+		// A zero timeout is documented as retry-forever, which is only a hazard
+		// unpaced, and a multiplier of 1 is a constant delay rather than no delay.
+		let forever = Backoff {
+			timeout: Duration::ZERO,
+			multiplier: 1,
+			..Default::default()
+		};
+		assert!(forever.validate().is_ok());
+	}
+
+	#[test]
+	fn backoff_growth_saturates_before_applying_the_cap() {
+		let backoff = Backoff {
+			multiplier: u32::MAX,
+			..Default::default()
+		};
+		assert_eq!(backoff.next_delay(Duration::MAX), backoff.max);
+	}
+
 	use super::*;
 
 	#[test]
@@ -401,8 +658,22 @@ mod tests {
 		let backoff = Backoff::default();
 		assert_eq!(backoff.initial, Duration::from_secs(1));
 		assert_eq!(backoff.multiplier, 2);
-		assert_eq!(backoff.max, Duration::from_secs(30));
-		assert_eq!(backoff.timeout, Duration::from_secs(300));
+		assert_eq!(backoff.max, Duration::from_secs(5));
+		assert_eq!(backoff.timeout, Duration::from_secs(10));
+	}
+
+	/// The linger outlives the give-up timeout (so the reconnect error surfaces
+	/// first), and an unlimited-retry timeout lingers forever.
+	#[test]
+	fn test_backoff_linger() {
+		let backoff = Backoff::default();
+		assert_eq!(backoff.linger(), backoff.timeout + Duration::from_secs(1));
+
+		let unlimited = Backoff {
+			timeout: Duration::ZERO,
+			..Backoff::default()
+		};
+		assert_eq!(unlimited.linger(), Duration::MAX);
 	}
 
 	#[test]

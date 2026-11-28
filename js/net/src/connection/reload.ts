@@ -1,11 +1,18 @@
 import { Effect, type Getter, Signal } from "@moq/signals";
 import * as Announce from "../announced.ts";
+import { error } from "../error.ts";
 import type * as Path from "../path.ts";
 import { empty as emptyPath } from "../path.ts";
 import { type ConnectProps, connect, type WebSocketOptions, type WebTransportProps } from "./connect.ts";
 import type { Established } from "./established.ts";
+import type { Probe, Stats } from "./stats.ts";
 
-/** Exponential backoff settings for {@link Reload}'s reconnect loop. */
+/**
+ * Exponential backoff settings for {@link Reload}'s reconnect loop.
+ *
+ * The delays carry jitter, so a fleet of tabs knocked offline together doesn't reconnect in
+ * lockstep. Every failure is retried; {@link ReloadDelay.timeout} is what stops the loop.
+ */
 export type ReloadDelay = {
 	/** The delay in milliseconds before reconnecting (default: 1000). */
 	initial: DOMHighResTimeStamp;
@@ -13,19 +20,18 @@ export type ReloadDelay = {
 	/** The multiplier for the delay (default: 2). */
 	multiplier: number;
 
-	/** The maximum delay in milliseconds (default: 30000). */
+	/** The maximum delay in milliseconds (default: 5000). */
 	max: DOMHighResTimeStamp;
 
 	/**
 	 * Maximum total time in milliseconds to spend retrying before giving up (default:
-	 * 300000, 5 minutes). Resets after each successful connection. Set to 0 for
-	 * unlimited retries.
+	 * 10000). Resets after each successful connection. Set to 0 for unlimited retries.
 	 */
 	timeout?: DOMHighResTimeStamp;
 };
 
-/** Options for {@link Reload}: connect options plus reactive URL/enabled signals and backoff tuning. */
-export type ReloadProps = ConnectProps & {
+/** Connection and retry options for {@link Reload}. */
+export type ReloadProps = Omit<ConnectProps, "signal"> & {
 	/** Whether to reload the connection when it disconnects (default: true). */
 	enabled?: boolean | Signal<boolean>;
 
@@ -35,6 +41,14 @@ export type ReloadProps = ConnectProps & {
 	/** Backoff settings for the reconnect loop. */
 	delay?: ReloadDelay;
 };
+
+/**
+ * How long to keep retrying before giving up, when {@link ReloadDelay.timeout} is unset.
+ *
+ * Short on purpose: a failure that clears within it was transient, and one that doesn't should
+ * surface as an error rather than leave the page silently reconnecting for minutes.
+ */
+const DEFAULT_TIMEOUT = 10000;
 
 /** Current state of a {@link Reload} connection. */
 export type ReloadStatus = "connecting" | "connected" | "disconnected";
@@ -52,6 +66,14 @@ export class Reload {
 
 	/** The currently established session, or undefined while disconnected. */
 	established = new Signal<Established | undefined>(undefined);
+
+	/**
+	 * The current connection's PROBE estimates, spanning reconnects.
+	 *
+	 * Undefined while disconnected: the estimates belong to a single connection.
+	 * See {@link Established.probe}.
+	 */
+	readonly probe: Getter<Probe | undefined>;
 
 	/** WebTransport options applied to each connection attempt (not reactive). */
 	webtransport?: WebTransportProps;
@@ -71,15 +93,20 @@ export class Reload {
 	/** The reactive effect scope driving the connect loop; closed by {@link Reload.close}. */
 	#signals = new Effect();
 
-	/** Resolves when the reconnect loop stops via {@link Reload.close} or the retry timeout. */
+	/**
+	 * Resolves when the reconnect loop stops via {@link Reload.close}.
+	 *
+	 * Rejects when the loop gives up instead, carrying the failure that was in flight when the
+	 * retry window expired.
+	 */
 	closed: Promise<void>;
 	#closedResolve!: () => void;
 	#closedReject!: (err: Error) => void;
 
-	#delay: DOMHighResTimeStamp;
-
-	// Timestamp when the current retry sequence started (for timeout).
-	#retryStart: DOMHighResTimeStamp | undefined;
+	// The current wait between attempts, doubling per failure, and when the retry window expires.
+	// Both are undefined between sequences, so a later edit to `delay` applies to the next one.
+	#delay: DOMHighResTimeStamp | undefined;
+	#deadline: DOMHighResTimeStamp | undefined;
 
 	// Increased by 1 each time to trigger a reload.
 	#tick = new Signal(0);
@@ -93,17 +120,20 @@ export class Reload {
 	constructor(props?: ReloadProps) {
 		this.url = Signal.from(props?.url);
 		this.enabled = Signal.from(props?.enabled ?? false);
-		this.delay = props?.delay ?? { initial: 1000, multiplier: 2, max: 30000 };
+		this.delay = props?.delay ?? { initial: 1000, multiplier: 2, max: 5000 };
 		this.webtransport = props?.webtransport;
 		this.websocket = props?.websocket;
 		this.discovery = props?.discovery;
-
-		this.#delay = this.delay.initial;
 
 		this.closed = new Promise((resolve, reject) => {
 			this.#closedResolve = resolve;
 			this.#closedReject = reject;
 		});
+
+		// A caller is free to never await `closed`, and giving up rejects it unprompted. Marking the
+		// rejection handled here keeps that from surfacing as an `unhandledrejection`; a consumer
+		// awaiting the same promise still receives it.
+		this.closed.catch(() => {});
 
 		if (typeof window !== "undefined" && typeof document !== "undefined") {
 			this.#signals.event(window, "pagehide", () => this.#suspended.set(true));
@@ -113,6 +143,11 @@ export class Reload {
 				if (!document.hidden) this.#suspended.set(false);
 			});
 		}
+
+		this.probe = this.#signals.computed((effect) => {
+			const connection = effect.get(this.established);
+			return connection && effect.get(connection.probe);
+		});
 
 		this.#url = this.#signals.computed((effect) => effect.get(this.url)?.href);
 		// Create a reactive root so cleanup is easier.
@@ -133,52 +168,87 @@ export class Reload {
 
 		effect.set(this.status, "connecting", "disconnected");
 
+		// This run's teardown, handed to connect() so a rerun cancels the attempt in flight.
+		const signal = effect.abort;
+
 		effect.spawn(async () => {
+			// Set once the session is live, so #retry can tell a healthy session that
+			// later dropped from a connect failure or a peer that flaps immediately.
+			let connected: DOMHighResTimeStamp | undefined;
+
 			try {
-				const pending = connect(url, {
+				const connection = await connect(url, {
 					websocket: this.websocket,
 					webtransport: this.webtransport,
 					discovery: this.discovery,
+					signal,
 				});
 
-				const connection = await Promise.race([effect.cancel, pending]);
-				if (!connection) {
-					pending.then((conn) => conn.close()).catch(() => {});
-					return;
-				}
+				// Hand the connection to the effect, which closes it now if this run is already over.
+				effect.cleanup(() => connection.close());
+				if (signal.aborted) return;
 
 				effect.set(this.established, connection);
-				effect.cleanup(() => connection.close());
-
 				effect.set(this.status, "connected", "disconnected");
 
-				// Reset the exponential backoff and timeout on success.
-				this.#delay = this.delay.initial;
-				this.#retryStart = undefined;
+				connected = performance.now();
 
-				await Promise.race([effect.cancel, connection.closed]);
+				// A cancelled effect resolves undefined, so the sentinel tells the session
+				// closing apart from this run being torn down.
+				const closed = await Promise.race([effect.cancel, connection.closed.then(() => true)]);
+				if (!closed) return;
+
+				console.warn("connection closed, reconnecting");
+				this.#retry(effect, connected);
 			} catch (err) {
+				// Treat teardown as cancellation, not a connection failure.
+				if (signal.aborted) return;
+
 				console.warn("connection error:", err);
-
-				// Track retry start for timeout.
-				this.#retryStart ??= performance.now();
-
-				const timeout = this.delay.timeout ?? 300000;
-				if (timeout > 0) {
-					const elapsed = performance.now() - this.#retryStart;
-					if (elapsed >= timeout) {
-						console.warn("reconnect timed out");
-						this.#closedReject(err instanceof Error ? err : new Error(String(err)));
-						return;
-					}
-				}
-
-				const tick = this.#tick.peek() + 1;
-				effect.timer(() => this.#tick.update((prev) => Math.max(prev, tick)), this.#delay);
-
-				this.#delay = Math.min(this.#delay * this.delay.multiplier, this.delay.max);
+				this.#retry(effect, connected, err);
 			}
 		});
+	}
+
+	/**
+	 * Schedule the next connect attempt after the current backoff, or stop once the retry window
+	 * has expired. `connected` is when the dead session was established, if it ever was, and
+	 * `cause` the error that killed it, if it died with one.
+	 */
+	#retry(effect: Effect, connected: DOMHighResTimeStamp | undefined, cause?: unknown): void {
+		// Any session is dead now: report disconnected during the backoff rather than
+		// when the retry reruns the effect.
+		this.established.set(undefined);
+		this.status.set("disconnected");
+
+		// A session that outlived the initial delay was healthy, so clear the backoff and
+		// start a fresh retry window: a one-off drop should reconnect promptly. Anything
+		// shorter is a peer that accepts and immediately severs, which has to keep
+		// escalating or we hammer it forever at the initial delay.
+		if (connected !== undefined && performance.now() - connected >= this.delay.initial) {
+			this.#delay = undefined;
+			this.#deadline = undefined;
+		}
+
+		const now = performance.now();
+		const timeout = this.delay.timeout ?? DEFAULT_TIMEOUT;
+		this.#delay ??= this.delay.initial;
+		this.#deadline ??= timeout > 0 ? now + timeout : Number.POSITIVE_INFINITY;
+
+		if (now >= this.#deadline) {
+			console.warn("reconnect timed out");
+			// A graceful close has no error, so report the timeout itself.
+			this.#closedReject(cause === undefined ? new Error("reconnect timed out") : error(cause));
+			return;
+		}
+
+		// Equal jitter, so a fleet of tabs knocked offline together doesn't reconnect on the same
+		// tick, and never past the deadline the retry window promised.
+		const wait = Math.min(this.#delay * (0.5 + Math.random() / 2), this.#deadline - now);
+		this.#delay = Math.min(this.#delay * this.delay.multiplier, this.delay.max);
+
+		const tick = this.#tick.peek() + 1;
+		effect.timer(() => this.#tick.update((prev) => Math.max(prev, tick)), wait);
 	}
 
 	/**
@@ -193,12 +263,6 @@ export class Reload {
 	announced(prefix: Path.Valid = emptyPath()): Announce.Consumer {
 		const producer = new Announce.Producer(prefix);
 		const consumer = producer.consume();
-
-		// Closing the consumer closes the shared state, so stop appending after that.
-		let closed = false;
-		void consumer.closed.then(() => {
-			closed = true;
-		});
 
 		const pump = new Effect();
 		pump.run((effect) => {
@@ -229,7 +293,7 @@ export class Reload {
 				} finally {
 					// Retract everything from the connection that just went away, so a per-broadcast
 					// watcher tears down instead of clinging to the dead route.
-					if (!closed) {
+					if (consumer.closed.peek() === undefined) {
 						for (const path of active) {
 							producer.append({ path, active: false });
 						}
@@ -242,6 +306,29 @@ export class Reload {
 		void consumer.closed.then(() => pump.close());
 
 		return consumer;
+	}
+
+	/**
+	 * A reactive handle to one broadcast, spanning reconnects.
+	 *
+	 * The same {@link Announce.Broadcast} as {@link Established.announcedBroadcast}, but it
+	 * follows the reconnect loop: the broadcast drops to `undefined` when the connection dies
+	 * and resolves again once the new connection announces the path. Use it instead of
+	 * consuming off {@link Reload.established} whenever the broadcast may come online after you
+	 * do, which is exactly the case a blind `consume` loses.
+	 *
+	 * Close the handle when done; {@link Reload.close} only drops it to `undefined`.
+	 */
+	announcedBroadcast(path: Path.Valid): Announce.Broadcast {
+		return new Announce.Broadcast({ connection: this.established, path });
+	}
+
+	/**
+	 * Snapshot the live connection's transport counters, or undefined while disconnected.
+	 * See {@link Established.stats}.
+	 */
+	async stats(): Promise<Stats | undefined> {
+		return this.established.peek()?.stats();
 	}
 
 	/** Stop reconnecting, close the current connection, and resolve {@link Reload.closed}. */

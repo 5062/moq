@@ -7,6 +7,209 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.19](https://github.com/moq-dev/moq/compare/moq-native-v0.19.18...moq-native-v0.19.19) - 2026-09-17
+
+### Added
+
+- *(moq-gst)* expose connection statistics ([#3679](https://github.com/moq-dev/moq/pull/3679))
+
+## [0.19.18](https://github.com/moq-dev/moq/compare/moq-native-v0.19.17...moq-native-v0.19.18) - 2026-09-13
+
+### Added
+
+- *(moq-native)* expose the dialed authority on Request, including raw QUIC ([#3618](https://github.com/moq-dev/moq/pull/3618))
+- *(moq-net)* add moq-transport draft-21 (moqt-21) ([#3574](https://github.com/moq-dev/moq/pull/3574))
+
+## [0.19.17](https://github.com/moq-dev/moq/compare/moq-native-v0.19.16...moq-native-v0.19.17) - 2026-09-09
+
+### Added
+
+- *(obs)* add connection stats and encoding controls to the MoQ dock ([#3453](https://github.com/moq-dev/moq/pull/3453))
+- *(moq-net)* stitch a draft-20 fill into the group it joined ([#3325](https://github.com/moq-dev/moq/pull/3325))
+
+### Fixed
+
+- *(native)* default noq and iroh to BBRv3 now that noq 1.2.0 lands the loss fix ([#3536](https://github.com/moq-dev/moq/pull/3536))
+- *(moq-native)* stop logging credentials in relay URLs and RTMP stream keys ([#3379](https://github.com/moq-dev/moq/pull/3379))
+
+### Other
+
+- *(deps)* bump the cargo group across 1 directory with 5 updates ([#3395](https://github.com/moq-dev/moq/pull/3395))
+
+## [0.19.16](https://github.com/moq-dev/moq/compare/moq-native-v0.19.15...moq-native-v0.19.16) - 2026-09-02
+
+### Other
+
+- updated the following local packages: moq-net
+
+## [0.19.15](https://github.com/moq-dev/moq/compare/moq-native-v0.19.14...moq-native-v0.19.15) - 2026-09-01
+
+### Added
+
+- *(moq-net)* add moq-transport draft-20 (moqt-20) ([#3255](https://github.com/moq-dev/moq/pull/3255))
+
+### Fixed
+
+- *(native)* make heap profiling signals safe ([#3216](https://github.com/moq-dev/moq/pull/3216))
+- *(native)* remove deadlock detection ([#3166](https://github.com/moq-dev/moq/pull/3166))
+- *(cli)* serve TCP and Unix listeners without QUIC ([#3149](https://github.com/moq-dev/moq/pull/3149))
+
+### Other
+
+- *(rs)* point shared dependencies at [workspace.dependencies] ([#3098](https://github.com/moq-dev/moq/pull/3098))
+
+## [0.19.14](https://github.com/moq-dev/moq/compare/moq-native-v0.19.13...moq-native-v0.19.14) - 2026-08-26
+
+### Fixed
+
+- *(native)* apply TLS hostname to WebSocket fallback ([#3083](https://github.com/moq-dev/moq/pull/3083))
+- *(net)* assign anonymous server peers an origin ([#3042](https://github.com/moq-dev/moq/pull/3042))
+
+## [0.19.13](https://github.com/moq-dev/moq/compare/moq-native-v0.19.12...moq-native-v0.19.13) - 2026-08-24
+
+### Other
+
+- update Cargo.toml dependencies
+
+## [0.19.12](https://github.com/moq-dev/moq/compare/moq-native-v0.19.11...moq-native-v0.19.12) - 2026-08-20
+
+### Added
+
+- *(moq-native)* size the UDP socket buffers, warning when the kernel clamps ([#2940](https://github.com/moq-dev/moq/pull/2940))
+- *(video)* render PipeWire DMA-BUF frames ([#2839](https://github.com/moq-dev/moq/pull/2839))
+
+### Fixed
+
+- *(native)* restore nightly checks ([#2954](https://github.com/moq-dev/moq/pull/2954))
+
+### Other
+
+- *(deps)* bump the cargo group with 7 updates ([#2888](https://github.com/moq-dev/moq/pull/2888))
+
+## [0.19.11](https://github.com/moq-dev/moq/compare/moq-native-v0.19.10...moq-native-v0.19.11) - 2026-08-14
+
+### Added
+
+- *(cli)* run multiple import/export stages over one connection ([#2809](https://github.com/moq-dev/moq/pull/2809))
+
+### Other
+
+- reload custom root CAs without restart ([#2863](https://github.com/moq-dev/moq/pull/2863))
+
+## [0.19.10](https://github.com/moq-dev/moq/compare/moq-native-v0.19.9...moq-native-v0.19.10) - 2026-08-13
+
+### Added
+
+- *(native)* start dialing before the AAAA answer lands ([#2749](https://github.com/moq-dev/moq/pull/2749))
+- *(bindings)* expose incoming request path and query ([#2738](https://github.com/moq-dev/moq/pull/2738))
+
+### Fixed
+
+- *(net)* keep a live-edge subscriber at the live edge across a takeover ([#2785](https://github.com/moq-dev/moq/pull/2785))
+- *(native)* make a build with one transport compile again ([#2780](https://github.com/moq-dev/moq/pull/2780))
+- *(native)* generate protocol version help ([#2719](https://github.com/moq-dev/moq/pull/2719))
+
+## [0.19.9](https://github.com/moq-dev/moq/compare/moq-native-v0.19.8...moq-native-v0.19.9) - 2026-08-07
+
+### Added
+
+- *(libmoq)* add a client config handle, and advanced settings to the OBS plugin ([#2650](https://github.com/moq-dev/moq/pull/2650))
+
+### Fixed
+
+- *(moq-native)* serve the configured server over tcp:// and unix:// ([#2689](https://github.com/moq-dev/moq/pull/2689))
+
+## [0.19.8](https://github.com/moq-dev/moq/compare/moq-native-v0.19.7...moq-native-v0.19.8) - 2026-08-06
+
+### Added
+
+- *(moq-native)* classify, pace, and publish accept(2) failures ([#2687](https://github.com/moq-dev/moq/pull/2687))
+- fail-fast retries: jittered backoff bounded by time, not error type ([#2647](https://github.com/moq-dev/moq/pull/2647))
+
+### Fixed
+
+- *(net)* let the accepting side pick the retention window when the wire carries none ([#2657](https://github.com/moq-dev/moq/pull/2657))
+
+## [0.19.7](https://github.com/moq-dev/moq/compare/moq-native-v0.19.6...moq-native-v0.19.7) - 2026-08-05
+
+### Added
+
+- *(native)* race resolved addresses Happy Eyeballs style when dialing ([#2594](https://github.com/moq-dev/moq/pull/2594))
+
+### Fixed
+
+- *(rtmp,native)* close two keep-alive gaps on the accept side ([#2644](https://github.com/moq-dev/moq/pull/2644))
+- *(native)* bound Client::connect so a silent peer can't wedge reconnect ([#2622](https://github.com/moq-dev/moq/pull/2622))
+
+## [0.19.6](https://github.com/moq-dev/moq/compare/moq-native-v0.19.5...moq-native-v0.19.6) - 2026-08-03
+
+### Fixed
+
+- *(moq-native)* dial the resolver's first choice, not the first family match ([#2592](https://github.com/moq-dev/moq/pull/2592))
+- *(native)* send the request path and query in the SETUP on every URI-less transport ([#2572](https://github.com/moq-dev/moq/pull/2572))
+
+### Other
+
+- add Client::with_peer_origin for peers that declare no identity ([#2577](https://github.com/moq-dev/moq/pull/2577))
+
+## [0.19.5](https://github.com/moq-dev/moq/compare/moq-native-v0.19.4...moq-native-v0.19.5) - 2026-07-31
+
+### Added
+
+- *(relay)* expose internal nodes endpoint ([#2555](https://github.com/moq-dev/moq/pull/2555))
+
+## [0.19.4](https://github.com/moq-dev/moq/compare/moq-native-v0.19.3...moq-native-v0.19.4) - 2026-07-29
+
+### Added
+
+- *(net)* fail over across redundant publishers via per-peer route selection ([#2473](https://github.com/moq-dev/moq/pull/2473))
+
+### Fixed
+
+- *(moq-boy,moq-native)* dial the relay via --client-connect again ([#2551](https://github.com/moq-dev/moq/pull/2551))
+
+## [0.19.3](https://github.com/moq-dev/moq/compare/moq-native-v0.19.2...moq-native-v0.19.3) - 2026-07-25
+
+### Fixed
+
+- *(net)* tear down idle upstream subscriptions ([#2500](https://github.com/moq-dev/moq/pull/2500))
+
+## [0.19.2](https://github.com/moq-dev/moq/compare/moq-native-v0.19.1...moq-native-v0.19.2) - 2026-07-24
+
+### Added
+
+- *(moq-net)* linger a broadcast across an ungraceful source loss ([#2469](https://github.com/moq-dev/moq/pull/2469))
+- *(native)* default quinn and quiche to delay-based congestion control ([#2468](https://github.com/moq-dev/moq/pull/2468))
+
+## [0.19.1](https://github.com/moq-dev/moq/compare/moq-native-v0.19.0...moq-native-v0.19.1) - 2026-07-23
+
+### Added
+
+- *(native)* capture qlog traces on the quinn, quiche, and noq backends ([#2451](https://github.com/moq-dev/moq/pull/2451))
+
+### Other
+
+- *(rust)* pin the toolchain and correct the MSRV claims ([#2462](https://github.com/moq-dev/moq/pull/2462))
+
+## [0.19.0](https://github.com/moq-dev/moq/compare/moq-native-v0.18.3...moq-native-v0.19.0) - 2026-07-22
+
+### Added
+
+- *(moq-native)* expose a congestion control knob on every QUIC backend ([#2432](https://github.com/moq-dev/moq/pull/2432))
+- *(net)* route by cumulative cost on lite-06 announcements ([#2424](https://github.com/moq-dev/moq/pull/2424))
+- *(net)* [**breaking**] accept an empty PATH and default it to "" across protocols ([#2414](https://github.com/moq-dev/moq/pull/2414))
+
+### Fixed
+
+- [**breaking**] correct catalog, timeline, token, and teardown contracts found in API review ([#2439](https://github.com/moq-dev/moq/pull/2439))
+
+### Other
+
+- *(stats)* [**breaking**] collect traffic counters in the model layer ([#2427](https://github.com/moq-dev/moq/pull/2427))
+- Merge branch 'main' into dev
+- *(net)* [**breaking**] route everything through create_broadcast, gate announce on Route.live ([#2396](https://github.com/moq-dev/moq/pull/2396))
+- Merge branch 'main' into dev
+
 ## [0.18.3](https://github.com/moq-dev/moq/compare/moq-native-v0.18.2...moq-native-v0.18.3) - 2026-07-18
 
 ### Fixed

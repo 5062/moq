@@ -5,9 +5,14 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.13.7"
+version = "0.14.18"
 edition = "2024"
-rust-version.workspace = true
+# sysinfo 0.39 (cache governor cgroup limits) needs 1.95, above the 1.91
+# workspace floor. moq-relay is lib+bin, so this applies to its library target
+# too, but the crate is an application with no external consumers; keeping the
+# bump per-crate holds it off the libraries others build on rather than raising
+# the whole workspace.
+rust-version = "1.95"
 
 keywords = ["quic", "http3", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
@@ -24,51 +29,58 @@ jemalloc = ["moq-native/jemalloc"]
 noq = ["moq-native/noq"]
 quinn = ["moq-native/quinn"]
 quiche = ["moq-native/quiche"]
-# MoQ object tracing. Build with moq-workspace's `just build-moq-dev-moq`.
-# Includes qlog, which the relay only writes when `QLOGDIR` is set.
-trace = ["moq-net/trace", "moq-native/qlog"]
+# qlog trace capture (`--server-quic-qlog <DIR>`). Off by default: it compiles the
+# qlog machinery into the enabled backends and is only wanted for debugging or
+# congestion-control testing.
+qlog = ["moq-native/qlog"]
+
+# MoQ object tracing for the workspace benchmark.
+trace = ["moq-net/trace", "qlog"]
 websocket = ["moq-native/websocket", "dep:qmux", "axum/ws"]
 # Unix-domain-socket stream listener (`--server-unix-bind`), unix-only. In the
 # default set; drop via --no-default-features on platforms without Unix sockets.
 uds = ["moq-native/uds"]
 
 [dependencies]
-anyhow = { version = "1", features = ["backtrace"] }
-axum = { version = "0.8", features = ["tokio"] }
-axum-server = { version = "0.8", features = ["tls-rustls"] }
-bytes = "1"
-bytesize = { version = "2.4.2", default-features = false }
-clap = { version = "4", features = ["derive"] }
-futures = "0.3"
+anyhow = { workspace = true, features = ["backtrace"] }
+axum = { workspace = true }
+axum-server = { workspace = true }
+bytes = { workspace = true }
+bytesize = "2.4.2"
+clap = { workspace = true }
+futures = { workspace = true }
 http-body = "1"
-http-cache-reqwest = { version = "1.0.0-alpha.6", features = ["manager-moka", "url-standard"], default-features = false }
-jsonwebtoken = "10"
+http-cache-reqwest = { version = "1.0.0-alpha.6", features = ["manager-moka", "reqwest-middleware", "url-standard"], default-features = false }
+humantime = { workspace = true }
+humantime-serde = { workspace = true }
+jsonwebtoken = { workspace = true }
 moq-native = { workspace = true, default-features = false, features = ["aws-lc-rs", "watch", "tcp"] }
 moq-net = { workspace = true }
 moq-stats = { workspace = true }
 moq-token = { workspace = true, features = ["tokio"] }
 qmux = { workspace = true, features = ["ws"], optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+rand = { workspace = true }
+reqwest = { workspace = true, features = ["rustls"] }
 reqwest-middleware = "0.5"
 rustls = { version = "0.23", features = ["aws-lc-rs"], default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serde_with = { version = "3", features = ["json", "base64"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_with = { workspace = true, features = ["json", "base64"] }
 sysinfo = { version = "0.39", default-features = false, features = ["system"] }
-thiserror = "2"
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false }
-toml = "1.1"
-tower-http = { version = "0.7", features = ["cors"] }
+tokio-rustls = { workspace = true }
+toml = { workspace = true }
+tower-http = { workspace = true }
 tower-service = "0.3"
-tracing = "0.1"
-url = { version = "2", features = ["serde"] }
+tracing = { workspace = true }
+url = { workspace = true, features = ["serde"] }
 web-transport-trait = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-sd-notify = "0.5"
+sd-notify = { workspace = true }
 
 [dev-dependencies]
 rcgen = "0.14"
-tempfile = "3"
+tempfile = { workspace = true }
 wiremock = "0.6"

@@ -4,14 +4,19 @@
 //! `moq-video`'s [`decode`](https://docs.rs/moq-video) module.
 //!
 //! Entry points, high to low level:
-//! - [`Consumer`] subscribes to a track and hands back decoded [`Frame`](crate::Frame)s.
-//! - [`Decoder`] decodes packets you supply (bring your own payloads).
+//! - [`Consumer`] subscribes to a track and hands back decoded
+//!   [`Frame`](crate::Frame)s.
+//! - [`Decoder`] decodes packets you supply (bring your own payloads) into
+//!   [`Decoded`] interleaved `f32` samples.
 //!
-//! [`Config`] configures both: it declares the PCM layout to emit, since the
-//! codec's own shape comes from the catalog.
+//! [`Config`] configures [`Consumer`]'s PCM output layout. The lower-level
+//! [`Decoder`] emits the codec-native sample rate and channel count from the
+//! catalog.
 
 mod consumer;
+mod decoded;
 mod decoder;
 
 pub use consumer::Consumer;
-pub use decoder::{Config, Decoder};
+pub use decoded::Decoded;
+pub use decoder::{Config, Decoder, Start};

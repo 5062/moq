@@ -62,6 +62,12 @@ pub struct Producer<E: CatalogExt = ()> {
 	/// The per-rendition timeline producers, memoized by media-track name so the catalog
 	/// section and the media track's group recorder share one track. See [`media_producer`](Self::media_producer).
 	timelines: Arc<Mutex<BTreeMap<String, crate::timeline::Producer>>>,
+
+	/// Retention override for the media tracks minted under this catalog, or `None` to keep
+	/// hang's default. Fixed at construction, so every clone and every
+	/// [`Reserved`](super::Reserved) mints tracks under one policy. See
+	/// [`Config::with_latency_max`].
+	latency_max: Option<std::time::Duration>,
 }
 
 // Manual Clone so a producer is cheaply clonable regardless of whether `E` is.
@@ -76,18 +82,68 @@ impl<E: CatalogExt> Clone for Producer<E> {
 			clock: self.clock,
 			broadcast: self.broadcast.clone(),
 			timelines: self.timelines.clone(),
+			latency_max: self.latency_max,
 		}
+	}
+}
+
+/// Everything a catalog [`Producer`] is built from: the initial catalog and any overrides.
+///
+/// Start from [`default`](Default::default), which is the media-only catalog with hang's own
+/// defaults, and chain the setters.
+///
+/// These are constructor arguments rather than setters on a live producer, so a clone or a
+/// [`Reserved`](super::Reserved) taken at any point mints tracks under the same policy.
+#[derive(Clone)]
+pub struct Config<E: CatalogExt = ()> {
+	catalog: Catalog<E>,
+	latency_max: Option<std::time::Duration>,
+}
+
+impl Default for Config<()> {
+	fn default() -> Self {
+		Self {
+			catalog: Catalog::default(),
+			latency_max: None,
+		}
+	}
+}
+
+impl<E: CatalogExt> Config<E> {
+	/// Start from an extended catalog rather than the media-only one, e.g. the untyped
+	/// [`Extra`] for the by-name / FFI path. Set application sections through
+	/// [`Producer::lock`](Producer::lock) afterwards.
+	pub fn with_catalog<F: CatalogExt>(self, catalog: Catalog<F>) -> Config<F> {
+		Config {
+			catalog,
+			latency_max: self.latency_max,
+		}
+	}
+
+	/// Override how long the media tracks minted under this catalog keep a non-latest group
+	/// fetchable, replacing hang's default. `None` keeps it.
+	///
+	/// That default suits a segmented egress (HLS/DASH), which may only advertise segments a
+	/// FETCH can still reach. Lower it when nothing reads history and the memory matters;
+	/// raise it for a deeper seek window. It is a RETENTION budget, not a delivery one, so it
+	/// never makes a subscriber play further behind live -- it caps what one may ask to wait
+	/// for, and a subscriber's own budget still defaults to zero.
+	///
+	/// Applies to the media tracks the catalog mints. The catalog and timeline tracks keep
+	/// moq-net's default: both are read at the live edge, which is retained unconditionally.
+	pub fn with_latency_max(mut self, latency_max: impl Into<Option<std::time::Duration>>) -> Self {
+		self.latency_max = latency_max.into();
+		self
 	}
 }
 
 impl Producer<()> {
 	/// Create a new media-only catalog producer with the default (empty) catalog.
 	///
-	/// For an extended catalog, use [`with_catalog`](Self::with_catalog) with a
-	/// `Catalog<E>` (e.g. the untyped [`Extra`] for the by-name / FFI path). Set
-	/// application sections through [`lock`](Self::lock).
+	/// For an extended catalog or a retention override, use
+	/// [`with_config`](Self::with_config).
 	pub fn new(broadcast: &mut moq_net::broadcast::Producer) -> Result<Self, moq_net::Error> {
-		Self::with_catalog(broadcast, Catalog::default())
+		Self::with_config(broadcast, Config::default())
 	}
 }
 
@@ -96,6 +152,14 @@ impl<E: CatalogExt> Producer<E> {
 	pub fn with_catalog(
 		broadcast: &mut moq_net::broadcast::Producer,
 		catalog: Catalog<E>,
+	) -> Result<Self, moq_net::Error> {
+		Self::with_config(broadcast, Config::default().with_catalog(catalog))
+	}
+
+	/// Create a new catalog producer from a full [`Config`].
+	pub fn with_config(
+		broadcast: &mut moq_net::broadcast::Producer,
+		config: Config<E>,
 	) -> Result<Self, moq_net::Error> {
 		let hang_track = broadcast.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())?;
 		let hangz_track =
@@ -112,16 +176,34 @@ impl<E: CatalogExt> Producer<E> {
 		json_config.compression = true;
 		let hangz = moq_json::snapshot::Producer::new(hangz_track, json_config);
 
+		// The contents are `Send + Sync` natively; on wasm moq-net's handles are
+		// `Rc`-backed, so clippy sees a pointlessly atomic `Arc`. Keeping one type for
+		// both targets is worth the unused atomics on the single-threaded one.
+		#[allow(clippy::arc_with_non_send_sync)]
 		Ok(Self {
 			hang,
 			hangz,
 			msf_track,
-			current: Arc::new(Mutex::new(catalog)),
+			current: Arc::new(Mutex::new(config.catalog)),
 			reservations: Arc::new(Mutex::new(Reservations::default())),
 			clock: crate::Clock::new(),
 			broadcast: broadcast.clone(),
 			timelines: Arc::new(Mutex::new(BTreeMap::new())),
+			latency_max: config.latency_max,
 		})
+	}
+
+	/// Track properties for a media track under this catalog: hang's media defaults, plus any
+	/// [`Config::with_latency_max`] override.
+	///
+	/// Chain [`with_timescale`](moq_net::track::Info::with_timescale) for a container that
+	/// carries the source's own scale (CMAF and Matroska both do).
+	pub fn track_info(&self) -> moq_net::track::Info {
+		let info = hang::container::track_info();
+		match self.latency_max {
+			Some(latency_max) => info.with_latency_max(latency_max),
+			None => info,
+		}
 	}
 
 	/// Resolve a timestamp, synthesizing one from the broadcast's shared
@@ -137,6 +219,9 @@ impl<E: CatalogExt> Producer<E> {
 	}
 
 	/// Get mutable access to the catalog, publishing it after any changes.
+	///
+	/// The publish happens when the returned [`Guard`] drops and only warns on failure; call
+	/// [`Guard::commit`] instead to handle the error.
 	pub fn lock(&mut self) -> Guard<'_, E> {
 		Guard {
 			catalog: self.current.lock().unwrap(),
@@ -196,7 +281,9 @@ impl<E: CatalogExt> Producer<E> {
 			r.published = true;
 		}
 		let catalog = self.current.lock().unwrap().clone();
-		emit(&mut self.hang, &mut self.hangz, &mut self.msf_track, &catalog);
+		if let Err(err) = emit(&mut self.hang, &mut self.hangz, &mut self.msf_track, &catalog) {
+			tracing::warn!(%err, "failed to publish the catalog");
+		}
 	}
 
 	/// Build the media [`container::Producer`](crate::container::Producer) for `track`, recording its
@@ -204,15 +291,15 @@ impl<E: CatalogExt> Producer<E> {
 	///
 	/// This is the 1:1 default. To share a timeline across aligned renditions, build the producer
 	/// yourself and wire the shared timeline's recorder:
-	/// `container::Producer::new(track, container).with_recorder(catalog.timeline(shared).recorder())`,
-	/// and advertise `catalog.timeline(shared).section()` on each of their configs.
+	/// `container::Producer::new(track, container).with_recorder(catalog.timeline(shared)?.recorder())`,
+	/// and advertise `catalog.timeline(shared)?.section()` on each of their configs.
 	pub fn media_producer<C: crate::container::Container>(
 		&self,
 		track: moq_net::track::Producer,
 		container: C,
-	) -> crate::container::Producer<C> {
-		let recorder = self.timeline(track.name()).recorder();
-		crate::container::Producer::new(track, container).with_recorder(recorder)
+	) -> crate::Result<crate::container::Producer<C>> {
+		let recorder = self.timeline(track.name())?.recorder();
+		Ok(crate::container::Producer::new(track, container).with_recorder(recorder))
 	}
 
 	/// The [`timeline::Producer`](crate::timeline::Producer) named `name`, creating its
@@ -222,15 +309,18 @@ impl<E: CatalogExt> Producer<E> {
 	/// record group opens through its [`recorder`](crate::timeline::Producer::recorder). Two
 	/// renditions naming the same timeline share it: an aligned transcode ladder records the source
 	/// and has the rungs only advertise the same section.
-	pub fn timeline(&self, name: &str) -> crate::timeline::Producer {
+	///
+	/// Errors on first use if the broadcast can't create the `<name>.timeline.z` track, for example
+	/// because something else already took that name.
+	pub fn timeline(&self, name: &str) -> crate::Result<crate::timeline::Producer> {
 		let mut timelines = self.timelines.lock().unwrap();
-		timelines
-			.entry(name.to_string())
-			.or_insert_with(|| {
-				crate::timeline::Producer::new(&mut self.broadcast.clone(), name)
-					.expect("failed to create timeline track")
-			})
-			.clone()
+		if let Some(timeline) = timelines.get(name) {
+			return Ok(timeline.clone());
+		}
+
+		let timeline = crate::timeline::Producer::new(&mut self.broadcast.clone(), name)?;
+		timelines.insert(name.to_string(), timeline.clone());
+		Ok(timeline)
 	}
 
 	/// Create a consumer for this catalog, receiving updates as they're published.
@@ -255,7 +345,9 @@ impl<E: CatalogExt> Producer<E> {
 /// Obtained via [`Producer::lock`]. Derefs to the [`Catalog<E>`](super::hang::Catalog), so `video`/`audio`
 /// and (through the catalog's own deref) the extension sections are editable directly.
 ///
-/// On drop, the hang, compressed-hang, and MSF catalog tracks are updated if the catalog was mutated.
+/// On drop, the hang, compressed-hang, and MSF catalog tracks are updated if the catalog was
+/// mutated. That publish can fail (a closed track, or an extension that won't serialize) and only
+/// logs a warning; call [`commit`](Self::commit) instead to handle the error.
 pub struct Guard<'a, E: CatalogExt = ()> {
 	catalog: MutexGuard<'a, Catalog<E>>,
 	hang: &'a mut moq_json::snapshot::Producer<Catalog<E>>,
@@ -263,6 +355,38 @@ pub struct Guard<'a, E: CatalogExt = ()> {
 	msf_track: &'a mut moq_net::track::Producer,
 	reservations: &'a Mutex<Reservations>,
 	updated: bool,
+}
+
+impl<E: CatalogExt> Guard<'_, E> {
+	/// Publish the edited catalog to every catalog track, returning any error.
+	///
+	/// Consumes the guard, so the subsequent drop publishes nothing. A no-op if the catalog was never
+	/// mutated, and still withheld while a [`Reserved`](super::Reserved) gates the initial snapshot.
+	pub fn commit(mut self) -> crate::Result<()> {
+		self.publish()
+	}
+
+	/// Publish a mutated catalog once, clearing the flag so it isn't published again.
+	fn publish(&mut self) -> crate::Result<()> {
+		if !self.updated {
+			return Ok(());
+		}
+		self.updated = false;
+
+		{
+			let mut r = self.reservations.lock().unwrap();
+			// Withhold every emit while still buffering the initial reserved set; the mutation stays
+			// in `current` and `pending` marks it for the flush once the gate opens.
+			if !r.published && r.reservers != 0 {
+				r.pending = true;
+				return Ok(());
+			}
+			r.pending = false;
+			r.published = true;
+		}
+
+		emit(self.hang, self.hangz, self.msf_track, &self.catalog)
+	}
 }
 
 impl<E: CatalogExt> Deref for Guard<'_, E> {
@@ -304,23 +428,9 @@ impl Guard<'_, Extra> {
 
 impl<E: CatalogExt> Drop for Guard<'_, E> {
 	fn drop(&mut self) {
-		if !self.updated {
-			return;
+		if let Err(err) = self.publish() {
+			tracing::warn!(%err, "failed to publish the catalog on guard drop");
 		}
-
-		{
-			let mut r = self.reservations.lock().unwrap();
-			// Withhold every emit while still buffering the initial reserved set; the mutation stays
-			// in `current` and `pending` marks it for the flush once the gate opens.
-			if !r.published && r.reservers != 0 {
-				r.pending = true;
-				return;
-			}
-			r.pending = false;
-			r.published = true;
-		}
-
-		emit(self.hang, self.hangz, self.msf_track, &self.catalog);
 	}
 }
 
@@ -331,16 +441,19 @@ fn emit<E: CatalogExt>(
 	hangz: &mut moq_json::snapshot::Producer<Catalog<E>>,
 	msf_track: &mut moq_net::track::Producer,
 	catalog: &Catalog<E>,
-) {
+) -> crate::Result<()> {
 	// One snapshot per group while deltas are disabled; the `.z` track carries the identical catalog.
-	let _ = hang.update(catalog);
-	let _ = hangz.update(catalog);
+	hang.update(catalog)?;
+	hangz.update(catalog)?;
 
-	let msf = to_msf(&catalog.media());
-	if let Ok(mut group) = msf_track.append_group() {
-		let _ = group.write_frame(moq_net::Timestamp::now(), msf.to_json().expect("invalid MSF catalog"));
-		let _ = group.finish();
-	}
+	// The MSF catalog is derived from our own types, so a serialize failure means an extension broke
+	// the shape; report it like any other JSON failure rather than panicking.
+	let msf = to_msf(&catalog.media()).to_json().map_err(moq_json::Error::from)?;
+	let mut group = msf_track.append_group()?;
+	group.write_frame(moq_net::Timestamp::now(), msf)?;
+	group.finish()?;
+
+	Ok(())
 }
 
 /// Determine the SAP starting type for a given video codec.
@@ -363,15 +476,30 @@ fn video_sap_type(codec: &hang::catalog::VideoCodec) -> Option<u8> {
 	}
 }
 
+/// The MSF packaging that announces `container`, or `None` to leave the rendition out of the catalog.
+///
+/// Exhaustive on purpose: a catch-all is what announced LOC as legacy, and it would do the same to the
+/// next container added. hang says an unrecognized one must be ignored, so it keeps its wire kind (no
+/// MSF consumer claims one it does not know) and is dropped when it does not even name one.
+fn packaging_of(container: &hang::catalog::Container) -> Option<moq_msf::Packaging> {
+	match container {
+		hang::catalog::Container::Cmaf { .. } => Some(moq_msf::Packaging::Cmaf),
+		hang::catalog::Container::Loc => Some(moq_msf::Packaging::Loc),
+		hang::catalog::Container::Legacy => Some(moq_msf::Packaging::Legacy),
+		hang::catalog::Container::Unknown(unknown) => {
+			unknown.kind().map(|kind| moq_msf::Packaging::Unknown(kind.to_string()))
+		}
+	}
+}
+
 /// Convert a hang catalog to an MSF catalog.
 fn to_msf(catalog: &hang::Catalog) -> moq_msf::Catalog {
 	let mut tracks = Vec::new();
 
 	let has_multiple_video = catalog.video.renditions.len() > 1;
 	for (name, config) in &catalog.video.renditions {
-		let packaging = match &config.container {
-			hang::catalog::Container::Cmaf { .. } => moq_msf::Packaging::Cmaf,
-			_ => moq_msf::Packaging::Legacy,
+		let Some(packaging) = packaging_of(&config.container) else {
+			continue;
 		};
 
 		let init_data = match &config.container {
@@ -391,6 +519,7 @@ fn to_msf(catalog: &hang::Catalog) -> moq_msf::Catalog {
 		track.height = config.coded_height;
 		track.framerate = config.framerate;
 		track.bitrate = config.bitrate;
+		track.stalled = config.stalled;
 		track.init_data = init_data;
 		track.render_group = Some(1);
 		track.alt_group = if has_multiple_video { Some(1) } else { None };
@@ -402,9 +531,8 @@ fn to_msf(catalog: &hang::Catalog) -> moq_msf::Catalog {
 
 	let has_multiple_audio = catalog.audio.renditions.len() > 1;
 	for (name, config) in &catalog.audio.renditions {
-		let packaging = match &config.container {
-			hang::catalog::Container::Cmaf { .. } => moq_msf::Packaging::Cmaf,
-			_ => moq_msf::Packaging::Legacy,
+		let Some(packaging) = packaging_of(&config.container) else {
+			continue;
 		};
 
 		let init_data = match &config.container {
@@ -446,6 +574,45 @@ mod test {
 	use super::*;
 
 	#[test]
+	fn media_tracks_inherit_the_catalogs_declared_retention() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+
+		// Unset, a catalog mints hang's media defaults, sized so a segmented egress can serve a
+		// full playlist window rather than moq-net's live-edge default.
+		let catalog = Producer::new(&mut broadcast).unwrap();
+		assert_eq!(
+			catalog.track_info().latency_max,
+			hang::container::track_info().latency_max
+		);
+		assert!(catalog.track_info().latency_max > moq_net::track::DEFAULT_LATENCY_MAX);
+
+		// An override reaches every media track this catalog mints, and does NOT disturb the
+		// timescale hang pins (or survive a retimescale for a source-scale container).
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let config = Config::default().with_latency_max(std::time::Duration::from_secs(3));
+		let catalog = Producer::with_config(&mut broadcast, config).unwrap();
+
+		let info = catalog.track_info();
+		assert_eq!(info.latency_max, std::time::Duration::from_secs(3));
+		assert_eq!(info.timescale, hang::container::TIMESCALE);
+
+		let at = info.with_timescale(moq_net::Timescale::MILLI);
+		assert_eq!(at.latency_max, std::time::Duration::from_secs(3));
+		assert_eq!(at.timescale, moq_net::Timescale::MILLI);
+
+		// Every handle mints under the same policy, whatever order it was taken in: the codec
+		// paths hold a reservation and the container paths hold a clone.
+		assert_eq!(
+			catalog.reserve().track_info().latency_max,
+			std::time::Duration::from_secs(3)
+		);
+		assert_eq!(
+			catalog.clone().track_info().latency_max,
+			std::time::Duration::from_secs(3)
+		);
+	}
+
+	#[test]
 	fn publishes_plain_and_compressed_tracks() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = Producer::new(&mut broadcast).unwrap();
@@ -474,6 +641,50 @@ mod test {
 
 		assert_eq!(got_plain, expected);
 		assert_eq!(got_compressed, expected);
+	}
+
+	#[test]
+	fn commit_reports_a_publish_failure() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast).unwrap();
+
+		// Finished tracks can't take another group, so the publish behind the guard fails.
+		catalog.finish().unwrap();
+
+		let mut guard = catalog.lock();
+		guard
+			.audio
+			.renditions
+			.insert("audio0".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
+		assert!(guard.commit().is_err());
+	}
+
+	#[test]
+	fn commit_publishes_once() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast).unwrap();
+		let track = catalog.hang.consume();
+
+		let mut guard = catalog.lock();
+		guard
+			.audio
+			.renditions
+			.insert("audio0".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
+		guard.commit().unwrap();
+
+		// The drop that follows `commit` must not publish a second snapshot.
+		catalog.finish().unwrap();
+		assert_eq!(track.latest(), Some(0));
+	}
+
+	#[test]
+	fn timeline_reports_a_track_collision() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = Producer::new(&mut broadcast).unwrap();
+
+		// Something else already took the name the timeline track wants.
+		let _taken = broadcast.create_track("video0.timeline.z", None).unwrap();
+		assert!(catalog.timeline("video0").is_err());
 	}
 
 	fn h264_config() -> VideoConfig {
@@ -603,6 +814,7 @@ mod test {
 		video_config.coded_width = Some(1280);
 		video_config.coded_height = Some(720);
 		video_config.bitrate = Some(6_000_000);
+		video_config.stalled = Some(true);
 		video_config.framerate = Some(30.0);
 		video_config.container = Container::Legacy;
 
@@ -633,6 +845,7 @@ mod test {
 		assert_eq!(video.height, Some(720));
 		assert_eq!(video.framerate, Some(30.0));
 		assert_eq!(video.bitrate, Some(6_000_000));
+		assert_eq!(video.stalled, Some(true));
 		assert!(video.init_data.is_none());
 		// H.264 may carry B-frames, so SAP starting type is 2 (leading pictures allowed).
 		assert_eq!(video.max_grp_sap_starting_type, Some(2));
@@ -650,6 +863,69 @@ mod test {
 		assert_eq!(audio.max_grp_sap_starting_type, Some(1));
 		assert_eq!(audio.max_obj_sap_starting_type, Some(1));
 		assert_eq!(audio.jitter, None);
+	}
+
+	// A LOC rendition must advertise `packaging: loc`. MSF-01 has no legacy packaging, so falling into
+	// the legacy arm published a catalog that named a container the receiver would not find on the wire.
+	#[test]
+	fn convert_video_loc_container() {
+		let mut video_config = VideoConfig::new(H264 {
+			profile: 0x64,
+			constraints: 0x00,
+			level: 0x1f,
+			inline: true,
+		});
+		video_config.container = Container::Loc;
+
+		let mut video_renditions = BTreeMap::new();
+		video_renditions.insert("video0.avc3".to_string(), video_config);
+
+		let mut catalog = hang::Catalog::default();
+		catalog.video.renditions = video_renditions;
+
+		let msf = to_msf(&catalog);
+		assert_eq!(msf.tracks.len(), 1);
+		assert_eq!(msf.tracks[0].packaging, moq_msf::Packaging::Loc);
+	}
+
+	#[test]
+	fn convert_audio_loc_container() {
+		let mut audio_config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		audio_config.container = Container::Loc;
+
+		let mut audio_renditions = BTreeMap::new();
+		audio_renditions.insert("audio0".to_string(), audio_config);
+
+		let mut catalog = hang::Catalog::default();
+		catalog.audio.renditions = audio_renditions;
+
+		let msf = to_msf(&catalog);
+		assert_eq!(msf.tracks.len(), 1);
+		assert_eq!(msf.tracks[0].packaging, moq_msf::Packaging::Loc);
+	}
+
+	// An unrecognized container keeps its wire kind instead of posing as legacy: hang says such a
+	// rendition must be ignored, and no MSF consumer claims an unknown packaging.
+	#[test]
+	fn convert_unknown_container_keeps_its_kind() {
+		let container: Container = serde_json::from_value(serde_json::json!({ "kind": "future" })).unwrap();
+		assert!(matches!(container, Container::Unknown(_)));
+
+		let mut audio_config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+		audio_config.container = container;
+
+		let mut audio_renditions = BTreeMap::new();
+		audio_renditions.insert("audio0".to_string(), audio_config);
+
+		let mut catalog = hang::Catalog::default();
+		catalog.audio.renditions = audio_renditions;
+
+		let msf = to_msf(&catalog);
+		assert_eq!(msf.tracks.len(), 1);
+		assert_eq!(
+			msf.tracks[0].packaging,
+			moq_msf::Packaging::Unknown("future".to_string())
+		);
 	}
 
 	#[test]

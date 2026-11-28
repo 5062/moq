@@ -6,6 +6,24 @@ pub struct MoqDimensions {
 	pub height: u32,
 }
 
+/// Catalog properties shared by every video rendition.
+///
+/// Passing an absent field clears it from the next catalog snapshot rather than preserving the previous value.
+#[derive(Clone, Default, uniffi::Record)]
+pub struct MoqVideoProperties {
+	/// Final rendered size after rotation, or absent to clear the explicit display size.
+	#[uniffi(default = None)]
+	pub display: Option<MoqDimensions>,
+
+	/// Clockwise rotation in degrees, or absent to clear the explicit rotation.
+	#[uniffi(default = None)]
+	pub rotation: Option<f64>,
+
+	/// Whether to flip horizontally after rotation, or absent to clear the explicit value.
+	#[uniffi(default = None)]
+	pub flip: Option<bool>,
+}
+
 /// How a track's frames are packaged, as advertised in the catalog.
 #[derive(Clone, uniffi::Enum)]
 pub enum MoqContainer {
@@ -17,12 +35,20 @@ pub enum MoqContainer {
 	Loc,
 }
 
-impl From<hang::catalog::Container> for MoqContainer {
-	fn from(container: hang::catalog::Container) -> Self {
+impl MoqContainer {
+	/// Convert a catalog container, or `None` if its `kind` is not recognized.
+	///
+	/// A rendition we can't parse is dropped from the catalog we hand to bindings, per the
+	/// hang spec: a consumer must ignore a rendition whose container it doesn't recognize.
+	fn from_catalog(container: &hang::catalog::Container) -> Option<Self> {
 		match container {
-			hang::catalog::Container::Legacy => Self::Legacy,
-			hang::catalog::Container::Cmaf { init, .. } => Self::Cmaf { init: init.to_vec() },
-			hang::catalog::Container::Loc => Self::Loc,
+			hang::catalog::Container::Legacy => Some(Self::Legacy),
+			hang::catalog::Container::Cmaf { init, .. } => Some(Self::Cmaf { init: init.to_vec() }),
+			hang::catalog::Container::Loc => Some(Self::Loc),
+			hang::catalog::Container::Unknown(unknown) => {
+				tracing::warn!(kind = unknown.kind(), "ignoring unknown container");
+				None
+			}
 		}
 	}
 }
@@ -58,6 +84,9 @@ pub struct MoqVideo {
 	pub coded: Option<MoqDimensions>,
 	pub display_aspect: Option<MoqDimensions>,
 	pub bitrate: Option<u64>,
+	/// Whether the publisher recommends temporarily avoiding this rendition.
+	#[uniffi(default = false)]
+	pub stalled: bool,
 	pub framerate: Option<f64>,
 	pub container: MoqContainer,
 }
@@ -121,14 +150,19 @@ pub struct MoqDatagram {
 #[derive(Clone, Default, uniffi::Record)]
 pub struct MoqVideoHint {
 	/// The encoded pixel dimensions.
+	#[uniffi(default = None)]
 	pub coded: Option<MoqDimensions>,
 	/// The display aspect ratio.
+	#[uniffi(default = None)]
 	pub display_aspect: Option<MoqDimensions>,
 	/// The maximum bitrate in bits per second.
+	#[uniffi(default = None)]
 	pub bitrate: Option<u64>,
 	/// The frame rate in frames per second.
+	#[uniffi(default = None)]
 	pub framerate: Option<f64>,
 	/// Whether the decoder should optimize for latency.
+	#[uniffi(default = None)]
 	pub optimize_for_latency: Option<bool>,
 }
 
@@ -146,6 +180,7 @@ pub struct MoqInit {
 	/// Codec init bytes. Required for audio; may be empty for a video format that resolves in band.
 	pub data: Vec<u8>,
 	/// Caller-provided fields for a video track.
+	#[uniffi(default = None)]
 	pub video: Option<MoqVideoHint>,
 }
 
@@ -176,8 +211,8 @@ pub(crate) fn convert_catalog(catalog: &moq_mux::catalog::hang::Catalog<moq_mux:
 		.video
 		.renditions
 		.iter()
-		.map(|(name, config)| {
-			(
+		.filter_map(|(name, config)| {
+			Some((
 				name.clone(),
 				MoqVideo {
 					codec: config.codec.to_string(),
@@ -191,10 +226,11 @@ pub(crate) fn convert_catalog(catalog: &moq_mux::catalog::hang::Catalog<moq_mux:
 						_ => None,
 					},
 					bitrate: config.bitrate,
+					stalled: config.stalled.unwrap_or(false),
 					framerate: config.framerate,
-					container: config.container.clone().into(),
+					container: MoqContainer::from_catalog(&config.container)?,
 				},
-			)
+			))
 		})
 		.collect();
 
@@ -202,8 +238,8 @@ pub(crate) fn convert_catalog(catalog: &moq_mux::catalog::hang::Catalog<moq_mux:
 		.audio
 		.renditions
 		.iter()
-		.map(|(name, config)| {
-			(
+		.filter_map(|(name, config)| {
+			Some((
 				name.clone(),
 				MoqAudio {
 					codec: config.codec.to_string(),
@@ -211,9 +247,9 @@ pub(crate) fn convert_catalog(catalog: &moq_mux::catalog::hang::Catalog<moq_mux:
 					sample_rate: config.sample_rate,
 					channel_count: config.channel_count,
 					bitrate: config.bitrate,
-					container: config.container.clone().into(),
+					container: MoqContainer::from_catalog(&config.container)?,
 				},
-			)
+			))
 		})
 		.collect();
 
@@ -234,5 +270,24 @@ pub(crate) fn convert_catalog(catalog: &moq_mux::catalog::hang::Catalog<moq_mux:
 		rotation: catalog.video.rotation,
 		flip: catalog.video.flip,
 		sections,
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn catalog_exposes_stalled_renditions() {
+		let mut catalog = moq_mux::catalog::hang::Catalog::default();
+		let active = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		catalog.video.renditions.insert("active".to_string(), active);
+		let mut video = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		video.stalled = Some(true);
+		catalog.video.renditions.insert("video".to_string(), video);
+
+		let converted = convert_catalog(&catalog);
+		assert!(!converted.video["active"].stalled);
+		assert!(converted.video["video"].stalled);
 	}
 }

@@ -1,10 +1,14 @@
-import type * as announce from "../announced.ts";
+import { type Getter, Signal } from "@moq/signals";
+import * as announce from "../announced.ts";
 import type * as broadcast from "../broadcast.ts";
 import type { Established } from "../connection/established.ts";
+import { type Probe, type Stats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
+import { ProtocolViolation } from "../error.ts";
 import * as Path from "../path.ts";
 import { type Reader, Readers, type Stream } from "../stream.ts";
 import { ControlStreamAdapter, NativeSession, type Session } from "./adapter.ts";
+import * as Cluster from "./cluster.ts";
 import { GoAway } from "./goaway.ts";
 import { Group } from "./object.ts";
 import { Publish } from "./publish.ts";
@@ -34,6 +38,9 @@ export class Connection implements Established {
 	/** Whether the relay supports broadcast discovery; see {@link Established.discovery}. */
 	readonly discovery: boolean;
 
+	/** moq-transport has no PROBE, so this stays empty; see {@link Established.probe}. */
+	readonly probe: Getter<Probe> = new Signal<Probe>({});
+
 	// The established WebTransport session.
 	#quic: WebTransport;
 
@@ -46,6 +53,12 @@ export class Connection implements Established {
 	// Module for distributing tracks.
 	#subscriber: Subscriber;
 
+	// What the peer declared about being solicited; see {@link Ietf.solicitFromSetup}.
+	#solicit: boolean | undefined;
+
+	// The Hop IDs this session declared; see {@link Cluster}.
+	#cluster?: Cluster.Hops;
+
 	// Just to avoid logging when `close()` is called.
 	#closed = false;
 
@@ -56,6 +69,8 @@ export class Connection implements Established {
 	 * @param control - The control/setup stream
 	 * @param maxRequestId - The initial max request ID
 	 * @param version - The negotiated protocol version
+	 * @param solicit - What the peer's SETUP declared (undefined when it declared nothing)
+	 * @param cluster - The Hop IDs the SETUP exchange settled, on the versions that negotiate them
 	 *
 	 * @internal
 	 */
@@ -67,6 +82,8 @@ export class Connection implements Established {
 		version,
 		client,
 		discovery = true,
+		solicit,
+		cluster,
 	}: {
 		url: URL;
 		quic: WebTransport;
@@ -76,6 +93,16 @@ export class Connection implements Established {
 		/** Whether this peer initiated the session, selecting the even request-ID space. */
 		client: boolean;
 		discovery?: boolean;
+		/**
+		 * What the peer declared about being solicited. `undefined` means it declared
+		 * nothing, which is the one case where announcing at us unasked is not a bug.
+		 */
+		solicit?: boolean;
+		/**
+		 * The Hop IDs this session declared (MoQ Cluster). `undefined` on a version that
+		 * cannot negotiate the extension, as is a `peer` the peer never declared.
+		 */
+		cluster?: Cluster.Hops;
 	}) {
 		this.url = url;
 		this.discovery = discovery;
@@ -98,10 +125,22 @@ export class Connection implements Established {
 			});
 		}
 
-		this.#publisher = new Publisher(this.#quic, this.#session);
-		this.#subscriber = new Subscriber(this.#session);
+		this.#publisher = new Publisher({
+			quic: this.#quic,
+			session: this.#session,
+			requiresSolicitation: solicit ?? false,
+			cluster,
+		});
+		this.#solicit = solicit;
+		this.#cluster = cluster;
+		this.#subscriber = new Subscriber({ session: this.#session, cluster });
 
 		void this.#run();
+	}
+
+	/** Snapshot the transport's counters; see {@link Established.stats}. */
+	async stats(): Promise<Stats> {
+		return transportStats(this.#quic);
 	}
 
 	/**
@@ -112,6 +151,7 @@ export class Connection implements Established {
 
 		this.#closed = true;
 
+		this.#publisher.close();
 		this.#session.close();
 
 		try {
@@ -123,7 +163,7 @@ export class Connection implements Established {
 
 	async #run(): Promise<void> {
 		try {
-			await Promise.all([this.#runBidis(), this.#runUnis()]);
+			await Promise.all([this.#runBidis(), this.#runUnis(), this.#publisher.runPublishNamespaces()]);
 		} catch (err) {
 			if (!this.#closed) {
 				console.error("fatal error running connection", err);
@@ -165,6 +205,16 @@ export class Connection implements Established {
 	}
 
 	/**
+	 * Watches a broadcast, live only while it is announced.
+	 *
+	 * @param path - The path of the broadcast to watch
+	 * @returns A reactive handle to the broadcast
+	 */
+	announcedBroadcast(path: Path.Valid): announce.Broadcast {
+		return new announce.Broadcast({ connection: this, path });
+	}
+
+	/**
 	 * Accepts bidi streams (virtual for v14-v16, real for v17) and dispatches.
 	 */
 	async #runBidis() {
@@ -175,6 +225,10 @@ export class Connection implements Established {
 			void this.#runBidi(stream).catch((err: unknown) => {
 				console.error("error processing bidi stream", err);
 				stream.abort(new Error("bidi stream error"));
+
+				// The peer broke the protocol, so losing the stream is not enough: nothing
+				// stops it repeating the violation on the next one.
+				if (err instanceof ProtocolViolation) this.close();
 			});
 		}
 	}
@@ -219,7 +273,31 @@ export class Connection implements Established {
 
 			// Subscriber handles incoming notifications
 			case PublishNamespace.id: {
-				const msg = await PublishNamespace.decode(stream.reader, this.#session.version);
+				const msg = await PublishNamespace.decode(
+					stream.reader,
+					this.#session.version,
+					Cluster.negotiated(this.#cluster),
+				);
+
+				// We always declare that advertisements to us must be solicited (MoQ
+				// Solicit), and writing the option at all proves the peer implements the
+				// extension, whichever value it chose. It also cannot have advertised
+				// before reading our SETUP, since our SETUP is what says whether
+				// advertising unasked is allowed. So this is a bug in the peer, and a
+				// silent one on both sides if we tolerate it.
+				//
+				// Draft-14/15 are exempt: they have no inline NAMESPACE, so a
+				// PUBLISH_NAMESPACE request is also how a peer answers our
+				// SUBSCRIBE_NAMESPACE there, and the message alone does not say which.
+				const legacy = this.#session.version === Version.DRAFT_14 || this.#session.version === Version.DRAFT_15;
+				if (this.#solicit !== undefined && !legacy) {
+					console.error(
+						`unsolicited publish_namespace from a peer that implements MoQ Solicit: broadcast=${msg.trackNamespace}`,
+					);
+					this.close();
+					break;
+				}
+
 				await this.#subscriber.runPublishNamespace(msg, stream);
 				break;
 			}

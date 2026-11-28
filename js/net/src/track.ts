@@ -6,7 +6,7 @@
 import { type GetPromise, type Getter, Once, Signal } from "@moq/signals";
 import type { Datagram } from "./datagram.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer, Lagged } from "./group.ts";
-import { hooks } from "./internal.ts";
+import { hooks, type TrackRequestOptions, type TrackSequence, type TrackSequences } from "./internal.ts";
 import { Timescale, type Timestamp } from "./time.ts";
 
 export type { Datagram } from "./datagram.ts";
@@ -33,6 +33,14 @@ type BufferedDatagram = { datagram: Datagram; time: number };
  */
 const MAX_DATAGRAM_BYTES = 65535;
 
+/** A position within a track: a group's sequence and a frame's index inside it. */
+export interface Location {
+	/** The group's sequence number within the track. */
+	group: number;
+	/** The frame's index within that group. */
+	frame: number;
+}
+
 /**
  * A track's immutable publisher properties, fixed for the lifetime of the track.
  *
@@ -51,6 +59,8 @@ export interface Info {
 	 * Publisher Max Latency: the maximum age (milliseconds) of a non-latest group before
 	 * the publisher evicts it. Reported in TRACK_INFO (Lite05+) so relays re-serve with the
 	 * same bound. The publisher-side half of the budget a subscriber sets for itself.
+	 * Rounded up to a whole millisecond by {@link infoDefaults}, which refuses a negative
+	 * or non-finite value.
 	 */
 	latencyMax: number;
 	/** Tie-break priority between subscriptions of equal subscriber priority. */
@@ -62,11 +72,24 @@ export interface Info {
 	ordered: boolean;
 }
 
+// Normalize a latency budget for the wire, which carries it as an unsigned varint.
+//
+// Callers derive it from measurements (a jitter estimate scaled off RTT), so a fractional
+// millisecond is expected; ceil rather than round, because a budget shortened by rounding
+// skips a group the subscriber still wants. Anything that is not a duration is refused
+// here, where the field is named, rather than deep in the encoder.
+function latencyMaxMillis(value: number): number {
+	if (!Number.isFinite(value) || value < 0) {
+		throw new RangeError(`latencyMax must be a non-negative number of milliseconds: ${value}`);
+	}
+	return Math.ceil(value);
+}
+
 /** Fill in any unset {@link Info} fields with their defaults. */
 export function infoDefaults(info: Partial<Info> = {}): Info {
 	return {
 		timescale: info.timescale ?? Timescale.MILLI,
-		latencyMax: info.latencyMax ?? DEFAULT_LATENCY_MAX_MS,
+		latencyMax: latencyMaxMillis(info.latencyMax ?? DEFAULT_LATENCY_MAX_MS),
 		priority: info.priority ?? 0,
 		ordered: info.ordered ?? false,
 	};
@@ -79,6 +102,61 @@ export function infoDefaults(info: Partial<Info> = {}): Info {
 export interface Subscription {
 	/** Delivery priority relative to this session's other subscriptions. Defaults to `0`. */
 	priority?: number;
+	/** Whether groups are prioritized in sequence order. Defaults to `false` (newest-first). */
+	ordered?: boolean;
+	/**
+	 * Maximum age (milliseconds) of a non-latest group before it is skipped. Defaults to `0`.
+	 * Rounded up to a whole millisecond, so a value derived from a measurement is never
+	 * shortened. A negative or non-finite value is refused.
+	 */
+	latencyMax?: number;
+	/** First group the publisher should deliver, or omit to start at the latest group. */
+	startGroup?: number;
+	/** Last group the publisher should deliver (inclusive), or omit for no end. */
+	endGroup?: number;
+}
+
+// Materialize the defaults at the model boundary so every layer observes a complete
+// subscription rather than interpreting an omitted field differently.
+function subscriptionDefaults(subscription: Subscription = {}): Subscription {
+	return {
+		priority: subscription.priority ?? 0,
+		ordered: subscription.ordered ?? false,
+		latencyMax: latencyMaxMillis(subscription.latencyMax ?? 0),
+		startGroup: subscription.startGroup,
+		endGroup: subscription.endGroup,
+	};
+}
+
+// Aggregate the preferences of every live subscriber, matching Rust's Subscription::poll_combined.
+function combineSubscriptions(states: Iterable<TrackState>): Subscription | undefined {
+	let combined: Subscription | undefined;
+	for (const state of states) {
+		const subscription = state.update.peek();
+		if (!subscription) continue;
+		if (!combined) {
+			combined = { ...subscription };
+			continue;
+		}
+
+		combined.priority = Math.max(combined.priority ?? 0, subscription.priority ?? 0);
+		combined.ordered = (combined.ordered ?? false) && (subscription.ordered ?? false);
+		combined.latencyMax = Math.max(combined.latencyMax ?? 0, subscription.latencyMax ?? 0);
+
+		if (subscription.startGroup !== undefined) {
+			combined.startGroup =
+				combined.startGroup === undefined
+					? subscription.startGroup
+					: Math.min(combined.startGroup, subscription.startGroup);
+		}
+
+		if (combined.endGroup === undefined || subscription.endGroup === undefined) {
+			combined.endGroup = undefined;
+		} else {
+			combined.endGroup = Math.max(combined.endGroup, subscription.endGroup);
+		}
+	}
+	return combined;
 }
 
 /**
@@ -92,28 +170,43 @@ export interface Subscription {
 export class Request {
 	/** The requested track name. */
 	readonly name: string;
-	/** The subscriber's priority for this track. */
-	readonly priority: number;
 
 	#producer: Producer;
+	#sequences: TrackSequences;
+	#pending: Set<Request>;
 
-	private constructor(name: string, producer: Producer, priority: number) {
-		this.name = name;
-		this.#producer = producer;
-		this.priority = priority;
+	private constructor(options: TrackRequestOptions) {
+		this.name = options.name;
+		this.#producer = options.producer;
+		this.#sequences = options.sequences;
+		this.#pending = options.pending;
+		this.#pending.add(this);
 	}
 
 	static {
-		hooks.makeRequest = (name, producer, priority) => new Request(name, producer, priority);
+		hooks.makeRequest = (options) => new Request(options);
+	}
+
+	/** The aggregate subscription requested for this track. */
+	get subscription(): Readonly<Subscription> {
+		return this.#producer.subscription.peek() ?? subscriptionDefaults();
+	}
+
+	/** The subscriber's priority for this track. */
+	get priority(): number {
+		return this.subscription.priority ?? 0;
 	}
 
 	/** Accept the request, committing the track's immutable {@link Info}. */
 	accept(info: Partial<Info> = {}): Producer {
+		this.#pending.delete(this);
+		bindProducer(this.name, this.#producer, this.#sequences);
 		return this.#producer.accept(info);
 	}
 
 	/** Reject the request, closing the track optionally with an error. */
 	reject(err?: Error): void {
+		this.#pending.delete(this);
 		this.#producer.close(err);
 	}
 }
@@ -175,13 +268,20 @@ export class Consumer {
 // The shared state behind a Producer / Subscriber pair. Package-internal
 // wiring, unexported so it never appears in the published type declarations.
 class TrackState {
+	/** The producer fanning into this sink, so a subscriber can mint a sibling of itself. */
+	producer?: Producer;
 	groups = new Signal<GroupConsumer[]>([]);
 	/** Best-effort datagram channel, parallel to {@link groups}; an age-evicted send buffer per subscriber. */
 	datagrams = new Signal<BufferedDatagram[]>([]);
+	latest?: number;
 	closed = new Once<Error | null>();
-	update = new Signal<Subscription | undefined>(undefined);
+	update: Signal<Subscription | undefined>;
 	/** Resolved once the producer commits the immutable properties. */
 	info = new Signal<Info | undefined>(undefined);
+
+	constructor(subscription?: Subscription) {
+		this.update = new Signal(subscription === undefined ? undefined : subscriptionDefaults(subscription));
+	}
 }
 
 // Settle a track state's closed Once. Idempotent: Once.set throws on a second settle, and a
@@ -214,6 +314,17 @@ async function resolveInfo(state: TrackState): Promise<Info> {
 // so eviction can drop them together.
 type CachedGroup = { group: GroupProducer; time: number; mirrors: Map<TrackState, GroupConsumer> };
 
+function bindProducer(name: string, producer: Producer, sequences: TrackSequences): void {
+	let shared = sequences.get(name);
+	if (!shared) {
+		shared = { next: 0 };
+		sequences.set(name, shared);
+	}
+	bindProducerSequence(producer, shared);
+}
+
+let bindProducerSequence: (producer: Producer, sequence: TrackSequence) => void;
+
 // Constructs a Subscriber from within this module without exposing a public
 // constructor that would leak the unexported TrackState. Assigned in the class's
 // static block.
@@ -238,8 +349,7 @@ export class Producer {
 	// The producer's own state is the source of truth (info/closed); subscribers
 	// read mirrored sinks, never this state directly.
 	#state = new TrackState();
-
-	#next?: number;
+	#sequence: TrackSequence = { next: 0 };
 
 	// Recently written source groups, retained for replay to late subscribers and
 	// pruned once closed and older than the cache window. Each entry tracks the mirror
@@ -256,6 +366,12 @@ export class Producer {
 
 	constructor(name: string) {
 		this.name = name;
+	}
+
+	static {
+		bindProducerSequence = (producer, sequence) => {
+			producer.#sequence = sequence;
+		};
 	}
 
 	/**
@@ -275,8 +391,8 @@ export class Producer {
 	}
 
 	/**
-	 * The current subscription, or `undefined` until a subscriber first calls
-	 * {@link Subscriber.update}. The wire layer watches this to emit SUBSCRIBE_UPDATE.
+	 * The aggregate subscription across live subscribers, or `undefined` when there are none.
+	 * The wire layer watches this to emit SUBSCRIBE_UPDATE.
 	 */
 	get subscription(): Getter<Subscription | undefined> {
 		return this.#state.update;
@@ -284,6 +400,7 @@ export class Producer {
 
 	/** Commit the immutable publisher properties, resolving {@link info}. Returns `this`. */
 	accept(info: Partial<Info> = {}): this {
+		if (this.#state.closed.peek() !== undefined) return this;
 		const resolved = infoDefaults(info);
 		this.#state.info.set(resolved);
 		// Propagate to any sink handed out before accept (the on-demand path).
@@ -292,8 +409,8 @@ export class Producer {
 	}
 
 	/** An independent {@link Subscriber} receiving a full copy of this track's groups. */
-	subscribe(): Subscriber {
-		const sink = new TrackState();
+	subscribe(options: Subscription = {}): Subscriber {
+		const sink = new TrackState(options);
 		this.#addSink(sink);
 		return makeSubscriber(this.name, sink);
 	}
@@ -320,6 +437,7 @@ export class Producer {
 	// the track is open) mirror future groups into it. A late subscriber to a closed
 	// track still drains the buffered groups before seeing the end.
 	#addSink(sink: TrackState): void {
+		sink.producer = this;
 		const info = this.#state.info.peek();
 		if (info) sink.info.set(info);
 
@@ -330,9 +448,8 @@ export class Producer {
 
 			// Forward subscription updates from the sink's Subscriber to the producer's own
 			// state, which the wire layer (or the serving application) watches.
-			const forward = sink.update.subscribe((update) => {
-				if (update) this.#state.update.set(update, true);
-			});
+			const forward = sink.update.subscribe(() => this.#updateSubscription());
+			this.#updateSubscription();
 
 			// Drop the sink once its consumer goes away, closing its mirrors so source
 			// groups stop teeing into them, so a long-lived producer doesn't leak. This
@@ -343,6 +460,7 @@ export class Producer {
 				const abort = c instanceof Error ? c : undefined;
 				forward();
 				this.#sinks.delete(sink);
+				this.#updateSubscription();
 				for (const entry of this.#cache) {
 					const mirror = entry.mirrors.get(sink);
 					if (mirror) {
@@ -365,20 +483,38 @@ export class Producer {
 		if (closed !== undefined) closeTrackState(sink, closed instanceof Error ? closed : undefined);
 	}
 
+	// Recompute from every live sink because an update or close can narrow as well as widen
+	// the aggregate. The wire layer observes this signal and emits SUBSCRIBE_UPDATE.
+	#updateSubscription(): void {
+		this.#state.update.set(combineSubscriptions(this.#sinks));
+	}
+
 	// Mirror a cached source group into a sink. The mirror fills synchronously as the
 	// source is written and keeps its own read cursor; frame bytes are shared by
 	// reference. Tracked on the entry so eviction can drop it from the sink.
 	#mirror(entry: CachedGroup, sink: TrackState): void {
 		const dst = entry.group.mirror();
 		entry.mirrors.set(sink, dst);
+		sink.latest = Math.max(sink.latest ?? 0, dst.sequence);
 		sink.groups.mutate((groups) => {
 			groups.push(dst);
 			groups.sort((a, b) => a.sequence - b.sequence);
 		});
 	}
 
-	// Evict cached groups that are closed and older than the cache window, dropping
-	// each evicted group's mirror from every sink so no consumer can pin it.
+	// Drop a cached group's mirror from every sink so no consumer can pin it.
+	#evict(entry: CachedGroup): void {
+		for (const [sink, mirror] of entry.mirrors) {
+			sink.groups.mutate((groups) => {
+				const i = groups.indexOf(mirror);
+				if (i >= 0) groups.splice(i, 1);
+			});
+			mirror.close();
+		}
+		entry.mirrors.clear();
+	}
+
+	// Evict cached groups that are closed and older than the cache window.
 	#prune(): void {
 		const latencyMaxMs = this.#state.info.peek()?.latencyMax ?? DEFAULT_LATENCY_MAX_MS;
 		const cutoff = Date.now() - latencyMaxMs;
@@ -389,15 +525,7 @@ export class Producer {
 				retained.push(entry);
 				continue;
 			}
-
-			for (const [sink, mirror] of entry.mirrors) {
-				sink.groups.mutate((groups) => {
-					const i = groups.indexOf(mirror);
-					if (i >= 0) groups.splice(i, 1);
-				});
-				mirror.close();
-			}
-			entry.mirrors.clear();
+			this.#evict(entry);
 		}
 		this.#cache = retained;
 	}
@@ -414,20 +542,39 @@ export class Producer {
 	appendGroup(): GroupProducer {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 
-		const group = new GroupProducer(this.#next ?? 0);
-		this.#next = group.sequence + 1;
+		const sequence = this.#sequence;
+		const group = new GroupProducer(sequence.next);
+		sequence.next = group.sequence + 1;
 		this.#publish(group);
 
 		return group;
 	}
 
-	/** Insert an existing group into the track. */
+	/**
+	 * Insert an existing group into the track.
+	 *
+	 * Throws on a sequence that is still cached: a live duplicate would fan out to every
+	 * subscriber twice. An aborted incarnation is evicted so a fresh group can serve the
+	 * sequence again. Best effort (mirrors Rust): nothing remembers a sequence whose cache
+	 * entry is already gone, so a long-evicted sequence is accepted as new.
+	 */
 	writeGroup(group: GroupProducer) {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 
-		// Only advance #next upward (for appendGroup auto-increment).
-		if (group.sequence >= (this.#next ?? 0)) {
-			this.#next = group.sequence + 1;
+		const existing = this.#cache.findIndex((entry) => entry.group.sequence === group.sequence);
+		if (existing >= 0) {
+			const entry = this.#cache[existing];
+			if (!(entry.group.closed.peek() instanceof Error)) {
+				throw new Error(`duplicate group: sequence=${group.sequence}`);
+			}
+			this.#evict(entry);
+			this.#cache.splice(existing, 1);
+		}
+
+		// Only advance the shared counter upward (for appendGroup auto-increment).
+		const sequence = this.#sequence;
+		if (group.sequence >= sequence.next) {
+			sequence.next = group.sequence + 1;
 		}
 
 		this.#publish(group);
@@ -462,8 +609,9 @@ export class Producer {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 		if (payload.byteLength > MAX_DATAGRAM_BYTES) throw new Error("datagram payload too large");
 
-		const sequence = this.#next ?? 0;
-		this.#next = sequence + 1;
+		const counter = this.#sequence;
+		const sequence = counter.next;
+		counter.next = sequence + 1;
 		this.#publishDatagram({ sequence, timestamp, payload });
 		return sequence;
 	}
@@ -479,8 +627,9 @@ export class Producer {
 		if (this.#state.closed.peek() !== undefined) throw new Error("track is closed");
 		if (datagram.payload.byteLength > MAX_DATAGRAM_BYTES) throw new Error("datagram payload too large");
 
-		if (datagram.sequence >= (this.#next ?? 0)) {
-			this.#next = datagram.sequence + 1;
+		const sequence = this.#sequence;
+		if (datagram.sequence >= sequence.next) {
+			sequence.next = datagram.sequence + 1;
 		}
 		this.#publishDatagram(datagram);
 	}
@@ -538,6 +687,7 @@ export class Subscriber {
 
 	#state: TrackState;
 	#nextSequence = 0;
+	#cursor = new Signal<{ start: number; end?: number }>({ start: 0 });
 
 	private constructor(name: string, state: TrackState) {
 		this.name = name;
@@ -564,38 +714,133 @@ export class Subscriber {
 		return this.#state.closed;
 	}
 
-	/** The last {@link update} requested on this subscriber, or `undefined` if none yet. */
+	/** This subscriber's current options, including defaults and the last {@link update}. */
 	get subscription(): Getter<Subscription | undefined> {
 		return this.#state.update;
 	}
 
+	/** Return the latest group sequence observed on this track, if any. */
+	latest(): number | undefined {
+		return this.#state.latest;
+	}
+
+	/**
+	 * The newest frame this track has produced, or `undefined` while it has none.
+	 *
+	 * Read from the groups buffered for this subscriber, so nothing is consumed. A newest
+	 * group that has no frames yet falls back to the newest older group that does. It
+	 * reads as `undefined` once the newest group has been evicted or received: what is
+	 * left can no longer say where the edge is.
+	 */
+	largest(): Location | undefined {
+		const latest = this.#state.latest;
+		if (latest === undefined) return undefined;
+
+		const groups = this.#state.groups.peek();
+		const newest = groups[groups.length - 1];
+		if (!newest || newest.sequence !== latest) return undefined;
+
+		for (let i = groups.length - 1; i >= 0; i--) {
+			const count = groups[i].frameCount;
+			if (count > 0) return { group: groups[i].sequence, frame: count - 1 };
+		}
+		return undefined;
+	}
+
+	/**
+	 * An independent subscriber to the same track, with its own cursor and its own replay of
+	 * the retained window.
+	 *
+	 * Reads here do not consume anything this one would deliver, which is what lets a
+	 * publisher read the cache alongside the cursor it is serving from. Resolving the track
+	 * again through the broadcast would not do: a dynamic serve is one request per peer
+	 * subscription, so that mints a second producer the application has to answer separately.
+	 *
+	 * @internal Wire layers only.
+	 */
+	fork(options?: Subscription): Subscriber {
+		const producer = this.#state.producer;
+		if (!producer) throw new Error("track has no producer to fork from");
+		return producer.subscribe(options);
+	}
+
+	/** Start this subscriber's local read cursor at `sequence`, without changing its wire request. */
+	startAt(sequence: number): void {
+		this.#cursor.update((cursor) => ({ ...cursor, start: sequence }));
+	}
+
+	/**
+	 * Cap {@link nextGroup} and {@link recvGroup} at `sequence` inclusively, or omit it to
+	 * remove the cap. Groups above the cap remain buffered and become readable if the cap
+	 * is raised. This local cursor does not change the subscription's wire request.
+	 */
+	endAt(sequence?: number): void {
+		this.#cursor.update((cursor) => ({ ...cursor, end: sequence }));
+	}
+
 	/** Close the track (optionally with an error), closing any pending groups. Idempotent. */
 	close(abort?: Error) {
-		if (!closeTrackState(this.#state, abort)) return;
-		for (const group of this.#state.groups.peek()) {
-			group.close(abort);
+		// Settle if we're first (the producer may already have); either way drop anything
+		// still buffered. Groups parked at the endAt cap deliberately outlive a clean
+		// producer close, so the subscriber leaving is what must release them: closing
+		// and clearing wakes a pending read to observe the end instead of hanging.
+		closeTrackState(this.#state, abort);
+		this.#state.groups.mutate((groups) => {
+			for (const group of groups) group.close(abort);
+			groups.length = 0;
+		});
+	}
+
+	/**
+	 * Receive every group on this track exactly once, as it becomes available.
+	 *
+	 * Groups may arrive out of order or with gaps due to network conditions; unlike
+	 * {@link nextGroup}, one that arrives after a newer group was already returned is
+	 * still delivered. When several groups are buffered, the lowest sequence is
+	 * returned first.
+	 *
+	 * Honors the floor set by {@link startAt} and the cap set by {@link endAt}: a group
+	 * beyond the cap stays buffered (not dropped) and is offered once the cap rises, even
+	 * after a clean close, without blocking in-range groups that arrive behind it.
+	 */
+	async recvGroup(): Promise<GroupConsumer | undefined> {
+		for (;;) {
+			const group = this.tryRecvGroup();
+			if (group) return group;
+
+			const closed = this.#state.closed.peek();
+			if (closed instanceof Error) throw closed;
+			// A group beyond the cap outlives a clean close: it becomes deliverable if
+			// the cap rises, so the track isn't over while any are held.
+			if (closed !== undefined && !this.#state.groups.peek()[0]) return undefined;
+
+			await Signal.race(this.#state.groups, this.#cursor, this.#state.closed);
 		}
 	}
 
 	/**
-	 * Receive the next group available on this track, in arrival order.
+	 * Take the next buffered group without blocking, honoring the same cursor bounds as
+	 * {@link recvGroup}.
 	 *
-	 * Groups may arrive out of order or with gaps due to network conditions.
-	 * Use {@link nextGroup} for sequence order, skipping those that arrive too late.
+	 * Returns `undefined` when nothing is deliverable right now, which is not by itself the
+	 * end of the track: a group may still arrive, or one may be parked beyond the
+	 * {@link endAt} cap. Use it to drain what the retained window already holds, where
+	 * waiting for a sequence nothing will republish would park forever.
 	 */
-	async recvGroup(): Promise<GroupConsumer | undefined> {
-		for (;;) {
-			const groups = this.#state.groups.peek();
-			if (groups.length > 0) {
-				return groups.shift();
-			}
+	tryRecvGroup(): GroupConsumer | undefined {
+		const groups = this.#state.groups.peek();
+		const { start, end } = this.#cursor.peek();
+		while (groups.length > 0 && groups[0].sequence < start) groups.shift()?.close();
 
-			const closed = this.#state.closed.peek();
-			if (closed instanceof Error) throw closed;
-			if (closed !== undefined) return undefined;
-
-			await Signal.race(this.#state.groups, this.#state.closed);
+		// The buffer is sequence-sorted, so an in-range group that arrives behind a
+		// beyond-cap one sorts in front of it and is never blocked by it.
+		const group = groups[0];
+		if (group && (end === undefined || group.sequence <= end)) {
+			groups.shift();
+			return group;
 		}
+
+		return undefined;
 	}
 
 	/**
@@ -640,14 +885,23 @@ export class Subscriber {
 	 */
 	async nextGroup(): Promise<GroupConsumer | undefined> {
 		for (;;) {
-			const group = await this.recvGroup();
-			if (!group) return undefined;
-			if (group.sequence < this.#nextSequence) {
-				group.close();
-				continue;
+			const groups = this.#state.groups.peek();
+			const cursor = this.#cursor.peek();
+			const start = Math.max(cursor.start, this.#nextSequence);
+			while (groups.length > 0 && groups[0].sequence < start) groups.shift()?.close();
+
+			const group = groups[0];
+			if (group && (cursor.end === undefined || group.sequence <= cursor.end)) {
+				groups.shift();
+				this.#nextSequence = group.sequence + 1;
+				return group;
 			}
-			this.#nextSequence = group.sequence + 1;
-			return group;
+
+			const closed = this.#state.closed.peek();
+			if (closed instanceof Error) throw closed;
+			if (closed !== undefined && !group) return undefined;
+
+			await Signal.race(this.#state.groups, this.#cursor, this.#state.closed);
 		}
 	}
 
@@ -667,6 +921,8 @@ export class Subscriber {
 	async readFrameSequence(): Promise<({ group: number; frame: number } & Frame) | undefined> {
 		for (;;) {
 			const groups = this.#state.groups.peek();
+			const { start } = this.#cursor.peek();
+			while (groups.length > 0 && groups[0].sequence < start) groups.shift()?.close();
 
 			// Drain older groups first, dropping each once empty.
 			while (groups.length > 1) {
@@ -692,7 +948,7 @@ export class Subscriber {
 				const closed = this.#state.closed.peek();
 				if (closed instanceof Error) throw closed;
 				if (closed !== undefined) return undefined;
-				await Signal.race(this.#state.groups, this.#state.closed);
+				await Signal.race(this.#state.groups, this.#cursor, this.#state.closed);
 				continue;
 			}
 
@@ -726,7 +982,7 @@ export class Subscriber {
 
 			// Lone open group with nothing buffered yet: wait for a frame on it, a new group, or
 			// the track closing.
-			await Promise.race([Signal.race(this.#state.groups, this.#state.closed), group.readable()]);
+			await Promise.race([Signal.race(this.#state.groups, this.#cursor, this.#state.closed), group.readable()]);
 		}
 	}
 
@@ -758,6 +1014,6 @@ export class Subscriber {
 	 * publisher. Mirrors the Rust `Subscriber::update`.
 	 */
 	update(options: Subscription) {
-		this.#state.update.set(options, true);
+		this.#state.update.set(subscriptionDefaults(options));
 	}
 }

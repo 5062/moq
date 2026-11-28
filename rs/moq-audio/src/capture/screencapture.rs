@@ -6,12 +6,13 @@
 //! still started (SCK has no audio-only mode), so it's pinned to a tiny frame at
 //! a low rate and its samples are dropped.
 //!
-//! Like the mic path, buffers arrive on a dispatch queue and are forwarded to an
-//! async channel, so dropping the capture future releases the stream.
+//! Like the mic path, buffers arrive on a dispatch queue and are forwarded to a
+//! bounded async channel, so dropping the capture future releases the stream.
 //!
 //! Not covered by tests: this needs the Screen Recording TCC grant and a real
 //! display, so it can't run headless.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -26,9 +27,11 @@ use objc2_screen_capture_kit::{
 	SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamOutput,
 	SCStreamOutputType, SCWindow,
 };
-use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 
 use crate::Error;
+
+use super::{Layout, Samples, channel};
 
 /// SCK's audio defaults, used when the caller doesn't pin a format.
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
@@ -51,10 +54,11 @@ struct Buffer {
 
 /// An open system-audio capture, read buffer-by-buffer via [`read`](Self::read).
 pub(crate) struct SystemAudio {
-	rx: mpsc::UnboundedReceiver<Buffer>,
+	rx: channel::Receiver<Buffer>,
 	/// The first buffer, captured during [`open`](Self::open) so a missing screen
 	/// recording grant is an error rather than a silent hang.
 	pending: Option<Vec<f32>>,
+	layout: Layout,
 	_guard: StreamGuard,
 }
 
@@ -62,16 +66,17 @@ impl SystemAudio {
 	/// The format system audio will be captured at. SCK resamples to whatever we
 	/// ask for, so this is exactly what `config` requested (or the defaults), and
 	/// needs no open.
-	pub(super) fn format(sample_rate: Option<u32>, channels: Option<u32>) -> (u32, u32) {
-		(
-			sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
-			channels.unwrap_or(DEFAULT_CHANNELS),
-		)
+	pub(super) fn format(sample_rate: Option<u32>, channels: Option<u32>) -> Layout {
+		Layout {
+			sample_rate: sample_rate.unwrap_or(DEFAULT_SAMPLE_RATE),
+			channels: channels.unwrap_or(DEFAULT_CHANNELS),
+		}
 	}
 
 	/// Open (and start) system audio capture.
 	pub(super) async fn open(sample_rate: Option<u32>, channels: Option<u32>) -> Result<Self, Error> {
-		let (sample_rate, channels) = Self::format(sample_rate, channels);
+		let layout = Self::format(sample_rate, channels);
+		let (sample_rate, channels) = (layout.sample_rate, layout.channels);
 
 		// The filter picks which audio is captured; a display filter means
 		// "everything playing on that screen", i.e. the whole system.
@@ -97,7 +102,7 @@ impl SystemAudio {
 			configuration.setMinimumFrameInterval(CMTime::new(1, IDLE_VIDEO_FPS));
 		}
 
-		let (tx, mut rx) = mpsc::unbounded_channel::<Buffer>();
+		let (tx, mut rx) = channel::bounded::<Buffer>();
 		let delegate = Delegate::new(tx);
 		let dispatch = DispatchQueue::new("dev.moq.audio.system", None);
 
@@ -146,22 +151,30 @@ impl SystemAudio {
 		Ok(Self {
 			rx,
 			pending: Some(pending.samples),
+			layout,
 			_guard: guard,
 		})
 	}
 
-	/// Await the next buffer of interleaved `f32` PCM, or `None` once the stream
-	/// stops. Cancel-safe: drop the future to stop reading.
-	pub(super) async fn read(&mut self) -> Option<Vec<f32>> {
-		match self.pending.take() {
-			Some(samples) => Some(samples),
-			None => Some(self.rx.recv().await?.samples),
+	/// The PCM layout requested from ScreenCaptureKit.
+	pub(super) fn layout(&self) -> Layout {
+		self.layout
+	}
+
+	/// Await the next buffer, or `None` once the stream stops. Cancel-safe: drop
+	/// the future to stop reading.
+	pub(super) async fn read(&mut self) -> Option<Samples> {
+		if let Some(data) = self.pending.take() {
+			return Some(Samples::plain(data, false));
 		}
+
+		let buffer = self.rx.recv().await?;
+		Some(Samples::plain(buffer.samples, self.rx.gap()))
 	}
 }
 
-/// Stops the stream on drop, which also ends the delegate callbacks and so
-/// closes the channel.
+/// Stops the stream when the capture owner is dropped, which ends the delegate
+/// callbacks and so closes the channel.
 struct StreamGuard {
 	stream: Retained<SCStream>,
 	_delegate: Retained<Delegate>,
@@ -275,7 +288,7 @@ struct DelegateIvars {
 	/// Dropped when the stream stops, which closes the channel and lets a parked
 	/// `read` return `None` instead of hanging. Behind a lock because the stop and
 	/// the sample callbacks arrive on different queues.
-	tx: std::sync::Mutex<Option<mpsc::UnboundedSender<Buffer>>>,
+	tx: Mutex<Option<channel::Sender<Buffer>>>,
 }
 
 define_class!(
@@ -302,20 +315,23 @@ define_class!(
 			if kind.0 != SCStreamOutputType::Audio.0 {
 				return;
 			}
-			if let Some(buffer) = samples(sample_buffer) {
-				if let Some(tx) = self.ivars().tx.lock().unwrap().as_ref() {
-					// Send errors mean the reader is gone, i.e. capture is shutting down.
-					let _ = tx.send(buffer);
-				}
+			// `try_lock` so a delivery never parks: the only contender is the stop
+			// callback, and a buffer that arrives while the stream is stopping is
+			// one we'd drop anyway.
+			if let Some(buffer) = samples(sample_buffer)
+				&& let Ok(tx) = self.ivars().tx.try_lock()
+				&& let Some(tx) = tx.as_ref()
+			{
+				tx.push(buffer);
 			}
 		}
 	}
 );
 
 impl Delegate {
-	fn new(tx: mpsc::UnboundedSender<Buffer>) -> Retained<Self> {
+	fn new(tx: channel::Sender<Buffer>) -> Retained<Self> {
 		let this = Self::alloc().set_ivars(DelegateIvars {
-			tx: std::sync::Mutex::new(Some(tx)),
+			tx: Mutex::new(Some(tx)),
 		});
 		unsafe { msg_send![super(this), init] }
 	}
@@ -323,7 +339,7 @@ impl Delegate {
 
 /// Await the async `getShareableContent` to find a display to attach to.
 async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
-	let (tx, rx) = tokio::sync::oneshot::channel::<Result<SendObj<SCShareableContent>, String>>();
+	let (tx, rx) = oneshot::channel::<Result<SendObj<SCShareableContent>, String>>();
 	let tx = std::sync::Mutex::new(Some(tx));
 	let handler = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
 		let result = match unsafe { Retained::retain(content) } {
@@ -348,7 +364,7 @@ async fn shareable_content() -> Result<Retained<SCShareableContent>, Error> {
 
 /// Await the async `startCapture`, surfacing any error.
 async fn start_capture(stream: &SCStream) -> Result<(), Error> {
-	let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+	let (tx, rx) = oneshot::channel::<Option<String>>();
 	let tx = std::sync::Mutex::new(Some(tx));
 	let handler = RcBlock::new(move |error: *mut NSError| {
 		let result = (!error.is_null()).then(|| error_message(error));
