@@ -14,15 +14,6 @@ One crate per component from the root list, named `moq-<component>` (`hang` and 
 
 Most crates use a split-handle pattern: a `Producer` writes, any number of `Consumer`s read, state is shared via `kio`. Handles are refcounted: clones share state, the last drop closes cleanly, `abort(err)` closes with an error. A parked clone that keeps something alive is a bug in the holder.
 
-# Tracing (moq-trace)
-
-`moq-trace` is not a workspace crate. It lives in the external toolkit ([5062/moq-trace](https://github.com/5062/moq-trace)), which owns the event providers and the Rust and C++ facades. Capture, analysis, and the benchmark peers live in [5062/moq-workspace](https://github.com/5062/moq-workspace), which pins this branch together with the toolkit and the transport forks. This repository only owns hook placement in `moq-net`, `moq-relay`, and the Quinn fork. Events are emitted under `moq_trace:*` (MoQ objects) and `quic_trace:*` (transport).
-
-- **Opt-in**: `moq-trace` is a git dependency of `moq-net`. Without `lttng` it is a pure-Rust no-op facade, so default builds type-check the hook sites against the real API while emitting nothing; `moq-net`'s `trace` feature turns on `moq-trace/lttng`. Default builds use upstream `quinn` and `web-transport-*`. `Cargo.lock` pins the toolkit revision; `cargo update -p moq-trace` picks up newer commits.
-- **Forks**: `trace` needs the transport forks ([5062/quinn](https://github.com/5062/quinn) branch `moq-trace/quinn-0.11` and [5062/web-transport](https://github.com/5062/web-transport) branch `moq-trace/web-transport-quinn-0.12`), which report stream and connection identity through `web-transport-trait` and emit `quic_trace:*` events whenever they are compiled. No fork-side feature exists for this workspace to name (Cargo rejects a feature reference that upstream lacks, even when unused).
-- **Build**: build the traced relay from a moq-workspace checkout with `just build-moq-dev-moq`. Its `.cargo/patches.toml` swaps in the pinned forks and toolkit, so MoQ and transport hooks share one process-global facade, and the recipe restores the committed `Cargo.lock` afterwards.
-- **CI**: `trace` can't build against upstream crates, so `just rs ci` enables every workspace feature except `trace` instead of `--all-features`.
-
 # Async / poll
 
 Two ways to drive things, both backed by `kio`:

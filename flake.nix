@@ -57,21 +57,6 @@
           overlays = [ (import rust-overlay) ];
         };
 
-        # The traced relay must link the lttng-ust release of moq-trace's
-        # lttng-tools, or its providers never register with the session daemon.
-        # Bump this together with moq-trace's nixpkgs. It is scoped to the dev
-        # shell rather than overlaid, because an overlay would rebuild every
-        # package that depends on lttng-ust, Qt among them.
-        lttng-ust = pkgs.lttng-ust.overrideAttrs (_: rec {
-          version = "2.15.1";
-          src = pkgs.fetchFromGitHub {
-            owner = "lttng";
-            repo = "lttng-ust";
-            rev = "v${version}";
-            hash = "sha256-AWo205IPGKpEyz5RlscHfdfCTV0zOWPHOGk4ImAJbcQ=";
-          };
-        });
-
         # Pinned build toolchain (not latest stable) so `nix develop` and CI
         # compile against a fixed rustc and the relay's MSRV can't creep up
         # unnoticed. Set to moq-relay's 1.95 (the highest crate MSRV in the
@@ -131,8 +116,6 @@
             cargo-semver-checks
             cargo-deny
             cargo-nextest
-            # `just rs ci` lists workspace features from `cargo metadata`.
-            jq
             # Browser/WASM bindings (rs/moq-wasm -> @moq/wasm via `just wasm`).
             # wasm-bindgen-cli must match the `wasm-bindgen` crate version (the
             # crate is pinned to nixpkgs' CLI version); bump both together.
@@ -142,11 +125,6 @@
           ++ pkgs.lib.optionals (!pkgs.stdenv.hostPlatform.isDarwin) [
             # Marked broken on Darwin in nixpkgs, but builds fine on Linux.
             pkgs.release-plz
-            # The trace crates (`--features trace`) build an LTTng-UST provider.
-            lttng-ust
-            # moq-workspace's DPDK relay build compiles the Quinn fork's DPDK
-            # socket against it (`QUINN_BUILD_DPDK=1`).
-            pkgs.dpdk
             # cpal's `alsa-sys` (moq-audio `capture` / `playback` features) links
             # libasound on Linux via pkg-config; macOS uses CoreAudio, so no dep
             # there. See `alsaPlugins` below for reaching the default device at

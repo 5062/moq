@@ -498,14 +498,10 @@ audit:
 
 # Compile the workspace at the feature extremes.
 features:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # The trace feature is built by moq-workspace with the instrumented transport crates.
-    features=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '[.packages[] | .name as $p | .features | keys[] | select(. != "trace") | "\($p)/\(.)"] | join(",")')
     cargo check --locked --workspace {{ no_fuzz }} --all-targets --no-default-features
-    cargo clippy --locked --workspace {{ no_fuzz }} --all-targets --features "$features" -- -D warnings
-    RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace {{ no_fuzz }} --features "$features" --no-deps
-    cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --features "$features"
+    cargo clippy --locked --workspace {{ no_fuzz }} --all-targets --all-features -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace {{ no_fuzz }} --all-features --no-deps
+    cargo nextest run --locked --workspace {{ no_fuzz }} --all-targets --all-features
 
 # nextest, not `cargo test`, so a wedged test is killed instead of pinning a core
 # until someone notices (`.config/nextest.toml` sets the timeout). The trade is
