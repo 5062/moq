@@ -14,9 +14,11 @@ use bytes::Buf;
 use crate::Timescale;
 use crate::coding::{Decode, DecodeError, Encode, EncodeError};
 
-use super::{GroupOrder, Version, parameters::MAX_KVP_VALUE_LEN};
+use super::{GroupOrder, Version};
 
 const MAX_PROPERTIES: u64 = 64;
+/// Maximum byte value length per spec Section 1.4.3.
+const MAX_KVP_VALUE_LEN: usize = (1 << 16) - 1;
 
 /// TIMESCALE (0x08), from the MOQ Properties registry shared with draft-ietf-moq-loc-04.
 ///

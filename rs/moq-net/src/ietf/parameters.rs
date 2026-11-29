@@ -10,7 +10,7 @@ use super::Version;
 
 const MAX_PARAMS: u64 = 64;
 /// Maximum byte value length in Key-Value-Pairs per spec Section 1.4.3.
-pub(crate) const MAX_KVP_VALUE_LEN: usize = (1 << 16) - 1;
+const MAX_KVP_VALUE_LEN: usize = (1 << 16) - 1;
 
 /// Skip the value of a Key-Value-Pair whose Type this version does not define.
 ///
