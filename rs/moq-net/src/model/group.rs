@@ -677,6 +677,8 @@ impl Producer {
 			#[cfg(feature = "trace")]
 			logical_group: self.logical_group.clone(),
 			index: 0,
+			#[cfg(feature = "trace")]
+			batch_ready_ns: Vec::new(),
 			// Untagged: a tagged track attaches the egress meter via `with_meter`
 			// when it hands the consumer to a subscriber/fetch.
 			stats: stats::Meter::default(),
@@ -739,6 +741,11 @@ pub struct Consumer {
 	// NOTE: Cloned readers inherit this offset, but then run in parallel.
 	index: usize,
 
+	// When each frame of the last batch became readable, if a traced ingress path
+	// recorded it, captured under the same lock as the batch.
+	#[cfg(feature = "trace")]
+	batch_ready_ns: Vec<Option<u64>>,
+
 	// Egress payload meter, set by a tagged track via [`Self::with_meter`]. Empty
 	// (no-op) for an untagged group.
 	stats: stats::Meter,
@@ -754,6 +761,8 @@ impl Clone for Consumer {
 			#[cfg(feature = "trace")]
 			logical_group: self.logical_group.clone(),
 			index: self.index,
+			#[cfg(feature = "trace")]
+			batch_ready_ns: Vec::new(),
 			// Inherit the meter without re-counting the group: the original already
 			// counted it when the track handed it out.
 			stats: self.stats.clone(),
@@ -899,13 +908,57 @@ impl Consumer {
 		let Some((info, source, ready_ns)) = ready!(self.poll_next_frame_source(waiter)?) else {
 			return Poll::Ready(Ok(None));
 		};
+		let size = info.size;
+		Poll::Ready(Ok(Some(self.trace_frame(
+			index,
+			ready_ns,
+			trace,
+			|logical_id| context(logical_id).with_payload_bytes(size),
+			setup,
+			|| frame::Consumer::new(self.state.clone(), info, source).with_meter(self.stats.clone()),
+		))))
+	}
+
+	/// Start the outbound trace of the frame at `index` of the last
+	/// [`Self::poll_read_frames`] batch, timing `clone` as its clone.
+	///
+	/// See [`Self::poll_next_frame_traced`] for `context` and `setup`.
+	pub(crate) fn trace_batch_frame<T>(
+		&self,
+		index: usize,
+		trace: &crate::trace::Handle,
+		context: impl FnOnce(crate::trace::LogicalId) -> crate::trace::ObjectContext,
+		setup: Option<&crate::trace::StreamSetup>,
+		clone: impl FnOnce() -> T,
+	) -> (T, crate::trace::ObjectTrace) {
+		#[cfg(feature = "trace")]
+		let ready_ns = (self.index.checked_sub(self.batch_ready_ns.len()))
+			.and_then(|first| index.checked_sub(first))
+			.and_then(|position| self.batch_ready_ns.get(position).copied().flatten());
+		#[cfg(not(feature = "trace"))]
+		let ready_ns = None;
+		self.trace_frame(index, ready_ns, trace, context, setup, clone)
+	}
+
+	/// Start the outbound trace of the frame at `index`, which became readable at
+	/// `ready_ns`, timing `clone` as its clone. A group no traced ingress path claimed
+	/// yields a disabled trace.
+	fn trace_frame<T>(
+		&self,
+		index: usize,
+		ready_ns: Option<u64>,
+		trace: &crate::trace::Handle,
+		context: impl FnOnce(crate::trace::LogicalId) -> crate::trace::ObjectContext,
+		setup: Option<&crate::trace::StreamSetup>,
+		clone: impl FnOnce() -> T,
+	) -> (T, crate::trace::ObjectTrace) {
 		let mut object = match self.logical_id(index) {
-			Some(logical_id) => trace.object(context(logical_id).with_payload_bytes(info.size)),
+			Some(logical_id) => trace.object(context(logical_id)),
 			None => crate::trace::ObjectTrace::disabled(),
 		};
 		// The copy waited from the instant ingress made the frame readable until now,
 		// where its clone starts.
-		let clone = match ready_ns.filter(|_| object.records_phases()) {
+		let phase = match ready_ns.filter(|_| object.records_phases()) {
 			Some(ready_ns) => {
 				let now = crate::trace::now_ns();
 				object.delivery_wait(ready_ns, now, setup);
@@ -913,9 +966,9 @@ impl Consumer {
 			}
 			None => object.phase(crate::trace::ObjectPhase::Clone),
 		};
-		let frame = frame::Consumer::new(self.state.clone(), info, source).with_meter(self.stats.clone());
-		clone.finish(crate::trace::ObjectOutcome::Success);
-		Poll::Ready(Ok(Some((frame, object))))
+		let value = clone();
+		phase.finish(crate::trace::ObjectOutcome::Success);
+		(value, object)
 	}
 
 	/// Poll for the next frame's source, with the instant it became readable when a
@@ -995,6 +1048,8 @@ impl Consumer {
 		out.clear();
 
 		let index = self.index;
+		#[cfg(feature = "trace")]
+		let mut ready_ns = std::mem::take(&mut self.batch_ready_ns);
 		let res = self.poll(waiter, |state| {
 			if index < state.offset {
 				return Poll::Ready(Err(Error::Lagged));
@@ -1004,6 +1059,11 @@ impl Consumer {
 			// `range` never panics on an out-of-bounds start.
 			let local = (index - state.offset).min(state.frames.len());
 			if out.fill(state.frames.range(local..).cloned()) > 0 {
+				#[cfg(feature = "trace")]
+				{
+					ready_ns.clear();
+					ready_ns.extend((0..out.filled().len()).map(|i| state.ready_ns(index + i)));
+				}
 				// One stamp covers the whole batch.
 				state.charge.refresh();
 				return Poll::Ready(Ok(()));
@@ -1013,6 +1073,13 @@ impl Consumer {
 			// `Ok`, leaving the zero count to report the end.
 			state.poll_terminal(index)
 		});
+		#[cfg(feature = "trace")]
+		{
+			if out.filled().is_empty() {
+				ready_ns.clear();
+			}
+			self.batch_ready_ns = ready_ns;
+		}
 
 		// A `Pending` here leaves `out` cleared, which is what an empty batch should look
 		// like to a caller that inspects it anyway.
@@ -1735,6 +1802,58 @@ mod test {
 				assert_eq!(retained[index], if index < offset { None } else { timestamp });
 			}
 		}
+	}
+
+	/// A batch read hands each frame's ready time to its outbound trace, captured under
+	/// the batch's lock, so the batch path traces copies as the per-frame path does.
+	#[cfg(feature = "trace")]
+	#[test]
+	fn batch_reads_carry_ready_timestamps() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let mut consumer = producer.consume();
+		producer.next_logical_id();
+		for _ in 0..2 {
+			let mut frame = producer
+				.create_frame(frame::Info {
+					size: 1,
+					timestamp: Timestamp::ZERO,
+				})
+				.unwrap();
+			frame.write(Bytes::from_static(b"x")).unwrap();
+			frame.finish().unwrap();
+		}
+		// An uninstrumented write is batched too, but has no ready time.
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"y")).unwrap();
+
+		let expected: Vec<_> = (0..3).map(|index| consumer.state.read().ready_ns(index)).collect();
+		assert!(expected[0].is_some() && expected[1].is_some() && expected[2].is_none());
+
+		let mut buf: frame::Buffer = frame::Buffer::new();
+		let waiter = kio::Waiter::noop();
+		assert!(matches!(
+			consumer.poll_read_frames(&waiter, &mut buf),
+			Poll::Ready(Ok(3))
+		));
+		assert_eq!(consumer.batch_ready_ns, expected);
+		for index in 0..3 {
+			let ((), _) = consumer.trace_batch_frame(
+				index,
+				&crate::trace::Handle::disabled(),
+				|logical_id| {
+					crate::trace::ObjectContext::new(
+						crate::trace::Direction::Tx,
+						crate::trace::ObjectIdentity::new(0, 0, index as u64),
+						logical_id,
+					)
+				},
+				None,
+				|| (),
+			);
+		}
+
+		// An empty read leaves no stale ready times behind.
+		assert!(matches!(consumer.poll_read_frames(&waiter, &mut buf), Poll::Pending));
+		assert!(consumer.batch_ready_ns.is_empty());
 	}
 
 	#[cfg(feature = "trace")]

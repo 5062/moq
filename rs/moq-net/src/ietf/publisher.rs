@@ -44,6 +44,27 @@ struct Watched {
 /// A peer answers a request it declines with a retry interval ({{moqt}} REQUEST_ERROR),
 /// and ignoring it is how a permanent refusal (unauthorized, uninterested) turns into a
 /// request every few seconds for the life of the session.
+/// The trace metadata of the outbound copy of object `index` of `msg`'s group, which
+/// starts at stream `offset`.
+fn copy_context(
+	msg: &ietf::GroupHeader,
+	index: u64,
+	stream_id: Option<u64>,
+	offset: u64,
+	logical_id: trace::LogicalId,
+) -> trace::ObjectContext {
+	let context = trace::ObjectContext::new(
+		trace::Direction::Tx,
+		trace::ObjectIdentity::new(msg.track_alias, msg.group_id, index),
+		logical_id,
+	)
+	.with_stream_offset_start(offset);
+	match stream_id {
+		Some(stream_id) => context.with_stream_id(stream_id),
+		None => context,
+	}
+}
+
 /// What a group has next for [`Publisher::run_group`]: a batch of complete frames
 /// waiting in the buffer, a consumer for the in-flight tail, or the end of the group.
 enum Step {
@@ -964,42 +985,22 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 			// Wait for whatever the group has next, bailing if the peer closes first.
 			let stream_id = stream.stream_id();
 			let offset = stream.offset();
-			let context = |logical_id| {
-				let context = trace::ObjectContext::new(
-					trace::Direction::Tx,
-					trace::ObjectIdentity::new(msg.track_alias, msg.group_id, index),
-					logical_id,
-				)
-				.with_stream_offset_start(offset);
-				match stream_id {
-					Some(stream_id) => context.with_stream_id(stream_id),
-					None => context,
-				}
-			};
+			let context = |logical_id| copy_context(&msg, index, stream_id, offset, logical_id);
 			let step = {
 				let mut closed = std::pin::pin!(stream.closed());
 				kio::wait(|waiter| {
 					if waiter.poll_future(closed.as_mut()).is_ready() {
 						return Poll::Ready(Err(Error::Cancel));
 					}
-					// Trace each forwarded frame from the instant it becomes readable.
-					// The standalone build keeps the upstream cached-frame batch path.
-					if !cfg!(feature = "trace") {
-						match group.poll_read_frames(waiter, &mut buf) {
-							Poll::Ready(Ok(0)) => return Poll::Ready(Ok(Step::Done)),
-							Poll::Ready(Ok(_)) => return Poll::Ready(Ok(Step::Batch)),
-							Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-							Poll::Pending => {}
-						}
+					match group.poll_read_frames(waiter, &mut buf) {
+						Poll::Pending => group
+							.poll_next_frame_traced(waiter, &trace, context, setup.as_ref())
+							.map_ok(|frame| frame.map_or(Step::Done, |(frame, object)| Step::Partial(frame, object))),
+						res => res.map_ok(|count| if count == 0 { Step::Done } else { Step::Batch }),
 					}
-					group
-						.poll_next_frame_traced(waiter, &trace, context, setup.as_ref())
-						.map_ok(|frame| frame.map_or(Step::Done, |(frame, object)| Step::Partial(frame, object)))
 				})
 				.await
 			};
-
-			setup = None;
 
 			match step? {
 				Step::Batch => {
@@ -1007,16 +1008,49 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 						if slice.until.is_some_and(|until| index >= until) {
 							break 'serve;
 						}
-						let frame = buf.filled()[i].clone();
+						let stream_id = stream.stream_id();
+						let offset = stream.offset();
+						let size = buf.filled()[i].payload.len() as u64;
+						let (frame, mut object) = group.trace_batch_frame(
+							index as usize,
+							&trace,
+							|logical_id| {
+								copy_context(&msg, index, stream_id, offset, logical_id).with_payload_bytes(size)
+							},
+							setup.take().as_ref(),
+							|| buf.filled()[i].clone(),
+						);
 						let delta = if std::mem::take(&mut first_written) { index } else { 0 };
-						Self::write_object_header(&mut stream, delta, frame.timestamp, timescale, version).await?;
-						stream.encode(&(frame.payload.len() as u64)).await?;
-						if frame.payload.is_empty() {
-							// Have to write the object status too.
-							stream.encode(&0u8).await?;
-						} else {
-							stream.write_chunk(frame.payload).await?;
+						object
+							.measure_waiting(
+								trace::ObjectPhase::HeaderEncode,
+								trace::ObjectPhase::WriteBlocked,
+								async {
+									Self::write_object_header(&mut stream, delta, frame.timestamp, timescale, version)
+										.await?;
+									stream.encode(&(frame.payload.len() as u64)).await?;
+									if frame.payload.is_empty() {
+										// Have to write the object status too.
+										stream.encode(&0u8).await?;
+									}
+									Ok::<_, Error>(())
+								},
+							)
+							.await
+							.finish_on_error(&mut object)?;
+						object.set_stream_offset_end(stream.offset());
+						if !frame.payload.is_empty() {
+							object
+								.measure_waiting(
+									trace::ObjectPhase::PayloadWrite,
+									trace::ObjectPhase::WriteBlocked,
+									stream.write_chunk(frame.payload),
+								)
+								.await
+								.finish_on_error(&mut object)?;
+							object.set_stream_offset_end(stream.offset());
 						}
+						object.finish(trace::ObjectOutcome::Success);
 						index += 1;
 						// The fill stamped the group once. A flow-controlled peer can
 						// take longer than `latency_max` to accept one batch, so keep
@@ -1068,13 +1102,13 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 								.await
 								.finish_on_error(&mut object)?;
 							object.set_stream_offset_end(stream.offset());
-							group.keep_alive();
 						}
 					}
 					object.finish(trace::ObjectOutcome::Success);
 				}
 				Step::Done => break,
 			}
+			setup = None;
 		}
 
 		// Consume the writer: close() waits for the peer to acknowledge everything,
