@@ -22,16 +22,7 @@ pub use web_transport_quinn;
 fn apply_qlog(transport: &mut quinn::TransportConfig, quic: &Resolved, role: &str) -> Result<()> {
 	// `Client::validate` already rejected a directory this build can't honor, so the
 	// block below is only reached where capture actually works.
-	#[cfg(feature = "qlog")]
-	let env_dir = (role == "server")
-		.then(|| std::env::var_os("QLOGDIR"))
-		.flatten()
-		.map(std::path::PathBuf::from);
-	#[cfg(feature = "qlog")]
-	let dir = quic.qlog_dir().or(env_dir.as_deref());
-	#[cfg(not(feature = "qlog"))]
-	let dir = quic.qlog_dir();
-	let Some(dir) = dir else {
+	let Some(dir) = quic.qlog_dir() else {
 		return Ok(());
 	};
 
@@ -39,14 +30,7 @@ fn apply_qlog(transport: &mut quinn::TransportConfig, quic: &Resolved, role: &st
 	{
 		// The pid keeps concurrent processes sharing a directory from clobbering each other.
 		let path = dir.join(format!("moq-{role}-{}.sqlog", std::process::id()));
-		let file = match std::fs::File::create(&path) {
-			Ok(file) => file,
-			Err(error) if quic.qlog_dir().is_none() => {
-				tracing::warn!(path = %path.display(), %error, "could not write qlog");
-				return Ok(());
-			}
-			Err(error) => return Err(Error::CreateQlog(error)),
-		};
+		let file = std::fs::File::create(&path).map_err(Error::CreateQlog)?;
 
 		// Deliberately unbuffered: qlog's streamer only flushes on `finish_log`, which
 		// quinn never calls per event, so a BufWriter would hold every trace in memory
