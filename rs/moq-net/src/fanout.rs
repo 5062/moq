@@ -113,11 +113,17 @@ pub(crate) fn notify(state: &kio::ProducerWeak<GroupState>, due: u64) {
 fn pool() -> Option<&'static Pool> {
 	static POOL: OnceLock<Option<Pool>> = OnceLock::new();
 	POOL.get_or_init(|| {
-		let cores = std::env::var("MOQ_FANOUT_CORES").ok()?;
-		let cores: Vec<usize> = cores
-			.split(',')
-			.map(|core| core.trim().parse().expect("MOQ_FANOUT_CORES is a list of CPU ids"))
-			.collect();
+		let cores: Vec<usize> = match std::env::var("MOQ_FANOUT_CORES") {
+			Ok(cores) => (cores.split(','))
+				.map(|core| core.trim().parse().expect("MOQ_FANOUT_CORES is a list of CPU ids"))
+				.collect(),
+			// Tests share one process and so one pool: give them a thread whatever ran first.
+			// Only a transport that sends from the calling thread parks, so it idles otherwise.
+			#[cfg(test)]
+			Err(_) => vec![0],
+			#[cfg(not(test))]
+			Err(_) => return None,
+		};
 		assert!((1..=64).contains(&cores.len()), "MOQ_FANOUT_CORES names 1 to 64 cores");
 		let threads = (cores.iter().enumerate())
 			.map(|(thread, &core)| {
@@ -125,7 +131,10 @@ fn pool() -> Option<&'static Pool> {
 				std::thread::Builder::new()
 					.name(format!("moq-fanout-{thread}"))
 					.spawn(move || {
-						pin(core);
+						// A test machine need not offer the core.
+						if !cfg!(test) {
+							pin(core);
+						}
 						for state in groups {
 							group::serve_parked(&state, thread);
 						}

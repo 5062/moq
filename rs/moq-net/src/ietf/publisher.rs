@@ -3533,11 +3533,9 @@ mod serve_tests {
 	#[cfg(feature = "trace")]
 	#[tokio::test]
 	async fn run_group_fans_out_at_the_live_edge() {
-		// SAFETY: read only by the pool, which starts on first use below.
-		unsafe { std::env::set_var("MOQ_FANOUT_CORES", "0") };
-
-		async fn serve(budget: Option<usize>) -> (Vec<u8>, usize) {
+		async fn serve(budget: usize) -> (Vec<u8>, usize) {
 			let log = Log::default();
+			*log.now_budget.lock().unwrap() = Some(usize::MAX);
 			let session = SinkSession::new(log.clone());
 			let mut track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "test", None);
 			let mut group = track.create_group(group::Info { sequence: 0 }).unwrap();
@@ -3564,10 +3562,15 @@ mod serve_tests {
 				trace::Handle::disabled(),
 			);
 			let produce = async {
-				while !group.has_parked() {
+				// Bounded, so a stream that never parks fails the test rather than spinning.
+				for _ in 0..10_000 {
+					if group.has_parked() {
+						break;
+					}
 					tokio::task::yield_now().await;
 				}
-				*log.now_budget.lock().unwrap() = budget;
+				assert!(group.has_parked(), "run_group parks at the live edge");
+				*log.now_budget.lock().unwrap() = Some(budget);
 				group.write_frame(timestamp(), b"bbbb".as_slice()).unwrap();
 				group.write_frame(timestamp(), b"cc".as_slice()).unwrap();
 				group.finish().unwrap();
@@ -3581,13 +3584,13 @@ mod serve_tests {
 		let objects = [
 			0x00, 0x02, b'a', b'a', 0x00, 0x04, b'b', b'b', b'b', b'b', 0x00, 0x02, b'c', b'c',
 		];
-		let (wire, now) = serve(None).await;
+		let (wire, now) = serve(usize::MAX).await;
 		assert!(wire.ends_with(&objects), "got {wire:x?}");
 		assert_eq!(now, 2, "the pool wrote bbbb and cc");
 
 		// Three bytes reach the wire from the pool; the publisher sends the rest of bbbb
 		// and, no longer parking, cc.
-		let (wire, now) = serve(Some(3)).await;
+		let (wire, now) = serve(3).await;
 		assert!(wire.ends_with(&objects), "got {wire:x?}");
 		assert_eq!(now, 1);
 	}

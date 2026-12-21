@@ -37,7 +37,9 @@ pub struct Log {
 	closes: Arc<Mutex<Vec<(u32, String)>>>,
 	bi_opens: Arc<AtomicUsize>,
 	priorities: Arc<Mutex<Vec<u8>>>,
-	/// How many bytes `write_chunks_now` takes before it comes up short; `None` takes all.
+	/// How many bytes `write_chunks_now` takes before it comes up short. `None`, the
+	/// default, is a transport that cannot send from the calling thread, so nothing parks
+	/// for the fan-out pool.
 	#[cfg(feature = "trace")]
 	pub now_budget: Arc<Mutex<Option<usize>>>,
 	/// How many `write_chunks_now` calls wrote anything.
@@ -120,15 +122,14 @@ impl web_transport_trait::SendStream for SinkSend {
 	#[cfg(feature = "trace")]
 	fn write_chunks_now(&mut self, chunks: &mut [bytes::Bytes]) -> Option<Result<usize, Self::Error>> {
 		let mut budget = self.log.now_budget.lock().unwrap();
+		let budget = budget.as_mut()?;
 		let mut writes = self.log.writes.lock().unwrap();
 		let mut written = 0;
 		for chunk in chunks.iter_mut() {
-			let n = chunk.len().min(budget.unwrap_or(usize::MAX));
+			let n = chunk.len().min(*budget);
 			writes.extend_from_slice(&chunk.split_to(n));
 			written += n;
-			if let Some(budget) = budget.as_mut() {
-				*budget -= n;
-			}
+			*budget -= n;
 		}
 		if written > 0 {
 			self.log.now_writes.fetch_add(1, Ordering::Relaxed);

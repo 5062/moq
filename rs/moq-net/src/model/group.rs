@@ -1294,6 +1294,10 @@ mod test {
 		back: Option<Result<()>>,
 	}
 
+	/// The share these tests serve by hand. The tests' pool has one thread, share 0, so
+	/// no pool thread races them for share 1.
+	const SHARE: usize = 1;
+
 	/// A parked stream that takes `room` frames whole, then only part of the next.
 	struct TestSink {
 		next: usize,
@@ -1304,7 +1308,7 @@ mod test {
 
 	impl crate::fanout::Sink for TestSink {
 		fn connection(&self) -> u64 {
-			0
+			SHARE as u64
 		}
 
 		fn next(&self) -> usize {
@@ -1338,7 +1342,7 @@ mod test {
 			written: std::sync::Arc::clone(&written),
 		});
 		let state = producer.state.read();
-		assert!(state.fanout.lock().unwrap().park(sink, 1).is_ok());
+		assert!(state.fanout.lock().unwrap().park(sink, SHARE + 1).is_ok());
 		written
 	}
 
@@ -1351,7 +1355,7 @@ mod test {
 
 		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
 		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"c")).unwrap();
-		serve_parked(&weak, 0);
+		serve_parked(&weak, SHARE);
 		assert_eq!(
 			written.lock().unwrap().frames,
 			[Bytes::from_static(b"b"), Bytes::from_static(b"c")]
@@ -1359,7 +1363,7 @@ mod test {
 		assert!(written.lock().unwrap().back.is_none(), "still parked mid-group");
 
 		producer.finish().unwrap();
-		serve_parked(&weak, 0);
+		serve_parked(&weak, SHARE);
 		assert!(matches!(written.lock().unwrap().back, Some(Ok(()))));
 		assert_eq!(written.lock().unwrap().frames.len(), 2, "no frame written twice");
 	}
@@ -1374,11 +1378,12 @@ mod test {
 				.write_frame(Timestamp::ZERO, Bytes::from_static(payload))
 				.unwrap();
 		}
-		serve_parked(&weak, 0);
+		serve_parked(&weak, SHARE);
 		let written = written.lock().unwrap();
 		assert_eq!(written.frames.len(), 2, "stops at the frame that went only in part");
 		assert!(matches!(written.back, Some(Ok(()))));
 		assert!(producer.state.read().fanout.lock().unwrap().due() == 0);
+		producer.finish().unwrap();
 	}
 
 	#[test]
@@ -1402,12 +1407,22 @@ mod test {
 			cancelled: true,
 			written: std::sync::Arc::clone(&written),
 		});
-		assert!(producer.state.read().fanout.lock().unwrap().park(sink, 1).is_ok());
+		assert!(
+			producer
+				.state
+				.read()
+				.fanout
+				.lock()
+				.unwrap()
+				.park(sink, SHARE + 1)
+				.is_ok()
+		);
 		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
-		serve_parked(&producer.state.weak(), 0);
+		serve_parked(&producer.state.weak(), SHARE);
 		let written = written.lock().unwrap();
 		assert!(written.frames.is_empty() && written.back.is_none());
 		assert_eq!(producer.state.read().fanout.lock().unwrap().due(), 0);
+		producer.finish().unwrap();
 	}
 
 	#[test]
@@ -1423,7 +1438,6 @@ mod test {
 				written: Default::default(),
 			})
 		};
-		// Without the pool nothing parks; the checks before it hold either way.
 		assert!(consumer.park(sink(0)).is_err(), "a completed frame is unread");
 		producer.finish().unwrap();
 		assert!(consumer.park(sink(1)).is_err(), "the group is finished");
