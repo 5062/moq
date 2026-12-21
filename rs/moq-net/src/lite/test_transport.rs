@@ -426,6 +426,11 @@ impl web_transport_trait::Session for SinkSession {
 	type RecvStream = PendingRecv;
 	type Error = SinkError;
 
+	#[cfg(feature = "trace")]
+	fn connection_id(&self) -> Option<web_transport_trait::ConnectionId> {
+		Some(web_transport_trait::ConnectionId::new(7))
+	}
+
 	async fn accept_uni(&self) -> Result<Self::RecvStream, Self::Error> {
 		std::future::pending().await
 	}

@@ -1028,6 +1028,12 @@ impl<S: web_transport_trait::Session> web_transport_trait::Session for ControlSt
 	type RecvStream = AdapterRecv<S>;
 	type Error = crate::Error;
 
+	// The fan-out pool spreads streams over its threads by connection.
+	#[cfg(feature = "trace")]
+	fn connection_id(&self) -> Option<web_transport_trait::ConnectionId> {
+		self.inner.connection_id()
+	}
+
 	async fn accept_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Self::Error> {
 		match self.version {
 			// v16: SubscribeNamespace uses real bidi streams, so race both sources.
@@ -1172,6 +1178,15 @@ mod tests {
 	/// A receive stream with no request behind it, for exercising the reader alone.
 	fn detached_recv(initial: Bytes, rx: Queue<Bytes>) -> VirtualRecvStream {
 		VirtualRecvStream::new(initial, rx, Arc::new(Shared::default()), Arc::new(Mutex::new(None)))
+	}
+
+	#[cfg(feature = "trace")]
+	#[test]
+	fn the_adapter_reports_its_connection() {
+		use web_transport_trait::Session as _;
+		let session = crate::lite::test_transport::SinkSession::new(Default::default());
+		let adapter = ControlStreamAdapter::new(session, Control::new(None, false), Version::Draft16);
+		assert_eq!(adapter.connection_id().map(|id| id.into_inner()), Some(7));
 	}
 
 	#[test]
