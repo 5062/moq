@@ -148,6 +148,10 @@ pub(crate) struct GroupState {
 	// timestamp when taking a frame, so evicted entries are no longer needed.
 	#[cfg(feature = "trace")]
 	ready_ns: VecDeque<u64>,
+
+	// Subscriber streams parked for the fan-out pool. Behind a lock of its own so the
+	// pool never marks the group modified, which would wake every consumer.
+	pub(crate) fanout: std::sync::Mutex<crate::fanout::Table>,
 }
 
 impl GroupState {
@@ -326,6 +330,9 @@ impl Drop for Alive {
 					"group::Producer dropped without finish() or abort()"
 				);
 				state.release();
+				let parked = state.fanout.lock().unwrap().close();
+				drop(state);
+				hand_back(parked, Error::Dropped);
 			}
 			Err(state) => {
 				if state.fin.is_some() || state.abort.is_some() {
@@ -335,7 +342,87 @@ impl Drop for Alive {
 					sequence = self.info.sequence,
 					"group::Producer dropped without finish() or abort()"
 				);
+				let parked = state.fanout.lock().unwrap().close();
+				drop(state);
+				hand_back(parked, Error::Dropped);
 			}
+		}
+	}
+}
+
+/// Return parked streams to their publishers because the group ended with `err`.
+fn hand_back(parked: Vec<Box<dyn crate::fanout::Sink>>, err: Error) {
+	for sink in parked {
+		sink.hand_back(Err(err.clone()));
+	}
+}
+
+/// Serve pool thread `thread`'s streams parked on the group `state` is: write each the
+/// completed frames it has not had, and hand back those the group is done with.
+pub(crate) fn serve_parked(state: &kio::ProducerWeak<GroupState>, thread: usize) {
+	loop {
+		// The frames the streams need, taken with the streams under one lock.
+		let (sinks, base, frames, seen) = {
+			let state = state.read();
+			let sinks = state.fanout.lock().unwrap().take(thread);
+			let Some(from) = sinks.iter().map(|sink| sink.next()).min() else {
+				return;
+			};
+			let base = from.max(state.offset);
+			let frames: Vec<_> = (base..state.offset + state.frames.len())
+				.map(|index| (state.frames[index - state.offset].clone(), state.ready_ns(index)))
+				.collect();
+			if !frames.is_empty() {
+				state.charge.refresh();
+			}
+			let seen = (state.offset, base + frames.len(), state.fin, state.abort.clone());
+			(sinks, base, frames, seen)
+		};
+		let (offset, end, fin, abort) = &seen;
+
+		let mut kept = Vec::with_capacity(sinks.len());
+		for mut sink in sinks {
+			if sink.cancelled() {
+				continue;
+			}
+			if let Some(err) = abort {
+				sink.hand_back(Err(err.clone()));
+				continue;
+			}
+			if sink.next() < *offset {
+				sink.hand_back(Err(Error::Lagged));
+				continue;
+			}
+			let mut result = None;
+			while result.is_none() && sink.next() < *end {
+				let (frame, ready_ns) = &frames[sink.next() - base];
+				match sink.write(frame, *ready_ns) {
+					Ok(true) => {}
+					Ok(false) => result = Some(Ok(())),
+					Err(err) => result = Some(Err(err)),
+				}
+			}
+			if result.is_none() && *fin == Some(sink.next()) {
+				result = Some(Ok(()));
+			}
+			match result {
+				Some(result) => sink.hand_back(result),
+				None => kept.push(sink),
+			}
+		}
+
+		// A frame that completed meanwhile found this share empty and woke nobody, so
+		// look again before going back to sleep.
+		let state = state.read();
+		let orphans = state.fanout.lock().unwrap().put_back(thread, kept);
+		if !orphans.is_empty() {
+			let err = state.abort.clone().unwrap_or(Error::Dropped);
+			drop(state);
+			hand_back(orphans, err);
+			return;
+		}
+		if state.offset + state.frames.len() == *end && state.fin == *fin {
+			return;
 		}
 	}
 }
@@ -433,7 +520,9 @@ impl Producer {
 		state.charge.add(size);
 		state.frames.push_back(Frame { timestamp, payload });
 		state.evict();
+		let due = state.fanout.lock().unwrap().due();
 		drop(state);
+		self.fanout_notify(due);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -505,7 +594,9 @@ impl Producer {
 			state.frames.push_back(frame);
 		}
 		state.evict();
+		let due = state.fanout.lock().unwrap().due();
 		drop(state);
+		self.fanout_notify(due);
 
 		// With the group lock released (lock order is track then group), settle
 		// eviction debt if enough has been written since the track last paid.
@@ -588,7 +679,23 @@ impl Producer {
 		// frame was created; committing just moves the tail into the completed set.
 		state.partial = None;
 		state.frames.push_back(frame);
+		let due = state.fanout.lock().unwrap().due();
+		drop(state);
+		self.fanout_notify(due);
 		Ok(())
+	}
+
+	/// Whether a stream is parked on the group for the fan-out pool.
+	#[cfg(all(test, feature = "trace"))]
+	pub(crate) fn has_parked(&self) -> bool {
+		self.state.read().fanout.lock().unwrap().due() != 0
+	}
+
+	/// Have the fan-out threads in `due` write what completed to the streams parked here.
+	fn fanout_notify(&self, due: u64) {
+		if due != 0 {
+			crate::fanout::notify(&self.state.weak(), due);
+		}
 	}
 
 	/// Fail the group because an in-flight frame couldn't complete (called by
@@ -617,6 +724,9 @@ impl Producer {
 			return Err(Error::FrameOpen);
 		}
 		state.fin = Some(state.offset + state.frames.len());
+		let due = state.fanout.lock().unwrap().due();
+		drop(state);
+		self.fanout_notify(due);
 		Ok(())
 	}
 
@@ -627,9 +737,13 @@ impl Producer {
 	/// abort error instead of the leftover cache.
 	pub fn abort(self, err: Error) -> Result<()> {
 		let mut guard = modify(&self.state)?;
-		guard.abort = Some(err);
+		guard.abort = Some(err.clone());
 		guard.release();
+		let parked = guard.fanout.lock().unwrap().close();
+		// Closing releases the group's lock, which a stream handed back to a publisher that
+		// gave it up must not be dropped under: its reset takes the transport's lock.
 		guard.close();
+		hand_back(parked, err);
 		Ok(())
 	}
 
@@ -940,10 +1054,33 @@ impl Consumer {
 		self.trace_frame(index, ready_ns, trace, context, setup, clone)
 	}
 
+	/// Park `sink`, positioned at this consumer's next frame, for the fan-out pool, if
+	/// every frame that has completed has been read and the group can still complete
+	/// more. Otherwise hand it straight back.
+	#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
+	pub(crate) fn park<T: crate::fanout::Sink + 'static>(&self, sink: Box<T>) -> std::result::Result<(), Box<T>> {
+		let state = self.state.read();
+		if state.fin.is_some() || state.abort.is_some() || sink.next() != state.offset + state.frames.len() {
+			return Err(sink);
+		}
+		let Some(threads) = crate::fanout::threads() else {
+			return Err(sink);
+		};
+		state.fanout.lock().unwrap().park(sink, threads)
+	}
+
+	/// Count a frame a fan-out thread delivered from this consumer, as a read would.
+	#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
+	pub(crate) fn count_delivered(&mut self, frame: &Frame) {
+		self.index += 1;
+		self.stats.frames(1);
+		self.stats.bytes(frame.payload.len() as u64);
+	}
+
 	/// Start the outbound trace of the frame at `index`, which became readable at
 	/// `ready_ns`, timing `clone` as its clone. A group no traced ingress path claimed
 	/// yields a disabled trace.
-	fn trace_frame<T>(
+	pub(crate) fn trace_frame<T>(
 		&self,
 		index: usize,
 		ready_ns: Option<u64>,
@@ -1149,6 +1286,148 @@ mod test {
 	use crate::model::test_tracing::count_drop_warnings;
 	use bytes::Bytes;
 	use futures::FutureExt;
+
+	/// What a [`TestSink`] wrote, and what it was handed back with.
+	#[derive(Default)]
+	struct Written {
+		frames: Vec<Bytes>,
+		back: Option<Result<()>>,
+	}
+
+	/// A parked stream that takes `room` frames whole, then only part of the next.
+	struct TestSink {
+		next: usize,
+		room: usize,
+		cancelled: bool,
+		written: std::sync::Arc<std::sync::Mutex<Written>>,
+	}
+
+	impl crate::fanout::Sink for TestSink {
+		fn connection(&self) -> u64 {
+			0
+		}
+
+		fn next(&self) -> usize {
+			self.next
+		}
+
+		fn cancelled(&self) -> bool {
+			self.cancelled
+		}
+
+		fn write(&mut self, frame: &Frame, _ready_ns: Option<u64>) -> Result<bool> {
+			self.written.lock().unwrap().frames.push(frame.payload.clone());
+			self.next += 1;
+			let whole = self.room > 0;
+			self.room = self.room.saturating_sub(1);
+			Ok(whole)
+		}
+
+		fn hand_back(self: Box<Self>, result: Result<()>) {
+			self.written.lock().unwrap().back = Some(result);
+		}
+	}
+
+	/// Park a sink at `next` on `producer`'s group, returning what it records.
+	fn park(producer: &Producer, next: usize, room: usize) -> std::sync::Arc<std::sync::Mutex<Written>> {
+		let written = std::sync::Arc::default();
+		let sink = Box::new(TestSink {
+			next,
+			room,
+			cancelled: false,
+			written: std::sync::Arc::clone(&written),
+		});
+		let state = producer.state.read();
+		assert!(state.fanout.lock().unwrap().park(sink, 1).is_ok());
+		written
+	}
+
+	#[test]
+	fn fan_out_writes_completed_frames_and_hands_back_at_the_end() {
+		let mut producer = Info { sequence: 0 }.produce();
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		let written = park(&producer, 1, usize::MAX);
+		let weak = producer.state.weak();
+
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"c")).unwrap();
+		serve_parked(&weak, 0);
+		assert_eq!(
+			written.lock().unwrap().frames,
+			[Bytes::from_static(b"b"), Bytes::from_static(b"c")]
+		);
+		assert!(written.lock().unwrap().back.is_none(), "still parked mid-group");
+
+		producer.finish().unwrap();
+		serve_parked(&weak, 0);
+		assert!(matches!(written.lock().unwrap().back, Some(Ok(()))));
+		assert_eq!(written.lock().unwrap().frames.len(), 2, "no frame written twice");
+	}
+
+	#[test]
+	fn fan_out_hands_back_a_short_write() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let written = park(&producer, 0, 1);
+		let weak = producer.state.weak();
+		for payload in [b"a", b"b", b"c"] {
+			producer
+				.write_frame(Timestamp::ZERO, Bytes::from_static(payload))
+				.unwrap();
+		}
+		serve_parked(&weak, 0);
+		let written = written.lock().unwrap();
+		assert_eq!(written.frames.len(), 2, "stops at the frame that went only in part");
+		assert!(matches!(written.back, Some(Ok(()))));
+		assert!(producer.state.read().fanout.lock().unwrap().due() == 0);
+	}
+
+	#[test]
+	fn fan_out_hands_back_on_abort() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let written = park(&producer, 0, usize::MAX);
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		producer.abort(Error::Cancel).unwrap();
+		let written = written.lock().unwrap();
+		assert!(written.frames.is_empty());
+		assert!(matches!(written.back, Some(Err(Error::Cancel))));
+	}
+
+	#[test]
+	fn fan_out_drops_a_cancelled_stream() {
+		let mut producer = Info { sequence: 0 }.produce();
+		let written = std::sync::Arc::<std::sync::Mutex<Written>>::default();
+		let sink = Box::new(TestSink {
+			next: 0,
+			room: usize::MAX,
+			cancelled: true,
+			written: std::sync::Arc::clone(&written),
+		});
+		assert!(producer.state.read().fanout.lock().unwrap().park(sink, 1).is_ok());
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		serve_parked(&producer.state.weak(), 0);
+		let written = written.lock().unwrap();
+		assert!(written.frames.is_empty() && written.back.is_none());
+		assert_eq!(producer.state.read().fanout.lock().unwrap().due(), 0);
+	}
+
+	#[test]
+	fn park_refuses_behind_the_live_edge_and_after_the_end() {
+		let mut producer = Info { sequence: 0 }.produce();
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		let consumer = producer.consume();
+		let sink = |next| {
+			Box::new(TestSink {
+				next,
+				room: 0,
+				cancelled: false,
+				written: Default::default(),
+			})
+		};
+		// Without the pool nothing parks; the checks before it hold either way.
+		assert!(consumer.park(sink(0)).is_err(), "a completed frame is unread");
+		producer.finish().unwrap();
+		assert!(consumer.park(sink(1)).is_err(), "the group is finished");
+	}
 
 	/// [`FRAME_SLOTS`] is std's rounding, not ours, so measure it: a larger real value
 	/// would undercharge every cached group without touching a line of this crate.

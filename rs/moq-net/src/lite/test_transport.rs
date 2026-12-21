@@ -37,6 +37,12 @@ pub struct Log {
 	closes: Arc<Mutex<Vec<(u32, String)>>>,
 	bi_opens: Arc<AtomicUsize>,
 	priorities: Arc<Mutex<Vec<u8>>>,
+	/// How many bytes `write_chunks_now` takes before it comes up short; `None` takes all.
+	#[cfg(feature = "trace")]
+	pub now_budget: Arc<Mutex<Option<usize>>>,
+	/// How many `write_chunks_now` calls wrote anything.
+	#[cfg(feature = "trace")]
+	pub now_writes: Arc<AtomicUsize>,
 }
 
 impl Log {
@@ -108,6 +114,26 @@ impl web_transport_trait::SendStream for SinkSend {
 		}
 		self.log.writes.lock().unwrap().extend_from_slice(buf);
 		Ok(buf.len())
+	}
+
+	/// Takes what [`Log::now_budget`] allows, ignoring the gate.
+	#[cfg(feature = "trace")]
+	fn write_chunks_now(&mut self, chunks: &mut [bytes::Bytes]) -> Option<Result<usize, Self::Error>> {
+		let mut budget = self.log.now_budget.lock().unwrap();
+		let mut writes = self.log.writes.lock().unwrap();
+		let mut written = 0;
+		for chunk in chunks.iter_mut() {
+			let n = chunk.len().min(budget.unwrap_or(usize::MAX));
+			writes.extend_from_slice(&chunk.split_to(n));
+			written += n;
+			if let Some(budget) = budget.as_mut() {
+				*budget -= n;
+			}
+		}
+		if written > 0 {
+			self.log.now_writes.fetch_add(1, Ordering::Relaxed);
+		}
+		Some(Ok(written))
 	}
 
 	fn set_priority(&mut self, order: u8) {

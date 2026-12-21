@@ -76,6 +76,162 @@ enum Step {
 	Done,
 }
 
+/// A group stream and where its publisher is in the group, which [`Publisher::run_group`]
+/// parks on the group at the live edge for the fan-out pool to write, and gets back.
+#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
+struct Parked<S: web_transport_trait::Session> {
+	stream: Writer<S::SendStream, Version>,
+	group: group::Consumer,
+	msg: ietf::GroupHeader,
+	/// The object id of the next frame.
+	index: u64,
+	first_written: bool,
+	timescale: Option<Timescale>,
+	version: Version,
+	trace: trace::Handle,
+	/// The stream's opening, which the first copy's trace reports.
+	setup: Option<trace::StreamSetup>,
+	#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+	connection: u64,
+	/// What a short write left of the last frame, with its trace, for `run_group` to send.
+	#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+	rest: Option<(Vec<bytes::Bytes>, trace::ObjectTrace)>,
+	/// Where the pool hands the stream back; dead once `run_group` gave the stream up.
+	#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+	back: kio::Weak<Option<Returned<S>>>,
+}
+
+/// A stream the fan-out pool handed back, with the error that ended its fan-out if any.
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+struct Returned<S: web_transport_trait::Session> {
+	parked: Box<Parked<S>>,
+	result: Result<(), Error>,
+}
+
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+impl<S: web_transport_trait::Session> Parked<S>
+where
+	S::SendStream: 'static,
+{
+	/// Park the stream for the fan-out pool and wait until the pool hands it back, or
+	/// return it at once when frames it has not had are already complete. Also says
+	/// whether to park it again, which a short write rules out.
+	async fn fan_out(mut self: Box<Self>) -> Result<(Box<Self>, bool), Error> {
+		let back = kio::Producer::new(None);
+		self.back = back.downgrade();
+		let group = self.group.clone();
+		if let Err(this) = group.park(self) {
+			return Ok((this, true));
+		}
+		drop(group);
+		let Returned { mut parked, result } = back
+			.wait(|slot| if slot.is_some() { Poll::Ready(()) } else { Poll::Pending })
+			.await
+			.expect("this task holds the producer")
+			.take()
+			.expect("checked above");
+		let short = parked.rest.is_some();
+		if let Some((chunks, mut object)) = parked.rest.take() {
+			for chunk in chunks {
+				parked.stream.write_chunk(chunk).await.finish_on_error(&mut object)?;
+			}
+			object.set_stream_offset_end(parked.stream.offset());
+			object.finish(trace::ObjectOutcome::Success);
+		}
+		result?;
+		Ok((parked, !short))
+	}
+
+	/// The object header `run_group` writes before a frame's payload.
+	fn object_header(&self, frame: &frame::Frame) -> Result<bytes::Bytes, Error> {
+		use crate::coding::Encode;
+		let mut header = bytes::BytesMut::new();
+		let delta = if self.first_written { self.index } else { 0 };
+		delta.encode(&mut header, self.version)?;
+		if let Some(timescale) = self.timescale {
+			let mut ext = bytes::BytesMut::new();
+			ietf::encode_object_time(&mut ext, frame.timestamp, timescale, self.version)?;
+			(ext.len() as u64).encode(&mut header, self.version)?;
+			header.extend_from_slice(&ext);
+		}
+		(frame.payload.len() as u64).encode(&mut header, self.version)?;
+		if frame.payload.is_empty() {
+			// An empty object carries its status.
+			0u8.encode(&mut header, self.version)?;
+		}
+		Ok(header.freeze())
+	}
+}
+
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+impl<S: web_transport_trait::Session> crate::fanout::Sink for Parked<S>
+where
+	S::SendStream: 'static,
+{
+	fn connection(&self) -> u64 {
+		self.connection
+	}
+
+	fn next(&self) -> usize {
+		self.index as usize
+	}
+
+	fn cancelled(&self) -> bool {
+		self.back.upgrade().is_none()
+	}
+
+	fn write(&mut self, frame: &frame::Frame, ready_ns: Option<u64>) -> Result<bool, Error> {
+		let index = self.index;
+		let (stream_id, offset) = (self.stream.stream_id(), self.stream.offset());
+		let size = frame.payload.len() as u64;
+		let msg = &self.msg;
+		let ((), mut object) = self.group.trace_frame(
+			index as usize,
+			ready_ns,
+			&self.trace,
+			|logical_id| copy_context(msg, index, stream_id, offset, logical_id).with_payload_bytes(size),
+			self.setup.take().as_ref(),
+			|| (),
+		);
+		let phase = object.phase(trace::ObjectPhase::HeaderEncode);
+		let header = self.object_header(frame);
+		phase.finish(match header {
+			Ok(_) => trace::ObjectOutcome::Success,
+			Err(_) => trace::ObjectOutcome::Failed,
+		});
+		let mut chunks = [header.finish_on_error(&mut object)?, frame.payload.clone()];
+		let len = chunks.iter().map(bytes::Bytes::len).sum::<usize>();
+		let phase = object.phase(trace::ObjectPhase::PayloadWrite);
+		// `run_group` parks only on a transport that sends from the calling thread.
+		let written = self.stream.write_chunks_now(&mut chunks).unwrap_or(Ok(0));
+		phase.finish(match written {
+			Ok(_) => trace::ObjectOutcome::Success,
+			Err(_) => trace::ObjectOutcome::Failed,
+		});
+		let written = written.finish_on_error(&mut object)?;
+		object.set_stream_offset_end(self.stream.offset());
+		self.first_written = false;
+		self.index += 1;
+		self.group.count_delivered(frame);
+		if written == len {
+			object.finish(trace::ObjectOutcome::Success);
+			return Ok(true);
+		}
+		let rest = chunks.into_iter().filter(|chunk| !chunk.is_empty()).collect();
+		self.rest = Some((rest, object));
+		Ok(false)
+	}
+
+	fn hand_back(self: Box<Self>, result: Result<(), Error>) {
+		// A publisher that gave the stream up is gone; dropping the stream resets it.
+		if let Some(back) = self.back.upgrade()
+			&& let Ok(mut slot) = back.write()
+		{
+			*slot = Some(Returned { parked: self, result });
+		}
+	}
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Refused {
 	/// Never refused, or refused on a draft whose error carries no interval, so our own
@@ -950,7 +1106,7 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 		msg.flags.has_extensions = timescale.is_some();
 
 		let mut setup = trace::StreamSetup::default();
-		let mut stream = setup
+		let stream = setup
 			.measure(&trace, async {
 				let stream = trace::transport_call(session.open_uni())
 					.await
@@ -961,31 +1117,69 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 				Ok::<_, Error>(stream)
 			})
 			.await?;
-		let mut setup = Some(setup);
-
 		// Ids below `slice.skip` are outside the requested range: the cursor starts above
 		// them, so an eviction confined to that excluded prefix is not a gap and the rest
 		// of the group is still served. The first written id goes on the wire as its
 		// absolute delta, so the peer sees the true numbering rather than a silently
 		// renumbered group.
 		group.skip_to(slice.skip);
-		let mut index: u64 = slice.skip;
-		let mut first_written = true;
+		// Kept together so that at the live edge the stream can be parked with its group
+		// for the fan-out pool, and come back.
+		#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(unused_mut))]
+		let mut parked = Box::new(Parked::<S> {
+			stream,
+			group,
+			msg,
+			index: slice.skip,
+			first_written: true,
+			timescale,
+			version,
+			trace,
+			setup: Some(setup),
+			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+			connection: session.connection_id().map_or(0, |id| id.into_inner()),
+			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+			rest: None,
+			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+			back: kio::Weak::new(),
+		});
+		// The pool serves a group to its end, so only an open-ended slice parks, and only on
+		// a transport that can send from the pool's threads.
+		#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+		let mut fan_out = slice.until.is_none()
+			&& crate::fanout::threads().is_some()
+			&& parked.stream.write_chunks_now(&mut []).is_some();
 
 		// A subscriber catching up on a cached group takes the whole backlog under one
 		// lock; at the live edge the batch comes up empty and the open tail streams
 		// chunk by chunk, so forwarding never waits for a frame to complete.
 		let mut buf: frame::Buffer = frame::Buffer::new();
 		'serve: loop {
+			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+			if fan_out {
+				// A subscriber that flow control held back stays on this path for the rest of
+				// the group, rather than bouncing between it and the pool frame by frame.
+				(parked, fan_out) = parked.fan_out().await?;
+			}
+			let Parked {
+				stream,
+				group,
+				msg,
+				index,
+				first_written,
+				trace,
+				setup,
+				..
+			} = &mut *parked;
 			// The filter ends inside this group: everything at `until` and beyond is
 			// outside the requested range, so stop without waiting for the group's end.
-			if slice.until.is_some_and(|until| index >= until) {
+			if slice.until.is_some_and(|until| *index >= until) {
 				break;
 			}
 			// Wait for whatever the group has next, bailing if the peer closes first.
 			let stream_id = stream.stream_id();
 			let offset = stream.offset();
-			let context = |logical_id| copy_context(&msg, index, stream_id, offset, logical_id);
+			let context = |logical_id| copy_context(msg, *index, stream_id, offset, logical_id);
 			let step = {
 				let mut closed = std::pin::pin!(stream.closed());
 				kio::wait(|waiter| {
@@ -994,7 +1188,7 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 					}
 					match group.poll_read_frames(waiter, &mut buf) {
 						Poll::Pending => group
-							.poll_next_frame_traced(waiter, &trace, context, setup.as_ref())
+							.poll_next_frame_traced(waiter, trace, context, setup.as_ref())
 							.map_ok(|frame| frame.map_or(Step::Done, |(frame, object)| Step::Partial(frame, object))),
 						res => res.map_ok(|count| if count == 0 { Step::Done } else { Step::Batch }),
 					}
@@ -1005,28 +1199,28 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 			match step? {
 				Step::Batch => {
 					for i in 0..buf.filled().len() {
-						if slice.until.is_some_and(|until| index >= until) {
+						if slice.until.is_some_and(|until| *index >= until) {
 							break 'serve;
 						}
 						let stream_id = stream.stream_id();
 						let offset = stream.offset();
 						let size = buf.filled()[i].payload.len() as u64;
 						let (frame, mut object) = group.trace_batch_frame(
-							index as usize,
-							&trace,
+							*index as usize,
+							trace,
 							|logical_id| {
-								copy_context(&msg, index, stream_id, offset, logical_id).with_payload_bytes(size)
+								copy_context(msg, *index, stream_id, offset, logical_id).with_payload_bytes(size)
 							},
 							setup.take().as_ref(),
 							|| buf.filled()[i].clone(),
 						);
-						let delta = if std::mem::take(&mut first_written) { index } else { 0 };
+						let delta = if std::mem::take(first_written) { *index } else { 0 };
 						object
 							.measure_waiting(
 								trace::ObjectPhase::HeaderEncode,
 								trace::ObjectPhase::WriteBlocked,
 								async {
-									Self::write_object_header(&mut stream, delta, frame.timestamp, timescale, version)
+									Self::write_object_header(stream, delta, frame.timestamp, timescale, version)
 										.await?;
 									stream.encode(&(frame.payload.len() as u64)).await?;
 									if frame.payload.is_empty() {
@@ -1051,7 +1245,7 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 							object.set_stream_offset_end(stream.offset());
 						}
 						object.finish(trace::ObjectOutcome::Success);
-						index += 1;
+						*index += 1;
 						// The fill stamped the group once. A flow-controlled peer can
 						// take longer than `latency_max` to accept one batch, so keep
 						// stamping or the rest of the group expires mid-serve.
@@ -1059,15 +1253,14 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 					}
 				}
 				Step::Partial(mut frame, mut object) => {
-					let delta = if std::mem::take(&mut first_written) { index } else { 0 };
-					index += 1;
+					let delta = if std::mem::take(first_written) { *index } else { 0 };
+					*index += 1;
 					object
 						.measure_waiting(
 							trace::ObjectPhase::HeaderEncode,
 							trace::ObjectPhase::WriteBlocked,
 							async {
-								Self::write_object_header(&mut stream, delta, frame.timestamp, timescale, version)
-									.await?;
+								Self::write_object_header(stream, delta, frame.timestamp, timescale, version).await?;
 								stream.encode(&frame.size).await?;
 								if frame.size == 0 {
 									stream.encode(&0u8).await?;
@@ -1108,12 +1301,13 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 				}
 				Step::Done => break,
 			}
-			setup = None;
+			*setup = None;
 		}
 
 		// Consume the writer: close() waits for the peer to acknowledge everything,
 		// and taking ownership disarms the Drop fallback that would otherwise reset
 		// the finished stream with a spurious Cancel.
+		let Parked { stream, msg, .. } = *parked;
 		stream.close().await?;
 
 		tracing::debug!(sequence = %msg.group_id, "finished group");
@@ -3331,6 +3525,71 @@ mod serve_tests {
 			0,
 			"the cap excludes cc"
 		);
+	}
+
+	/// At the live edge `run_group` parks its stream for the fan-out pool, which writes the
+	/// frames that complete while it waits; the publisher takes the stream back to close
+	/// it, and keeps it after a short write. The wire matches the publisher's own path.
+	#[cfg(feature = "trace")]
+	#[tokio::test]
+	async fn run_group_fans_out_at_the_live_edge() {
+		// SAFETY: read only by the pool, which starts on first use below.
+		unsafe { std::env::set_var("MOQ_FANOUT_CORES", "0") };
+
+		async fn serve(budget: Option<usize>) -> (Vec<u8>, usize) {
+			let log = Log::default();
+			let session = SinkSession::new(log.clone());
+			let mut track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "test", None);
+			let mut group = track.create_group(group::Info { sequence: 0 }).unwrap();
+			group.write_frame(timestamp(), b"aa".as_slice()).unwrap();
+			let consumer = group.consume();
+			let header = ietf::GroupHeader {
+				track_alias: 0,
+				group_id: 0,
+				sub_group_id: 0,
+				publisher_priority: 0,
+				flags: ietf::GroupFlags {
+					first_object: false,
+					..Default::default()
+				},
+			};
+			let serve = Publisher::<SinkSession>::run_group(
+				session,
+				header,
+				0,
+				consumer,
+				None,
+				Version::Draft20,
+				GroupSlice { skip: 0, until: None },
+				trace::Handle::disabled(),
+			);
+			let produce = async {
+				while !group.has_parked() {
+					tokio::task::yield_now().await;
+				}
+				*log.now_budget.lock().unwrap() = budget;
+				group.write_frame(timestamp(), b"bbbb".as_slice()).unwrap();
+				group.write_frame(timestamp(), b"cc".as_slice()).unwrap();
+				group.finish().unwrap();
+			};
+			let (served, ()) = tokio::join!(serve, produce);
+			served.unwrap();
+			let writes = log.writes.lock().unwrap().clone();
+			(writes, log.now_writes.load(std::sync::atomic::Ordering::Relaxed))
+		}
+
+		let objects = [
+			0x00, 0x02, b'a', b'a', 0x00, 0x04, b'b', b'b', b'b', b'b', 0x00, 0x02, b'c', b'c',
+		];
+		let (wire, now) = serve(None).await;
+		assert!(wire.ends_with(&objects), "got {wire:x?}");
+		assert_eq!(now, 2, "the pool wrote bbbb and cc");
+
+		// Three bytes reach the wire from the pool; the publisher sends the rest of bbbb
+		// and, no longer parking, cc.
+		let (wire, now) = serve(Some(3)).await;
+		assert!(wire.ends_with(&objects), "got {wire:x?}");
+		assert_eq!(now, 1);
 	}
 
 	/// An open group sheds its front once it outgrows the cache budget. A subscriber whose

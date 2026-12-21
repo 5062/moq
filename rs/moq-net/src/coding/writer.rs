@@ -85,6 +85,21 @@ impl<S: web_transport_trait::SendStream, V> Writer<S, V> {
 		Ok(())
 	}
 
+	/// Write as much of `chunks` as the stream takes without waiting and send it from the
+	/// calling thread, consuming `chunks` by the bytes written, or `None` when the transport
+	/// cannot (see [`web_transport_trait::SendStream::write_chunks_now`]).
+	#[cfg(feature = "trace")]
+	pub(crate) fn write_chunks_now(&mut self, chunks: &mut [bytes::Bytes]) -> Option<Result<usize, Error>> {
+		let written = self.stream.as_mut()?.write_chunks_now(chunks)?;
+		Some(match written {
+			Ok(n) => {
+				self.advance(n);
+				Ok(n)
+			}
+			Err(err) => Err(Error::from_transport(err)),
+		})
+	}
+
 	/// Mark the stream as finished.
 	pub fn finish(&mut self) -> Result<(), Error> {
 		self.stream.as_mut().unwrap().finish().map_err(Error::from_transport)

@@ -78,6 +78,9 @@
 mod client;
 mod coding;
 mod error;
+// Parks streams only on a transport that sends from the calling thread (see `trace`).
+#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
+mod fanout;
 // Not part of the public API: compiled only for the crate's own tests and for the
 // `fuzz/` harness.
 #[cfg(any(test, feature = "fuzz"))]

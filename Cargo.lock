@@ -4922,6 +4922,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "kio",
+ "libc",
  "loom",
  "moq-trace",
  "num_enum",

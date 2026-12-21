@@ -19,7 +19,8 @@ ignored = ["getrandom"]
 # Off by default and hidden from the docs; nothing depends on it but that harness.
 [features]
 fuzz = []
-# Object tracing with the transport forks used by moq-workspace.
+# Object tracing, and the fan-out pool's sends from its own threads, with the
+# transport forks used by moq-workspace.
 trace = ["moq-trace/lttng", "kio/trace"]
 
 [dependencies]
@@ -37,6 +38,12 @@ tracing = { workspace = true }
 web-async = { workspace = true }
 web-transport-trait = { workspace = true }
 
+# Model checks for the kio-backed model layer (tests/loom.rs). `cfg(loom)` is only
+# set by `just rs loom`, and the whole test file compiles away without it.
+# Pins the fan-out pool's threads to their cores.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 criterion = { workspace = true }
 serde_json = { workspace = true }
@@ -44,8 +51,6 @@ serde_json = { workspace = true }
 # wasm, so it must not leak into the normal dependency feature set.
 tokio = { workspace = true, features = ["macros", "io-util", "sync", "test-util", "time", "rt"] }
 
-# Model checks for the kio-backed model layer (tests/loom.rs). `cfg(loom)` is only
-# set by `just rs loom`, and the whole test file compiles away without it.
 [target.'cfg(loom)'.dev-dependencies]
 loom = { workspace = true }
 
