@@ -3527,9 +3527,10 @@ mod serve_tests {
 		);
 	}
 
-	/// At the live edge `run_group` parks its stream for the fan-out pool, which writes the
-	/// frames that complete while it waits; the publisher takes the stream back to close
-	/// it, and keeps it after a short write. The wire matches the publisher's own path.
+	/// Within a frame of the live edge `run_group` parks its stream for the fan-out pool,
+	/// which writes the frame it is behind on and those that complete while it waits; the
+	/// publisher takes the stream back to close it, and keeps it after a short write. The
+	/// wire matches the publisher's own path.
 	#[cfg(feature = "trace")]
 	#[tokio::test]
 	async fn run_group_fans_out_at_the_live_edge() {
@@ -3562,14 +3563,16 @@ mod serve_tests {
 				trace::Handle::disabled(),
 			);
 			let produce = async {
+				// Wait for the pool to send aa, which completed before the stream opened.
 				// Bounded, so a stream that never parks fails the test rather than spinning.
+				let sent = || log.now_writes.load(std::sync::atomic::Ordering::Relaxed) == 1;
 				for _ in 0..10_000 {
-					if group.has_parked() {
+					if group.has_parked() && sent() {
 						break;
 					}
 					tokio::task::yield_now().await;
 				}
-				assert!(group.has_parked(), "run_group parks at the live edge");
+				assert!(group.has_parked() && sent(), "the pool sends aa and keeps the stream");
 				*log.now_budget.lock().unwrap() = Some(budget);
 				group.write_frame(timestamp(), b"bbbb".as_slice()).unwrap();
 				group.write_frame(timestamp(), b"cc".as_slice()).unwrap();
@@ -3586,13 +3589,13 @@ mod serve_tests {
 		];
 		let (wire, now) = serve(usize::MAX).await;
 		assert!(wire.ends_with(&objects), "got {wire:x?}");
-		assert_eq!(now, 2, "the pool wrote bbbb and cc");
+		assert_eq!(now, 3, "the pool wrote aa, bbbb and cc");
 
-		// Three bytes reach the wire from the pool; the publisher sends the rest of bbbb
-		// and, no longer parking, cc.
+		// After aa, three bytes reach the wire from the pool; the publisher sends the rest
+		// of bbbb and, no longer parking, cc.
 		let (wire, now) = serve(3).await;
 		assert!(wire.ends_with(&objects), "got {wire:x?}");
-		assert_eq!(now, 1);
+		assert_eq!(now, 2);
 	}
 
 	/// An open group sheds its front once it outgrows the cache budget. A subscriber whose

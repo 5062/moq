@@ -3,8 +3,8 @@
 //! synchronous transport call per subscriber
 //! ([`write_chunks_now`](web_transport_trait::SendStream::write_chunks_now)).
 //!
-//! A publisher parks a group stream on its group once it has written every frame that
-//! has completed, and gets it back when a write comes up short or fails, the group ends,
+//! A publisher parks a group stream on its group once it is at most two completed
+//! frames behind (see `group::PARK_BEHIND`), and gets it back when a write comes up short or fails, the group ends,
 //! or the group is aborted. While parked, the stream belongs to one pool thread, picked by
 //! its connection, so its frames are written in order and its connection's packets leave
 //! from one transmit queue.
@@ -48,17 +48,22 @@ pub(crate) struct Table {
 }
 
 impl Table {
-	/// Park `sink` with whichever of `threads` threads serves its connection, or hand it
-	/// back if the group is closed.
-	pub(crate) fn park<T: Sink + 'static>(&mut self, sink: Box<T>, threads: usize) -> std::result::Result<(), Box<T>> {
+	/// Park `sink` with whichever of `threads` threads serves its connection, returning
+	/// that thread, or hand it back if the group is closed.
+	pub(crate) fn park<T: Sink + 'static>(
+		&mut self,
+		sink: Box<T>,
+		threads: usize,
+	) -> std::result::Result<usize, Box<T>> {
 		if self.closed {
 			return Err(sink);
 		}
 		if self.shares.len() < threads {
 			self.shares.resize_with(threads, Vec::new);
 		}
-		self.shares[(sink.connection() % threads as u64) as usize].push(sink);
-		Ok(())
+		let thread = (sink.connection() % threads as u64) as usize;
+		self.shares[thread].push(sink);
+		Ok(thread)
 	}
 
 	/// The threads that have streams parked here, as a bit each.
@@ -91,7 +96,7 @@ impl Table {
 }
 
 struct Pool {
-	threads: Vec<mpsc::Sender<kio::ProducerWeak<GroupState>>>,
+	threads: Vec<mpsc::Sender<kio::ConsumerWeak<GroupState>>>,
 }
 
 /// The number of pool threads, or `None` when the pool is off.
@@ -100,7 +105,7 @@ pub(crate) fn threads() -> Option<usize> {
 }
 
 /// Have the threads in `due` serve their streams parked on the group `state` is.
-pub(crate) fn notify(state: &kio::ProducerWeak<GroupState>, due: u64) {
+pub(crate) fn notify(state: &kio::ConsumerWeak<GroupState>, due: u64) {
 	let Some(pool) = pool() else { return };
 	for (thread, sender) in pool.threads.iter().enumerate() {
 		if due & 1 << thread != 0 {
@@ -127,7 +132,7 @@ fn pool() -> Option<&'static Pool> {
 		assert!((1..=64).contains(&cores.len()), "MOQ_FANOUT_CORES names 1 to 64 cores");
 		let threads = (cores.iter().enumerate())
 			.map(|(thread, &core)| {
-				let (sender, groups) = mpsc::channel::<kio::ProducerWeak<GroupState>>();
+				let (sender, groups) = mpsc::channel::<kio::ConsumerWeak<GroupState>>();
 				std::thread::Builder::new()
 					.name(format!("moq-fanout-{thread}"))
 					.spawn(move || {

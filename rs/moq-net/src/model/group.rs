@@ -350,6 +350,11 @@ impl Drop for Alive {
 	}
 }
 
+/// How many completed frames a stream may be behind and still park. A group's first
+/// frame is usually complete by the time its stream opens, and sending it from the pool
+/// keeps the group's start off the tokio workers; a longer catch-up stays with them.
+const PARK_BEHIND: usize = 2;
+
 /// Return parked streams to their publishers because the group ended with `err`.
 fn hand_back(parked: Vec<Box<dyn crate::fanout::Sink>>, err: Error) {
 	for sink in parked {
@@ -359,7 +364,7 @@ fn hand_back(parked: Vec<Box<dyn crate::fanout::Sink>>, err: Error) {
 
 /// Serve pool thread `thread`'s streams parked on the group `state` is: write each the
 /// completed frames it has not had, and hand back those the group is done with.
-pub(crate) fn serve_parked(state: &kio::ProducerWeak<GroupState>, thread: usize) {
+pub(crate) fn serve_parked(state: &kio::ConsumerWeak<GroupState>, thread: usize) {
 	loop {
 		// The frames the streams need, taken with the streams under one lock.
 		let (sinks, base, frames, seen) = {
@@ -694,7 +699,7 @@ impl Producer {
 	/// Have the fan-out threads in `due` write what completed to the streams parked here.
 	fn fanout_notify(&self, due: u64) {
 		if due != 0 {
-			crate::fanout::notify(&self.state.weak(), due);
+			crate::fanout::notify(&self.state.consume().weak(), due);
 		}
 	}
 
@@ -1054,19 +1059,28 @@ impl Consumer {
 		self.trace_frame(index, ready_ns, trace, context, setup, clone)
 	}
 
-	/// Park `sink`, positioned at this consumer's next frame, for the fan-out pool, if
-	/// every frame that has completed has been read and the group can still complete
+	/// Park `sink`, positioned at this consumer's next frame, for the fan-out pool, if it
+	/// is at most [`PARK_BEHIND`] completed frames behind and the group can still complete
 	/// more. Otherwise hand it straight back.
 	#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
 	pub(crate) fn park<T: crate::fanout::Sink + 'static>(&self, sink: Box<T>) -> std::result::Result<(), Box<T>> {
 		let state = self.state.read();
-		if state.fin.is_some() || state.abort.is_some() || sink.next() != state.offset + state.frames.len() {
+		let end = state.offset + state.frames.len();
+		if state.fin.is_some() || state.abort.is_some() || sink.next() < state.offset || sink.next() + PARK_BEHIND < end
+		{
 			return Err(sink);
 		}
 		let Some(threads) = crate::fanout::threads() else {
 			return Err(sink);
 		};
-		state.fanout.lock().unwrap().park(sink, threads)
+		let behind = sink.next() < end;
+		let thread = state.fanout.lock().unwrap().park(sink, threads)?;
+		drop(state);
+		// No commit is coming to send what the stream is behind on.
+		if behind {
+			crate::fanout::notify(&self.state.weak(), 1 << thread);
+		}
+		Ok(())
 	}
 
 	/// Count a frame a fan-out thread delivered from this consumer, as a read would.
@@ -1351,7 +1365,7 @@ mod test {
 		let mut producer = Info { sequence: 0 }.produce();
 		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
 		let written = park(&producer, 1, usize::MAX);
-		let weak = producer.state.weak();
+		let weak = producer.state.consume().weak();
 
 		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"b")).unwrap();
 		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"c")).unwrap();
@@ -1372,7 +1386,7 @@ mod test {
 	fn fan_out_hands_back_a_short_write() {
 		let mut producer = Info { sequence: 0 }.produce();
 		let written = park(&producer, 0, 1);
-		let weak = producer.state.weak();
+		let weak = producer.state.consume().weak();
 		for payload in [b"a", b"b", b"c"] {
 			producer
 				.write_frame(Timestamp::ZERO, Bytes::from_static(payload))
@@ -1418,7 +1432,7 @@ mod test {
 				.is_ok()
 		);
 		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
-		serve_parked(&producer.state.weak(), SHARE);
+		serve_parked(&producer.state.consume().weak(), SHARE);
 		let written = written.lock().unwrap();
 		assert!(written.frames.is_empty() && written.back.is_none());
 		assert_eq!(producer.state.read().fanout.lock().unwrap().due(), 0);
@@ -1426,9 +1440,13 @@ mod test {
 	}
 
 	#[test]
-	fn park_refuses_behind_the_live_edge_and_after_the_end() {
+	fn park_refuses_far_behind_the_live_edge_and_after_the_end() {
 		let mut producer = Info { sequence: 0 }.produce();
-		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		for payload in [b"a", b"b", b"c"] {
+			producer
+				.write_frame(Timestamp::ZERO, Bytes::from_static(payload))
+				.unwrap();
+		}
 		let consumer = producer.consume();
 		let sink = |next| {
 			Box::new(TestSink {
@@ -1438,9 +1456,34 @@ mod test {
 				written: Default::default(),
 			})
 		};
-		assert!(consumer.park(sink(0)).is_err(), "a completed frame is unread");
+		assert!(consumer.park(sink(0)).is_err(), "three completed frames are unread");
 		producer.finish().unwrap();
-		assert!(consumer.park(sink(1)).is_err(), "the group is finished");
+		assert!(consumer.park(sink(3)).is_err(), "the group is finished");
+	}
+
+	/// A stream parked behind the live edge is sent what it is missing without waiting
+	/// for the next commit, by the real pool.
+	#[test]
+	fn park_behind_wakes_the_pool() {
+		let mut producer = Info { sequence: 0 }.produce();
+		producer.write_frame(Timestamp::ZERO, Bytes::from_static(b"a")).unwrap();
+		let consumer = producer.consume();
+		let written = std::sync::Arc::<std::sync::Mutex<Written>>::default();
+		let sink = Box::new(TestSink {
+			next: 0,
+			room: usize::MAX,
+			cancelled: false,
+			written: std::sync::Arc::clone(&written),
+		});
+		assert!(consumer.park(sink).is_ok(), "one completed frame behind parks");
+		for _ in 0..1000 {
+			if !written.lock().unwrap().frames.is_empty() {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+		assert_eq!(written.lock().unwrap().frames, [Bytes::from_static(b"a")]);
+		producer.finish().unwrap();
 	}
 
 	/// [`FRAME_SLOTS`] is std's rounding, not ours, so measure it: a larger real value
