@@ -85,6 +85,25 @@ impl<S: web_transport_trait::SendStream, V> Writer<S, V> {
 		Ok(())
 	}
 
+	/// Write all of `chunks` to the stream, together if the transport can.
+	pub(crate) async fn write_chunks(&mut self, chunks: &mut [bytes::Bytes]) -> Result<(), Error> {
+		#[cfg(feature = "trace")]
+		{
+			let len = chunks.iter().map(bytes::Bytes::len).sum();
+			let stream = self.stream.as_mut().unwrap();
+			crate::trace::transport_call(stream.write_chunks(chunks))
+				.await
+				.map_err(Error::from_transport)?;
+			self.advance(len);
+		}
+		// Only the fork's transport trait writes chunks together.
+		#[cfg(not(feature = "trace"))]
+		for chunk in chunks.iter_mut().filter(|chunk| !chunk.is_empty()) {
+			self.write_chunk(std::mem::take(chunk)).await?;
+		}
+		Ok(())
+	}
+
 	/// Write as much of `chunks` as the stream takes without waiting and send it from the
 	/// calling thread, consuming `chunks` by the bytes written, or `None` when the transport
 	/// cannot (see [`web_transport_trait::SendStream::write_chunks_now`]).

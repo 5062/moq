@@ -37,6 +37,8 @@ pub struct Log {
 	closes: Arc<Mutex<Vec<(u32, String)>>>,
 	bi_opens: Arc<AtomicUsize>,
 	priorities: Arc<Mutex<Vec<u8>>>,
+	/// How many writes reached the transport.
+	pub calls: Arc<AtomicUsize>,
 	/// How many bytes `write_chunks_now` takes before it comes up short. `None`, the
 	/// default, is a transport that cannot send from the calling thread, so nothing parks
 	/// for the fan-out pool.
@@ -114,8 +116,15 @@ impl web_transport_trait::SendStream for SinkSend {
 				.wait(|open| if **open { Poll::Ready(()) } else { Poll::Pending })
 				.await;
 		}
+		self.log.calls.fetch_add(1, Ordering::Relaxed);
 		self.log.writes.lock().unwrap().extend_from_slice(buf);
 		Ok(buf.len())
+	}
+
+	#[cfg(feature = "trace")]
+	async fn write_chunks(&mut self, chunks: &mut [bytes::Bytes]) -> Result<(), Self::Error> {
+		self.write(&chunks.concat()).await?;
+		Ok(())
 	}
 
 	/// Takes what [`Log::now_budget`] allows, ignoring the gate.

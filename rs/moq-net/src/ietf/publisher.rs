@@ -284,26 +284,37 @@ where
 		}
 		Ok((parked, !short))
 	}
+}
 
-	/// The object header `run_group` writes before a frame's payload.
-	fn object_header(&self, frame: &frame::Frame) -> Result<bytes::Bytes, Error> {
-		use crate::coding::Encode;
-		let mut header = bytes::BytesMut::new();
-		let delta = if self.first_written { self.index } else { 0 };
-		delta.encode(&mut header, self.version)?;
-		if let Some(timescale) = self.timescale {
-			let mut ext = bytes::BytesMut::new();
-			ietf::encode_object_time(&mut ext, frame.timestamp, timescale, self.version)?;
-			(ext.len() as u64).encode(&mut header, self.version)?;
-			header.extend_from_slice(&ext);
-		}
-		(frame.payload.len() as u64).encode(&mut header, self.version)?;
-		if frame.payload.is_empty() {
-			// An empty object carries its status.
-			0u8.encode(&mut header, self.version)?;
-		}
-		Ok(header.freeze())
+/// Encode everything one object carries before its payload: the id delta, the presentation
+/// timestamp when the track declared a timescale, and the payload size.
+///
+/// The first object's delta is its absolute Object ID; every later one is the prior ID
+/// plus the delta plus one, so a contiguous group is a zero delta throughout.
+fn object_header(
+	delta: u64,
+	timestamp: Timestamp,
+	timescale: Option<Timescale>,
+	size: u64,
+	version: Version,
+) -> Result<bytes::Bytes, Error> {
+	use crate::coding::Encode;
+	let mut header = bytes::BytesMut::new();
+	delta.encode(&mut header, version)?;
+	// The timestamp's extension headers match the group header's Extensions flag:
+	// `run_group` keys both off this timescale.
+	if let Some(timescale) = timescale {
+		let mut ext = bytes::BytesMut::new();
+		ietf::encode_object_time(&mut ext, timestamp, timescale, version)?;
+		(ext.len() as u64).encode(&mut header, version)?;
+		header.extend_from_slice(&ext);
 	}
+	size.encode(&mut header, version)?;
+	if size == 0 {
+		// An empty object carries its status.
+		0u8.encode(&mut header, version)?;
+	}
+	Ok(header.freeze())
 }
 
 #[cfg(all(feature = "trace", not(target_family = "wasm")))]
@@ -337,7 +348,8 @@ where
 			|| (),
 		);
 		let phase = object.phase(trace::ObjectPhase::HeaderEncode);
-		let header = self.object_header(frame);
+		let delta = if self.first_written { index } else { 0 };
+		let header = object_header(delta, frame.timestamp, self.timescale, size, self.version);
 		phase.finish(match header {
 			Ok(_) => trace::ObjectOutcome::Success,
 			Err(_) => trace::ObjectOutcome::Failed,
@@ -1433,35 +1445,22 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 							|| buf.filled()[i].clone(),
 						);
 						let delta = if std::mem::take(first_written) { *index } else { 0 };
+						let header = object
+							.measure(trace::ObjectPhase::HeaderEncode, async {
+								object_header(delta, frame.timestamp, timescale, size, version)
+							})
+							.await
+							.finish_on_error(&mut object)?;
+						// One write takes the transport's lock and wakes its driver once.
 						object
 							.measure_waiting(
-								trace::ObjectPhase::HeaderEncode,
+								trace::ObjectPhase::PayloadWrite,
 								trace::ObjectPhase::WriteBlocked,
-								async {
-									Self::write_object_header(stream, delta, frame.timestamp, timescale, version)
-										.await?;
-									stream.encode(&(frame.payload.len() as u64)).await?;
-									if frame.payload.is_empty() {
-										// Have to write the object status too.
-										stream.encode(&0u8).await?;
-									}
-									Ok::<_, Error>(())
-								},
+								stream.write_chunks(&mut [header, frame.payload]),
 							)
 							.await
 							.finish_on_error(&mut object)?;
 						object.set_stream_offset_end(stream.offset());
-						if !frame.payload.is_empty() {
-							object
-								.measure_waiting(
-									trace::ObjectPhase::PayloadWrite,
-									trace::ObjectPhase::WriteBlocked,
-									stream.write_chunk(frame.payload),
-								)
-								.await
-								.finish_on_error(&mut object)?;
-							object.set_stream_offset_end(stream.offset());
-						}
 						object.finish(trace::ObjectOutcome::Success);
 						*index += 1;
 						// The fill stamped the group once. A flow-controlled peer can
@@ -1473,47 +1472,51 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 				Step::Partial(mut frame, mut object) => {
 					let delta = if std::mem::take(first_written) { *index } else { 0 };
 					*index += 1;
+					let header = object
+						.measure(trace::ObjectPhase::HeaderEncode, async {
+							object_header(delta, frame.timestamp, timescale, frame.size, version)
+						})
+						.await
+						.finish_on_error(&mut object)?;
+					// The header goes out with whatever payload is already here, in one write.
+					let ready = match frame.poll_read_chunk(&kio::Waiter::noop()) {
+						Poll::Ready(chunk) => chunk.finish_on_error(&mut object)?.unwrap_or_default(),
+						Poll::Pending => bytes::Bytes::new(),
+					};
+					let mut sent = ready.len() as u64;
 					object
 						.measure_waiting(
-							trace::ObjectPhase::HeaderEncode,
+							trace::ObjectPhase::PayloadWrite,
 							trace::ObjectPhase::WriteBlocked,
-							async {
-								Self::write_object_header(stream, delta, frame.timestamp, timescale, version).await?;
-								stream.encode(&frame.size).await?;
-								if frame.size == 0 {
-									stream.encode(&0u8).await?;
-								}
-								Ok::<_, Error>(())
-							},
+							stream.write_chunks(&mut [header, ready]),
 						)
 						.await
 						.finish_on_error(&mut object)?;
 					object.set_stream_offset_end(stream.offset());
 
-					if frame.size > 0 {
-						loop {
-							let chunk = {
-								let mut closed = std::pin::pin!(stream.closed());
-								kio::wait(|waiter| {
-									if waiter.poll_future(closed.as_mut()).is_ready() {
-										return Poll::Ready(Err(Error::Cancel));
-									}
-									frame.poll_read_chunk(waiter)
-								})
-								.await
-								.finish_on_error(&mut object)?
-							};
-							let Some(chunk) = chunk else { break };
-							object
-								.measure_waiting(
-									trace::ObjectPhase::PayloadWrite,
-									trace::ObjectPhase::WriteBlocked,
-									stream.write_chunk(chunk),
-								)
-								.await
-								.finish_on_error(&mut object)?;
-							object.set_stream_offset_end(stream.offset());
-						}
+					while sent < frame.size {
+						let chunk = {
+							let mut closed = std::pin::pin!(stream.closed());
+							kio::wait(|waiter| {
+								if let Poll::Ready(chunk) = frame.poll_read_chunk(waiter) {
+									return Poll::Ready(chunk);
+								}
+								waiter.poll_future(closed.as_mut()).map(|_| Err(Error::Cancel))
+							})
+							.await
+							.finish_on_error(&mut object)?
+						};
+						let Some(chunk) = chunk else { break };
+						sent += chunk.len() as u64;
+						object
+							.measure_waiting(
+								trace::ObjectPhase::PayloadWrite,
+								trace::ObjectPhase::WriteBlocked,
+								stream.write_chunk(chunk),
+							)
+							.await
+							.finish_on_error(&mut object)?;
+						object.set_stream_offset_end(stream.offset());
 					}
 					object.finish(trace::ObjectOutcome::Success);
 				}
@@ -1529,32 +1532,6 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 		stream.close().await?;
 
 		tracing::debug!(sequence = %msg.group_id, "finished group");
-
-		Ok(())
-	}
-
-	/// Write one object's header: the id delta and, when the track declared a timescale,
-	/// the presentation timestamp.
-	///
-	/// The first object's delta is its absolute Object ID; every later one is the prior
-	/// ID plus the delta plus one, so a contiguous group is a zero delta throughout.
-	async fn write_object_header(
-		stream: &mut Writer<S::SendStream, Version>,
-		delta: u64,
-		timestamp: Timestamp,
-		timescale: Option<Timescale>,
-		version: Version,
-	) -> Result<(), Error> {
-		stream.encode(&delta).await?;
-
-		// Per-object extension headers carry the frame's presentation timestamp, matching
-		// the group header's Extensions flag: `run_group` keys both off this timescale.
-		if let Some(timescale) = timescale {
-			let mut ext = bytes::BytesMut::new();
-			ietf::encode_object_time(&mut ext, timestamp, timescale, version)?;
-			stream.encode(&(ext.len() as u64)).await?;
-			stream.write_chunk(ext.freeze()).await?;
-		}
 
 		Ok(())
 	}
@@ -2763,6 +2740,48 @@ mod group_priority_test {
 
 		assert!(!batched.is_empty(), "the group produced no bytes");
 		assert_eq!(batched, streamed, "batched and streamed writes must encode the same");
+	}
+
+	/// Each write takes the connection's lock and wakes its driver, so an object's header
+	/// and payload must reach the transport together.
+	#[cfg(feature = "trace")]
+	#[tokio::test]
+	async fn an_object_is_one_write() {
+		const FRAMES: usize = 12;
+
+		let log = crate::lite::test_transport::Log::default();
+		let session = SinkSession::new(log.clone());
+		let mut track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "test", None);
+		let mut group = track.create_group(group::Info { sequence: 0 }).unwrap();
+		for i in 0..FRAMES {
+			let timestamp = crate::Timestamp::from_millis(i as u64 * 10).unwrap();
+			group.write_frame(timestamp, b"hello".as_slice()).unwrap();
+		}
+		let consumer = group.consume();
+		group.finish().unwrap();
+
+		let msg = ietf::GroupHeader {
+			track_alias: 0,
+			group_id: 0,
+			sub_group_id: 0,
+			publisher_priority: 0,
+			flags: Default::default(),
+		};
+		Publisher::<SinkSession>::run_group(
+			session,
+			msg,
+			0,
+			consumer,
+			Some(Timescale::default()),
+			Version::Draft16,
+			GroupSlice::default(),
+			trace::Handle::disabled(),
+		)
+		.await
+		.unwrap();
+
+		// The group's header, then every object.
+		assert_eq!(log.calls.load(std::sync::atomic::Ordering::Relaxed), 1 + FRAMES);
 	}
 
 	/// A frame still being written must reach the wire as it fills rather than waiting

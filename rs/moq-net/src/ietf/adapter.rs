@@ -418,6 +418,14 @@ impl<S: web_transport_trait::Session> web_transport_trait::SendStream for Adapte
 	// A virtual stream rides the control stream's writer task, so only a real one can
 	// send from the calling thread.
 	#[cfg(feature = "trace")]
+	async fn write_chunks(&mut self, chunks: &mut [Bytes]) -> Result<(), Self::Error> {
+		match self {
+			Self::Real(s) => s.write_chunks(chunks).await.map_err(|_| crate::Error::Closed),
+			Self::Virtual(s) => s.write_chunks(chunks).await,
+		}
+	}
+
+	#[cfg(feature = "trace")]
 	fn write_chunks_now(&mut self, chunks: &mut [Bytes]) -> Option<Result<usize, Self::Error>> {
 		match self {
 			Self::Real(s) => Some(s.write_chunks_now(chunks)?.map_err(|_| crate::Error::Closed)),
