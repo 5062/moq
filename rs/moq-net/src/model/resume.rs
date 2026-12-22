@@ -1059,6 +1059,16 @@ impl Subscriber {
 		Poll::Pending
 	}
 
+	/// See [`track::Subscriber::next_after`]. Only the open-ended segment has a next group
+	/// that is sure to be this subscriber's.
+	pub(crate) fn next_after(&self, sequence: u64) -> Option<track::NextGroup> {
+		let segment = self.segments.last().filter(|segment| segment.end.is_none())?;
+		match &segment.sub {
+			SubState::Active(sub) if self.end_sequence.is_none() => sub.next_after(sequence),
+			_ => None,
+		}
+	}
+
 	/// Receive the next group in arrival order across the segments.
 	#[cfg(test)]
 	pub async fn recv_group(&mut self) -> Result<Option<group::Consumer>> {

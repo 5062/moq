@@ -220,6 +220,10 @@ pub(crate) struct TrackState {
 	// The reverse fetch queue (see [`FetchState`]), same reasoning: cache-miss
 	// `fetch_group` calls enqueue here and a `Dynamic` drains.
 	fetch: kio::Shared<FetchState>,
+
+	// Publishers parked for the next group past the live edge, replaced once a group
+	// takes them.
+	next: Arc<crate::fanout::Next>,
 }
 
 /// A cached group plus its bookkeeping in the track's `lookup` map.
@@ -645,6 +649,10 @@ impl TrackState {
 				prev.group.cache_demote();
 				self.evict.push_back((latest, prev.stamp));
 			}
+			if visible && self.latest_group != Some(sequence) && !self.next.is_empty() {
+				let next = std::mem::take(&mut self.next);
+				group.adopt(&next);
+			}
 			self.latest_group = Some(sequence);
 		} else {
 			group.cache_demote();
@@ -929,6 +937,12 @@ impl Producer {
 	/// The parent broadcast this track belongs to.
 	pub fn broadcast(&self) -> &broadcast::Info {
 		&self.broadcast
+	}
+
+	/// Whether a publisher is parked for the next group.
+	#[cfg(all(test, feature = "trace"))]
+	pub(crate) fn has_next_parked(&self) -> bool {
+		!self.state.read().next.is_empty()
 	}
 
 	/// Create a new group with the given sequence number.
@@ -2636,12 +2650,67 @@ impl Subscriber {
 		Ok(())
 	}
 
+	/// Where to park for the group after `sequence`, if that is the track's newest group and
+	/// this subscriber reads on past it.
+	#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
+	pub(crate) fn next_after(&self, sequence: u64) -> Option<NextGroup> {
+		let next = match &self.inner {
+			SubscriberKind::Plain(plain) => {
+				let state = plain.state.read();
+				(plain.end_sequence.is_none() && state.latest_group == Some(sequence)).then(|| state.next.clone())
+			}
+			SubscriberKind::Spliced(spliced) => spliced.next_after(sequence).map(|next| next.next),
+		}?;
+		Some(NextGroup {
+			next,
+			meter: self.stats.meter(),
+		})
+	}
+
 	/// Return the latest sequence number in the track.
 	pub fn latest(&self) -> Option<u64> {
 		match &self.inner {
 			SubscriberKind::Plain(plain) => plain.state.read().max_sequence,
 			SubscriberKind::Spliced(spliced) => spliced.latest(),
 		}
+	}
+}
+
+/// A subscriber's place at the live edge, to park on for the group to come.
+#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) struct NextGroup {
+	next: Arc<crate::fanout::Next>,
+	// The subscriber's egress meter; it counts the group itself when it receives it.
+	meter: stats::Meter,
+}
+
+#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(dead_code))]
+impl NextGroup {
+	/// Park `sink`, or hand it back (see [`Next::park`](crate::fanout::Next::park)).
+	pub(crate) fn park<T: crate::fanout::Sink + 'static>(&self, sink: Box<T>) -> std::result::Result<(), Box<T>> {
+		self.next.park(sink)
+	}
+
+	/// Drop the parked sinks whose publishers gave up.
+	pub(crate) fn prune(&self) {
+		self.next.prune();
+	}
+
+	/// The group that took the parked sinks, once it was created.
+	pub(crate) fn group(&self) -> Option<group::Consumer> {
+		let group = self.next.group()?.clone();
+		Some(group.with_counted_meter(self.meter.clone()))
+	}
+
+	/// Whether `group` took the parked sinks.
+	pub(crate) fn is(&self, group: &group::Consumer) -> bool {
+		self.next.group().is_some_and(|next| next.is_clone(group))
+	}
+
+	/// Whether `other` is the same place.
+	pub(crate) fn is_clone(&self, other: &Self) -> bool {
+		Arc::ptr_eq(&self.next, &other.next)
 	}
 }
 
@@ -2887,6 +2956,61 @@ mod test {
 			.expect("datagram would have blocked")
 			.expect("would have errored")
 			.expect("track was closed")
+	}
+
+	/// Only a subscriber that has the newest group and reads on without a cap may park for
+	/// the next, and only a newer published group takes what is parked.
+	#[test]
+	fn next_group_is_the_one_past_the_live_edge() {
+		let mut producer = track_producer("test", None);
+		let mut subscriber = producer.subscribe(None);
+		let create = |producer: &mut Producer, sequence| {
+			let mut group = producer.create_group(group::Info { sequence }).unwrap();
+			group.finish().unwrap();
+			group.consume()
+		};
+		assert!(subscriber.next_after(0).is_none(), "no group yet");
+		create(&mut producer, 5);
+		assert!(subscriber.next_after(4).is_none(), "not the newest group");
+		let next = subscriber.next_after(5).unwrap();
+
+		subscriber.end_at(9);
+		assert!(
+			subscriber.next_after(5).is_none(),
+			"the cap may leave the next group out"
+		);
+		subscriber.end_at(None);
+
+		struct Parked;
+		impl crate::fanout::Sink for Parked {
+			fn connection(&self) -> u64 {
+				0
+			}
+			fn next(&self) -> usize {
+				0
+			}
+			fn cancelled(&self) -> bool {
+				false
+			}
+			fn write(&mut self, _frame: &frame::Frame, _ready_ns: Option<u64>) -> Result<bool> {
+				unreachable!("the groups are empty")
+			}
+			fn hand_back(self: Box<Self>, _result: Result<()>) {}
+		}
+		assert!(next.park(Box::new(Parked)).is_ok());
+
+		let late = create(&mut producer, 3);
+		assert!(
+			!next.is(&late) && next.group().is_none(),
+			"a late group is not the next one"
+		);
+		assert!(next.is_clone(&subscriber.next_after(5).unwrap()));
+
+		let newer = create(&mut producer, 7);
+		assert!(next.is(&newer), "a gap in the sequence does not matter");
+		assert!(next.park(Box::new(Parked)).is_err(), "the group was already created");
+		assert!(!next.is_clone(&subscriber.next_after(7).unwrap()));
+		producer.finish().unwrap();
 	}
 
 	#[tokio::test]

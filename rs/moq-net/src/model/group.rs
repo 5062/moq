@@ -787,6 +787,12 @@ impl Producer {
 		self.state.read().charge.refresh();
 	}
 
+	/// Take over the streams parked for this group before it was created.
+	pub(crate) fn adopt(&self, next: &crate::fanout::Next) {
+		let table = next.claim(self.consume());
+		*self.state.read().fanout.lock().unwrap() = table;
+	}
+
 	/// Create a new consumer for the group.
 	pub fn consume(&self) -> Consumer {
 		Consumer {
@@ -914,10 +920,20 @@ impl Consumer {
 
 	/// Attach an egress payload meter, counting this as one delivered group.
 	/// Called by a tagged track when it hands the consumer to a subscriber or fetch.
-	pub(crate) fn with_meter(mut self, meter: stats::Meter) -> Self {
+	pub(crate) fn with_meter(self, meter: stats::Meter) -> Self {
 		meter.group();
+		self.with_counted_meter(meter)
+	}
+
+	/// Attach the meter of a group that is counted elsewhere.
+	pub(crate) fn with_counted_meter(mut self, meter: stats::Meter) -> Self {
 		self.stats = meter;
 		self
+	}
+
+	/// Whether `other` reads the same group.
+	pub(crate) fn is_clone(&self, other: &Self) -> bool {
+		self.state.same_channel(&other.state)
 	}
 
 	/// Whether the group has been aborted (including pool eviction); the abort

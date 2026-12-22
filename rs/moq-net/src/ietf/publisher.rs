@@ -96,16 +96,152 @@ struct Parked<S: web_transport_trait::Session> {
 	/// What a short write left of the last frame, with its trace, for `run_group` to send.
 	#[cfg(all(feature = "trace", not(target_family = "wasm")))]
 	rest: Option<(Vec<bytes::Bytes>, trace::ObjectTrace)>,
+	/// The group header, on a stream the pool opened and has not written to yet.
+	#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+	header: Option<bytes::Bytes>,
 	/// Where the pool hands the stream back; dead once `run_group` gave the stream up.
 	#[cfg(all(feature = "trace", not(target_family = "wasm")))]
 	back: kio::Weak<Option<Returned<S>>>,
 }
 
-/// A stream the fan-out pool handed back, with the error that ended its fan-out if any.
+/// What the fan-out pool handed back.
 #[cfg(all(feature = "trace", not(target_family = "wasm")))]
-struct Returned<S: web_transport_trait::Session> {
-	parked: Box<Parked<S>>,
-	result: Result<(), Error>,
+enum Returned<S: web_transport_trait::Session> {
+	/// A stream, with the error that ended its fan-out if any.
+	Stream(Box<Parked<S>>, Result<(), Error>),
+	/// An [`Upcoming`] group whose stream the pool did not open.
+	Unopened,
+}
+
+/// The group after the live edge, parked before it exists so that the fan-out pool opens
+/// its stream as its first frame completes. The stream is not opened any earlier: a peer
+/// reads each new stream's type before it accepts the next stream, so an idle one would
+/// hold up every other.
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+struct Upcoming<S: web_transport_trait::Session> {
+	session: S,
+	connection: u64,
+	next: track::NextGroup,
+	/// The group's header but for its id.
+	msg: ietf::GroupHeader,
+	priority: u8,
+	timescale: Option<Timescale>,
+	version: Version,
+	trace: trace::Handle,
+	/// The group's stream, once open.
+	parked: Option<Box<Parked<S>>>,
+	back: kio::Weak<Option<Returned<S>>>,
+}
+
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+impl<S: web_transport_trait::Session> Upcoming<S> {
+	/// Open the group's stream, or `None` if the transport would have to wait.
+	fn open(&self) -> Result<Option<Box<Parked<S>>>, Error> {
+		use crate::coding::Encode;
+		let group = self.next.group().expect("only a group's own frames are written to it");
+		let mut msg = self.msg.clone();
+		msg.group_id = group.sequence;
+		let mut header = bytes::BytesMut::new();
+		msg.encode(&mut header, self.version)?;
+
+		let mut setup = trace::StreamSetup::default();
+		let open = setup.measure(&self.trace, trace::transport_call(self.session.open_uni()));
+		let Some(stream) = open.now_or_never() else {
+			return Ok(None);
+		};
+		let mut stream = Writer::new(stream.map_err(Error::from_transport)?, self.version);
+		stream.set_priority(self.priority);
+		Ok(Some(Box::new(Parked {
+			stream,
+			group,
+			msg,
+			index: 0,
+			first_written: true,
+			timescale: self.timescale,
+			version: self.version,
+			trace: self.trace.clone(),
+			setup: Some(setup),
+			connection: self.connection,
+			rest: None,
+			header: Some(header.freeze()),
+			back: self.back.clone(),
+		})))
+	}
+}
+
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+impl<S: web_transport_trait::Session> crate::fanout::Sink for Upcoming<S>
+where
+	S::SendStream: 'static,
+{
+	fn connection(&self) -> u64 {
+		self.connection
+	}
+
+	fn next(&self) -> usize {
+		self.parked.as_ref().map_or(0, |parked| parked.next())
+	}
+
+	fn cancelled(&self) -> bool {
+		self.back.upgrade().is_none()
+	}
+
+	fn write(&mut self, frame: &frame::Frame, ready_ns: Option<u64>) -> Result<bool, Error> {
+		if self.parked.is_none() {
+			self.parked = self.open()?;
+			let sends_now = |parked: &mut Box<Parked<S>>| parked.stream.write_chunks_now(&mut []).is_some();
+			if !self.parked.as_mut().is_some_and(sends_now) {
+				return Ok(false);
+			}
+		}
+		self.parked.as_mut().expect("opened above").write(frame, ready_ns)
+	}
+
+	fn hand_back(self: Box<Self>, result: Result<(), Error>) {
+		match self.parked {
+			Some(parked) => parked.hand_back(result),
+			// The publisher opens the stream and finds out for itself how the group ended.
+			None => Returned::Unopened.send(&self.back),
+		}
+	}
+}
+
+/// A publisher's hold on its [`Upcoming`] group. Dropping it gives the group up.
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+struct Reserved<S: web_transport_trait::Session> {
+	next: track::NextGroup,
+	back: Option<kio::Producer<Option<Returned<S>>>>,
+}
+
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+impl<S: web_transport_trait::Session> Drop for Reserved<S> {
+	fn drop(&mut self) {
+		if self.back.take().is_some() {
+			self.next.prune();
+		}
+	}
+}
+
+#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+impl<S: web_transport_trait::Session> Returned<S> {
+	/// Hand this back to the publisher waiting on `back`. If it gave up and is gone,
+	/// dropping the stream resets it.
+	fn send(self, back: &kio::Weak<Option<Returned<S>>>) {
+		if let Some(back) = back.upgrade()
+			&& let Ok(mut slot) = back.write()
+		{
+			*slot = Some(self);
+		}
+	}
+
+	/// Wait for what the pool hands back.
+	async fn recv(back: kio::Producer<Option<Returned<S>>>) -> Self {
+		back.wait(|slot| if slot.is_some() { Poll::Ready(()) } else { Poll::Pending })
+			.await
+			.expect("this task holds the producer")
+			.take()
+			.expect("checked above")
+	}
 }
 
 #[cfg(all(feature = "trace", not(target_family = "wasm")))]
@@ -124,12 +260,16 @@ where
 			return Ok((this, true));
 		}
 		drop(group);
-		let Returned { mut parked, result } = back
-			.wait(|slot| if slot.is_some() { Poll::Ready(()) } else { Poll::Pending })
-			.await
-			.expect("this task holds the producer")
-			.take()
-			.expect("checked above");
+		match Returned::recv(back).await {
+			Returned::Stream(parked, result) => parked.resume(result).await,
+			Returned::Unopened => unreachable!("the stream was open when it parked"),
+		}
+	}
+
+	/// Take the stream back from the pool, finishing what it left unsent. Returns what
+	/// [`Self::fan_out`] does.
+	async fn resume(self: Box<Self>, result: Result<(), Error>) -> Result<(Box<Self>, bool), Error> {
+		let mut parked = self;
 		let short = parked.rest.is_some();
 		if let Some((chunks, mut object)) = parked.rest.take() {
 			for chunk in chunks {
@@ -139,6 +279,9 @@ where
 			object.finish(trace::ObjectOutcome::Success);
 		}
 		result?;
+		if let Some(header) = parked.header.take() {
+			parked.stream.write_chunk(header).await?;
+		}
 		Ok((parked, !short))
 	}
 
@@ -199,7 +342,8 @@ where
 			Ok(_) => trace::ObjectOutcome::Success,
 			Err(_) => trace::ObjectOutcome::Failed,
 		});
-		let mut chunks = [header.finish_on_error(&mut object)?, frame.payload.clone()];
+		let start = self.header.take().unwrap_or_default();
+		let mut chunks = [start, header.finish_on_error(&mut object)?, frame.payload.clone()];
 		let len = chunks.iter().map(bytes::Bytes::len).sum::<usize>();
 		let phase = object.phase(trace::ObjectPhase::PayloadWrite);
 		// `run_group` parks only on a transport that sends from the calling thread.
@@ -223,12 +367,8 @@ where
 	}
 
 	fn hand_back(self: Box<Self>, result: Result<(), Error>) {
-		// A publisher that gave the stream up is gone; dropping the stream resets it.
-		if let Some(back) = self.back.upgrade()
-			&& let Ok(mut slot) = back.write()
-		{
-			*slot = Some(Returned { parked: self, result });
-		}
+		let back = self.back.clone();
+		Returned::Stream(self, result).send(&back);
 	}
 }
 
@@ -1019,13 +1159,32 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 
 		let mut tasks = FuturesUnordered::new();
 
+		// The group to come, parked for the fan-out pool, and the last group received,
+		// which it follows. A limited range may leave the next group out.
+		#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+		let mut reserved: Option<Reserved<S>> = None;
+		#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+		let mut last = None;
+		#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+		let reserves = range.end.is_none() && crate::fanout::threads().is_some();
+
 		loop {
 			// Await the next group while driving the in-flight group futures.
 			let group = {
 				kio::wait(|waiter| {
 					let mut cx = std::task::Context::from_waker(waiter.waker());
 					while let std::task::Poll::Ready(Some(())) = tasks.poll_next_unpin(&mut cx) {}
-					track.poll_recv_group(waiter)
+					let group = track.poll_recv_group(waiter);
+					// Checked on every wake, because a source taking over moves the live edge
+					// to another track.
+					#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+					if group.is_pending()
+						&& reserves && let Some(next) = last.and_then(|last| track.next_after(last))
+						&& !reserved.as_ref().is_some_and(|reserved| reserved.next.is_clone(&next))
+					{
+						reserved = self.reserve(&track, next, request_id, timescale);
+					}
+					group
 				})
 				.await
 			};
@@ -1038,6 +1197,10 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 
 			let sequence = group.sequence;
 			tracing::debug!(subscribe = %request_id, track = %track.name(), sequence, "serving group");
+			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+			{
+				last = last.max(Some(sequence));
+			}
 
 			// Trim the boundary groups to the filter's object bounds, so nothing outside
 			// the requested range is sent. Interior groups are served whole.
@@ -1068,20 +1231,60 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 
 			let priority = track.subscription().priority;
 			let trace = self.trace.clone();
-			tasks.push(
-				Self::run_group(
-					self.session.clone(),
-					msg,
-					priority,
-					group,
-					timescale,
-					self.version,
-					slice,
-					trace,
-				)
-				.map(|_| ()),
-			);
+			let session = self.session.clone();
+			let version = self.version;
+			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+			let back = reserved
+				.take_if(|reserved| reserved.next.is(&group))
+				.and_then(|mut reserved| reserved.back.take());
+			let serve = async move {
+				#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+				if let Some(back) = back
+					&& let Returned::Stream(parked, result) = Returned::recv(back).await
+				{
+					let (parked, fan_out) = parked.resume(result).await?;
+					return Self::serve_group(parked, slice, fan_out).await;
+				}
+				Self::run_group(session, msg, priority, group, timescale, version, slice, trace).await
+			};
+			tasks.push(serve.map(|_| ()));
 		}
+	}
+
+	/// Park for the group to come, or `None` if it was just created.
+	#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+	fn reserve(
+		&self,
+		track: &track::Subscriber,
+		next: track::NextGroup,
+		request_id: RequestId,
+		timescale: Option<Timescale>,
+	) -> Option<Reserved<S>> {
+		let back = kio::Producer::new(None);
+		let upcoming = Upcoming {
+			session: self.session.clone(),
+			connection: self.session.connection_id().map_or(0, |id| id.into_inner()),
+			next: next.clone(),
+			msg: ietf::GroupHeader {
+				track_alias: request_id.0,
+				group_id: 0,
+				sub_group_id: 0,
+				publisher_priority: 0,
+				flags: ietf::GroupFlags {
+					first_object: true,
+					has_extensions: timescale.is_some(),
+					..Default::default()
+				},
+			},
+			priority: track.subscription().priority,
+			timescale,
+			version: self.version,
+			trace: self.trace.clone(),
+			parked: None,
+			back: back.downgrade(),
+		};
+		next.park(Box::new(upcoming)).ok()?;
+		Some(Reserved { next, back: Some(back) })
 	}
 
 	/// Serve one group on its own uni stream.
@@ -1125,8 +1328,7 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 		group.skip_to(slice.skip);
 		// Kept together so that at the live edge the stream can be parked with its group
 		// for the fan-out pool, and come back.
-		#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(unused_mut))]
-		let mut parked = Box::new(Parked::<S> {
+		let parked = Box::new(Parked::<S> {
 			stream,
 			group,
 			msg,
@@ -1141,12 +1343,27 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
 			rest: None,
 			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
+			header: None,
+			#[cfg(all(feature = "trace", not(target_family = "wasm")))]
 			back: kio::Weak::new(),
 		});
+		Self::serve_group(parked, slice, true).await
+	}
+
+	/// Serve the rest of a group on its open stream. `fan_out` allows the fan-out pool to.
+	async fn serve_group(
+		#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(unused_mut))] mut parked: Box<
+			Parked<S>,
+		>,
+		slice: GroupSlice,
+		#[cfg_attr(not(all(feature = "trace", not(target_family = "wasm"))), allow(unused_variables))] fan_out: bool,
+	) -> Result<(), Error> {
+		let (timescale, version) = (parked.timescale, parked.version);
 		// The pool serves a group to its end, so only an open-ended slice parks, and only on
 		// a transport that can send from the pool's threads.
 		#[cfg(all(feature = "trace", not(target_family = "wasm")))]
-		let mut fan_out = slice.until.is_none()
+		let mut fan_out = fan_out
+			&& slice.until.is_none()
 			&& crate::fanout::threads().is_some()
 			&& parked.stream.write_chunks_now(&mut []).is_some();
 
@@ -3596,6 +3813,128 @@ mod serve_tests {
 		let (wire, now) = serve(3).await;
 		assert!(wire.ends_with(&objects), "got {wire:x?}");
 		assert_eq!(now, 2);
+	}
+
+	/// Drive `serving` until it waits at the live edge.
+	#[cfg(feature = "trace")]
+	async fn wait_at_the_live_edge(
+		h: &mut Serve,
+		serving: &mut (impl std::future::Future<Output = Result<(), Error>> + Unpin),
+	) {
+		for _ in 0..200 {
+			assert!(futures::poll!(&mut *serving).is_pending());
+			// The origin attaches the broadcast from a task of its own.
+			tokio::task::yield_now().await;
+		}
+		assert!(h.track.has_next_parked(), "the publisher parks for the group to come");
+	}
+
+	/// The pool opens the next group's stream and sends its first frame by itself: the
+	/// publisher is not polled from the group's creation until the frame is on the wire.
+	#[cfg(feature = "trace")]
+	#[tokio::test]
+	async fn the_pool_starts_the_next_group() {
+		let mut h = serve(Version::Draft20);
+		*h.log.now_budget.lock().unwrap() = Some(usize::MAX);
+		let mut first = h.track.append_group().unwrap();
+		first.write_frame(timestamp(), b"first".as_slice()).unwrap();
+		first.finish().unwrap();
+		h.publisher.origin.announced_broadcast("room").await.unwrap();
+		let stream = Stream::open(&h.session, h.publisher.version).await.unwrap();
+		let publisher = h.publisher.clone();
+		let msg = subscribe(Filter::Unfiltered, None);
+		let mut serving = Box::pin(publisher.run_subscribe_stream(stream, msg));
+		wait_at_the_live_edge(&mut h, &mut serving).await;
+
+		let mark = h.log.writes.lock().unwrap().len();
+		let sent = |h: &Serve| h.log.writes.lock().unwrap()[mark..].to_vec();
+		let mut group = h.track.append_group().unwrap();
+		assert!(!h.track.has_next_parked(), "the group took what was parked");
+		group.write_frame(timestamp(), b"second".as_slice()).unwrap();
+		// Bounded, so a pool that never sends fails the test rather than hanging it.
+		for _ in 0..1000 {
+			if sent(&h).ends_with(b"second") {
+				break;
+			}
+			std::thread::sleep(std::time::Duration::from_millis(1));
+		}
+		let by_pool = sent(&h);
+		assert!(by_pool.ends_with(b"second"), "got {by_pool:x?}");
+
+		// The publisher takes over what the pool started, without a second stream.
+		group.write_frame(timestamp(), b"third".as_slice()).unwrap();
+		group.finish().unwrap();
+		wait_at_the_live_edge(&mut h, &mut serving).await;
+		h.track.finish().unwrap();
+		serving.await.unwrap();
+		let wire = sent(&h);
+		assert!(wire.starts_with(&by_pool), "got {wire:x?}");
+		assert_eq!(occurrences(&h.log, b"second"), 1);
+		assert_eq!(occurrences(&h.log, b"third"), 1);
+		assert!(h.log.resets.lock().unwrap().is_empty());
+
+		// The same bytes as the publisher's own path writes.
+		let mut plain = serve(Version::Draft20);
+		let mut group = plain.track.create_group(group::Info { sequence: 1 }).unwrap();
+		group.write_frame(timestamp(), b"second".as_slice()).unwrap();
+		group.write_frame(timestamp(), b"third".as_slice()).unwrap();
+		group.finish().unwrap();
+		run_live(&mut plain, subscribe(Filter::Unfiltered, None)).await;
+		let expected = plain.log.writes.lock().unwrap().clone();
+		assert!(expected.ends_with(&wire), "got {wire:x?}, expected {expected:x?}");
+	}
+
+	/// A group the pool cannot start is served by the publisher: one that ends without a
+	/// frame, and any on a transport that cannot send from the pool's threads.
+	#[cfg(feature = "trace")]
+	#[tokio::test]
+	async fn the_publisher_starts_what_the_pool_cannot() {
+		for (budget, frame) in [(Some(usize::MAX), None), (None, Some(b"second".as_slice()))] {
+			let mut h = serve(Version::Draft20);
+			*h.log.now_budget.lock().unwrap() = budget;
+			let mut first = h.track.append_group().unwrap();
+			first.write_frame(timestamp(), b"first".as_slice()).unwrap();
+			first.finish().unwrap();
+			h.publisher.origin.announced_broadcast("room").await.unwrap();
+			let stream = Stream::open(&h.session, h.publisher.version).await.unwrap();
+			let publisher = h.publisher.clone();
+			let msg = subscribe(Filter::Unfiltered, None);
+			let mut serving = Box::pin(publisher.run_subscribe_stream(stream, msg));
+			wait_at_the_live_edge(&mut h, &mut serving).await;
+
+			let streams = h.log.priorities().len();
+			let mark = h.log.writes.lock().unwrap().len();
+			let mut group = h.track.append_group().unwrap();
+			if let Some(frame) = frame {
+				group.write_frame(timestamp(), frame).unwrap();
+			}
+			group.finish().unwrap();
+			h.track.finish().unwrap();
+			serving.await.unwrap();
+			assert_eq!(h.log.priorities().len(), streams + 1, "one stream for the group");
+			let wire = h.log.writes.lock().unwrap()[mark..].to_vec();
+			assert!(!wire.is_empty(), "the group's header is sent");
+			assert_eq!(occurrences(&h.log, b"second"), usize::from(frame.is_some()));
+		}
+	}
+
+	/// A subscription that ends leaves nothing parked on the track.
+	#[cfg(feature = "trace")]
+	#[tokio::test]
+	async fn an_ended_subscription_leaves_nothing_parked() {
+		let mut h = serve(Version::Draft20);
+		let mut first = h.track.append_group().unwrap();
+		first.write_frame(timestamp(), b"first".as_slice()).unwrap();
+		first.finish().unwrap();
+		h.publisher.origin.announced_broadcast("room").await.unwrap();
+		let stream = Stream::open(&h.session, h.publisher.version).await.unwrap();
+		let publisher = h.publisher.clone();
+		let msg = subscribe(Filter::Unfiltered, None);
+		let mut serving = Box::pin(publisher.run_subscribe_stream(stream, msg));
+		wait_at_the_live_edge(&mut h, &mut serving).await;
+		drop(serving);
+		assert!(!h.track.has_next_parked());
+		h.track.finish().unwrap();
 	}
 
 	/// An open group sheds its front once it outgrows the cache budget. A subscriber whose

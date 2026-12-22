@@ -3,16 +3,19 @@
 //! synchronous transport call per subscriber
 //! ([`write_chunks_now`](web_transport_trait::SendStream::write_chunks_now)).
 //!
-//! A publisher parks a group stream on its group once it is at most two completed
-//! frames behind (see `group::PARK_BEHIND`), and gets it back when a write comes up short or fails, the group ends,
-//! or the group is aborted. While parked, the stream belongs to one pool thread, picked by
-//! its connection, so its frames are written in order and its connection's packets leave
-//! from one transmit queue.
+//! A publisher parks a group stream on its group once it is at most two completed frames
+//! behind (see `group::PARK_BEHIND`), and gets it back when a write comes up short or
+//! fails, the group ends, or the group is aborted. While parked, the stream belongs to one
+//! pool thread, picked by its connection, so its frames are written in order and its
+//! connection's packets leave from one transmit queue.
+//!
+//! At a track's live edge the publisher parks for the group to come ([`Next`]), and the
+//! pool opens that group's stream itself.
 //!
 //! `MOQ_FANOUT_CORES`, a comma-separated list of CPU ids, starts one thread on each.
 //! Without it nothing parks and every copy takes the publisher's own path.
 
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use crate::Result;
 use crate::frame::Frame;
@@ -92,6 +95,58 @@ impl Table {
 	pub(crate) fn close(&mut self) -> Vec<Box<dyn Sink>> {
 		self.closed = true;
 		self.shares.drain(..).flatten().collect()
+	}
+}
+
+/// Where publishers at a track's live edge park for the group to come, so that the pool
+/// sends its first frame without waiting for each publisher to wake.
+#[derive(Default)]
+pub(crate) struct Next {
+	table: Mutex<Table>,
+	/// The group, once it was created.
+	group: OnceLock<group::Consumer>,
+}
+
+impl Next {
+	/// Park `sink` for the group to come, or hand it back if the pool is off or the group
+	/// was already created.
+	pub(crate) fn park<T: Sink + 'static>(&self, sink: Box<T>) -> std::result::Result<(), Box<T>> {
+		let Some(threads) = threads() else {
+			return Err(sink);
+		};
+		self.table.lock().unwrap().park(sink, threads).map(|_| ())
+	}
+
+	/// Drop the sinks whose publishers gave up.
+	pub(crate) fn prune(&self) {
+		let mut dropped = Vec::new();
+		// Dropped once the lock is released: a sink holds its session.
+		for share in &mut self.table.lock().unwrap().shares {
+			dropped.extend(share.extract_if(.., |sink| sink.cancelled()));
+		}
+	}
+
+	/// The group that took the parked sinks, once it was created.
+	pub(crate) fn group(&self) -> Option<&group::Consumer> {
+		self.group.get()
+	}
+
+	/// Whether anything is parked.
+	pub(crate) fn is_empty(&self) -> bool {
+		self.table.lock().unwrap().due() == 0
+	}
+
+	/// Take the parked sinks for `group`, which was just created. Nothing parks after.
+	pub(crate) fn claim(&self, group: group::Consumer) -> Table {
+		let mut table = self.table.lock().unwrap();
+		let _ = self.group.set(group);
+		std::mem::replace(
+			&mut *table,
+			Table {
+				closed: true,
+				..Default::default()
+			},
+		)
 	}
 }
 
