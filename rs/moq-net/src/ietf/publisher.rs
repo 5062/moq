@@ -9,7 +9,7 @@ use crate::{
 	coding::{Stream, Writer},
 	ietf::{self, Control, EndLocation, FetchHeader, FetchType, Filter, GroupOrder, Location, RequestId},
 	track::Subscription,
-	util::{MaybeBoxedExt, MaybeSendBox},
+	util::{Branch, MaybeBoxedExt, MaybeSendBox},
 };
 
 use super::{Message, Version, cluster, peer};
@@ -1021,16 +1021,14 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 						None => self.run_track(track, request_id, range, timescale).await,
 					}
 				};
-				let mut serve = std::pin::pin!(serve);
-				let mut reader_closed = std::pin::pin!(stream.reader.closed());
-				let mut session_closed = std::pin::pin!(self.session.closed());
+				let mut serve = Branch::new(serve);
+				let mut reader_closed = Branch::new(stream.reader.closed());
+				let mut session_closed = Branch::new(self.session.closed());
 				kio::wait(|waiter| {
-					if let Poll::Ready(res) = waiter.poll_future(serve.as_mut()) {
+					if let Poll::Ready(res) = serve.poll(waiter) {
 						return Poll::Ready(res);
 					}
-					if waiter.poll_future(reader_closed.as_mut()).is_ready()
-						|| waiter.poll_future(session_closed.as_mut()).is_ready()
-					{
+					if reader_closed.poll(waiter).is_ready() || session_closed.poll(waiter).is_ready() {
 						return Poll::Ready(Ok(()));
 					}
 					Poll::Pending
@@ -1393,22 +1391,25 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 			if slice.until.is_some_and(|until| *index >= until) {
 				break;
 			}
-			// Wait for whatever the group has next, bailing if the peer closes first.
+			// Wait for whatever the group has next, bailing if the peer closes meanwhile.
 			let stream_id = stream.stream_id();
 			let offset = stream.offset();
 			let context = |logical_id| copy_context(msg, *index, stream_id, offset, logical_id);
 			let step = {
 				let mut closed = std::pin::pin!(stream.closed());
 				kio::wait(|waiter| {
-					if waiter.poll_future(closed.as_mut()).is_ready() {
-						return Poll::Ready(Err(Error::Cancel));
-					}
-					match group.poll_read_frames(waiter, &mut buf) {
+					let step = match group.poll_read_frames(waiter, &mut buf) {
 						Poll::Pending => group
 							.poll_next_frame_traced(waiter, trace, context, setup.as_ref())
 							.map_ok(|frame| frame.map_or(Step::Done, |(frame, object)| Step::Partial(frame, object))),
 						res => res.map_ok(|count| if count == 0 { Step::Done } else { Step::Batch }),
+					};
+					// Asked only with nothing to send: it takes the connection's lock, and a
+					// write to a closed stream fails by itself.
+					if step.is_pending() && waiter.poll_future(closed.as_mut()).is_ready() {
+						return Poll::Ready(Err(Error::Cancel));
 					}
+					step
 				})
 				.await
 			};

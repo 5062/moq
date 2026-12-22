@@ -10,7 +10,7 @@ use web_transport_trait::Stats;
 
 use crate::{
 	Error, Version, bandwidth,
-	util::{MaybeBoxedExt, MaybeSendBox},
+	util::{Branch, MaybeBoxedExt, MaybeSendBox},
 };
 
 /// A snapshot of connection statistics for a [`Session`].
@@ -139,7 +139,7 @@ struct DriverState {
 	// the driver: the protocol owns the teardown. `None` once finished (or when the
 	// transport reports no send-rate estimate), since a completed future must not be
 	// polled again.
-	maintenance: Option<MaybeSendBox<'static, ()>>,
+	maintenance: Option<Branch<MaybeSendBox<'static, ()>>>,
 	// Cached so a poll after completion doesn't re-poll a finished future.
 	result: Option<Result<(), Error>>,
 }
@@ -161,7 +161,7 @@ impl DriverState {
 		}
 
 		if let Some(maintenance) = &mut self.maintenance
-			&& waiter.poll_future(maintenance.as_mut()).is_ready()
+			&& maintenance.poll(waiter).is_ready()
 		{
 			self.maintenance = None;
 		}
@@ -224,7 +224,7 @@ impl Session {
 			let mut monitor = SendBandwidth::new(session.clone(), producer);
 			let maintenance = async move { kio::wait(|waiter| monitor.poll(waiter)).await }.maybe_boxed();
 
-			(Some(consumer), Some(maintenance))
+			(Some(consumer), Some(Branch::new(maintenance)))
 		} else {
 			(None, None)
 		};

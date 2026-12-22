@@ -4,7 +4,7 @@ use crate::{
 	coding::{Decode, DecodeError, Encode, Reader, Stream, Writer},
 	ietf::{self, FetchHeader, RequestId},
 	setup,
-	util::{MaybeBoxedExt, MaybeSendBox, TaskSet, err_only},
+	util::{Branch, MaybeBoxedExt, MaybeSendBox, TaskSet, err_only},
 };
 
 use super::{
@@ -147,26 +147,26 @@ pub fn start<S: web_transport_trait::Session>(
 
 				// Every half only ends the session on error (err_only parks on clean
 				// completion); the task set draining is the one clean exit.
-				let mut adapter_run = std::pin::pin!(err_only(adapter.run(setup.reader, setup.writer)));
-				let mut unis = std::pin::pin!(err_only(run_unis(
+				let mut adapter_run = Branch::new(err_only(adapter.run(setup.reader, setup.writer)));
+				let mut unis = Branch::new(err_only(run_unis(
 					adapter.clone(),
 					subscriber.clone(),
 					None,
 					false,
-					version
+					version,
 				)));
-				let mut dispatch = std::pin::pin!(err_only(run_dispatch(
+				let mut dispatch = Branch::new(err_only(run_dispatch(
 					dispatch_session,
 					publisher.clone(),
 					subscriber.clone(),
-					version
+					version,
 				)));
 				// Unsolicited PUBLISH_NAMESPACE unless the peer requires solicitation;
 				// see `Publisher::run_publish_namespaces`.
-				let mut pub_ns_run = std::pin::pin!(err_only(publisher.clone().run_publish_namespaces()));
+				let mut pub_ns_run = Branch::new(err_only(publisher.clone().run_publish_namespaces()));
 				// One SUBSCRIBE_NAMESPACE per permitted prefix, like `lite::Subscriber`:
 				// the scope is what we may ask for, and it is not the origin's root.
-				let mut sub_ns_run = std::pin::pin!(err_only(async {
+				let mut sub_ns_run = Branch::new(err_only(async {
 					let mut prefixes = futures::stream::FuturesUnordered::new();
 					for prefix in sub_ns.subscribe_prefixes() {
 						let mut sub_ns = sub_ns.clone();
@@ -201,22 +201,22 @@ pub fn start<S: web_transport_trait::Session>(
 
 				kio::wait(|waiter| {
 					use std::task::Poll;
-					if let Poll::Ready(err) = waiter.poll_future(adapter_run.as_mut()) {
+					if let Poll::Ready(err) = adapter_run.poll(waiter) {
 						return Poll::Ready(Err::<(), Error>(err));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(unis.as_mut()) {
+					if let Poll::Ready(err) = unis.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(dispatch.as_mut()) {
+					if let Poll::Ready(err) = dispatch.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
 					if task_set.poll(waiter).is_ready() {
 						return Poll::Ready(Ok(()));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(sub_ns_run.as_mut()) {
+					if let Poll::Ready(err) = sub_ns_run.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(pub_ns_run.as_mut()) {
+					if let Poll::Ready(err) = pub_ns_run.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
 					Poll::Pending
@@ -275,26 +275,26 @@ pub fn start<S: web_transport_trait::Session>(
 				// Every half only ends the session on error (err_only parks on clean
 				// completion); `setup` never resolves (it holds the stream open) and the
 				// task set draining is the one clean exit.
-				let mut unis = std::pin::pin!(err_only(run_unis(
+				let mut unis = Branch::new(err_only(run_unis(
 					session.clone(),
 					subscriber.clone(),
 					Some(peer_setup.clone()),
 					setup_read,
-					version
+					version,
 				)));
-				let mut dispatch = std::pin::pin!(err_only(run_dispatch(
+				let mut dispatch = Branch::new(err_only(run_dispatch(
 					session.clone(),
 					publisher.clone(),
 					subscriber.clone(),
-					version
+					version,
 				)));
-				let mut goaway = std::pin::pin!(err_only(goaway));
-				let mut setup = std::pin::pin!(setup);
+				let mut goaway = Branch::new(err_only(goaway));
+				let mut setup = Branch::new(setup);
 				// Unsolicited PUBLISH_NAMESPACE unless the peer requires solicitation;
 				// see `Publisher::run_publish_namespaces`.
-				let mut pub_ns_run = std::pin::pin!(err_only(publisher.clone().run_publish_namespaces()));
+				let mut pub_ns_run = Branch::new(err_only(publisher.clone().run_publish_namespaces()));
 				// One SUBSCRIBE_NAMESPACE per permitted prefix; see the draft-16 arm.
-				let mut sub_ns_run = std::pin::pin!(err_only(async {
+				let mut sub_ns_run = Branch::new(err_only(async {
 					let mut prefixes = futures::stream::FuturesUnordered::new();
 					for prefix in sub_ns.subscribe_prefixes() {
 						let mut sub_ns = sub_ns.clone();
@@ -320,25 +320,25 @@ pub fn start<S: web_transport_trait::Session>(
 
 				kio::wait(|waiter| {
 					use std::task::Poll;
-					if let Poll::Ready(err) = waiter.poll_future(unis.as_mut()) {
+					if let Poll::Ready(err) = unis.poll(waiter) {
 						return Poll::Ready(Err::<(), Error>(err));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(dispatch.as_mut()) {
+					if let Poll::Ready(err) = dispatch.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(goaway.as_mut()) {
+					if let Poll::Ready(err) = goaway.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
-					if waiter.poll_future(setup.as_mut()).is_ready() {
+					if setup.poll(waiter).is_ready() {
 						return Poll::Ready(Ok(()));
 					}
 					if task_set.poll(waiter).is_ready() {
 						return Poll::Ready(Ok(()));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(sub_ns_run.as_mut()) {
+					if let Poll::Ready(err) = sub_ns_run.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
-					if let Poll::Ready(err) = waiter.poll_future(pub_ns_run.as_mut()) {
+					if let Poll::Ready(err) = pub_ns_run.poll(waiter) {
 						return Poll::Ready(Err(err));
 					}
 					Poll::Pending

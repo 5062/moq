@@ -43,6 +43,29 @@ pub(crate) async fn err_only<E>(fut: impl Future<Output = Result<(), E>>) -> E {
 	}
 }
 
+/// One future of several that share a task, polled only once it was woken itself, so a
+/// wakeup for one branch does not re-poll the others.
+///
+/// Stays pending after its future completes.
+pub(crate) struct Branch<F>(FuturesUnordered<F>);
+
+impl<F: Future> Branch<F> {
+	pub fn new(future: F) -> Self {
+		// The set gives its one child a waker of its own and tracks whether it fired.
+		Self(std::iter::once(future).collect())
+	}
+
+	pub fn poll(&mut self, waiter: &kio::Waiter) -> Poll<F::Output> {
+		match self
+			.0
+			.poll_next_unpin(&mut std::task::Context::from_waker(waiter.waker()))
+		{
+			Poll::Ready(Some(output)) => Poll::Ready(output),
+			Poll::Ready(None) | Poll::Pending => Poll::Pending,
+		}
+	}
+}
+
 /// Cloneable handle for submitting futures to a driver-owned [`TaskSet`].
 #[derive(Clone)]
 pub(crate) struct Tasks {
@@ -130,9 +153,9 @@ impl TaskSet {
 	/// child finishes, so an accept loop can serve its children without assuming the
 	/// transport's `accept_*` is cancel-safe (`web_transport_trait` promises nothing).
 	pub async fn drive<F: Future>(&mut self, future: F) -> F::Output {
-		let mut future = std::pin::pin!(future);
+		let mut future = Branch::new(future);
 		kio::wait(|waiter| {
-			if let Poll::Ready(output) = waiter.poll_future(future.as_mut()) {
+			if let Poll::Ready(output) = future.poll(waiter) {
 				return Poll::Ready(output);
 			}
 			// The children never end the drive; a `Ready` here just means they're
@@ -180,6 +203,36 @@ mod tests {
 
 		futures::executor::block_on(task_set.run());
 		assert_eq!(completed.load(Ordering::SeqCst), 2);
+	}
+
+	#[test]
+	fn a_branch_is_polled_only_when_it_was_woken() {
+		let polls = Arc::new(AtomicUsize::new(0));
+		let waker = Arc::new(std::sync::Mutex::new(None));
+		let mut branch = Branch::new({
+			let (polls, waker) = (polls.clone(), waker.clone());
+			std::future::poll_fn(move |cx| {
+				*waker.lock().unwrap() = Some(cx.waker().clone());
+				match polls.fetch_add(1, Ordering::SeqCst) {
+					0 => Poll::Pending,
+					_ => Poll::Ready(42),
+				}
+			})
+		});
+
+		let waiter = kio::Waiter::noop();
+		assert!(branch.poll(&waiter).is_pending());
+		assert!(branch.poll(&waiter).is_pending());
+		assert_eq!(
+			polls.load(Ordering::SeqCst),
+			1,
+			"a sibling's wakeup re-polled the branch"
+		);
+
+		// Woken between polls, with nobody inside `poll`: the wakeup must not be lost.
+		waker.lock().unwrap().take().unwrap().wake();
+		assert_eq!(branch.poll(&waiter), Poll::Ready(42));
+		assert!(branch.poll(&waiter).is_pending(), "a finished branch stays pending");
 	}
 
 	#[test]

@@ -3,7 +3,7 @@ use crate::{
 	Error, Origin, bandwidth,
 	coding::{Reader, Stream, Writer},
 	lite::SessionInfo,
-	util::{MaybeBoxedExt, MaybeSendBox, TaskSet, err_only},
+	util::{Branch, MaybeBoxedExt, MaybeSendBox, TaskSet, err_only},
 };
 
 use std::task::Poll;
@@ -181,17 +181,17 @@ pub fn start<S: web_transport_trait::Session>(config: Config<S>) -> Result<Sessi
 		let res = {
 			// Only a session-stream error ends the race; its clean completion (no
 			// stream) parks so the publisher and subscriber keep running.
-			let mut session = std::pin::pin!(err_only(run_session(setup_stream)));
-			let mut publisher = std::pin::pin!(publisher.run());
-			let mut subscriber = std::pin::pin!(subscriber.run(task_set));
+			let mut session = Branch::new(err_only(run_session(setup_stream)));
+			let mut publisher = Branch::new(publisher.run());
+			let mut subscriber = Branch::new(subscriber.run(task_set));
 			kio::wait(|waiter| {
-				if let Poll::Ready(err) = waiter.poll_future(session.as_mut()) {
+				if let Poll::Ready(err) = session.poll(waiter) {
 					return Poll::Ready(Err(err));
 				}
-				if let Poll::Ready(res) = waiter.poll_future(publisher.as_mut()) {
+				if let Poll::Ready(res) = publisher.poll(waiter) {
 					return Poll::Ready(res);
 				}
-				if let Poll::Ready(res) = waiter.poll_future(subscriber.as_mut()) {
+				if let Poll::Ready(res) = subscriber.poll(waiter) {
 					return Poll::Ready(res);
 				}
 				Poll::Pending
