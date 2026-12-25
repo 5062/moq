@@ -10,6 +10,7 @@
 //! every backend honors every knob, see the field docs.
 
 use std::net;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -293,6 +294,21 @@ pub struct Server {
 	)]
 	pub congestion_control: Option<CongestionControl>,
 
+	/// Ask clients to acknowledge once in this many packets, or after 10 ms, instead of
+	/// about every other packet.
+	///
+	/// Saves a busy server receive work. A client without the QUIC acknowledgement
+	/// frequency extension ignores it. Unset leaves clients to their own schedule.
+	///
+	/// Quinn backend only; the others reject it.
+	#[arg(
+		id = "server-quic-ack-packets",
+		long = "server-quic-ack-packets",
+		env = "MOQ_SERVER_QUIC_ACK_PACKETS"
+	)]
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ack_packets: Option<NonZeroU32>,
+
 	/// IPv4 address advertised as the QUIC preferred_address.
 	///
 	/// Supporting clients (Chrome M131+, native Quinn) migrate to this address
@@ -531,9 +547,17 @@ mod tests {
 
 	#[test]
 	fn server_only_knobs_parse() {
-		let both = parse(&["--server-preferred-v4", "192.0.2.1:443", "--server-quic-lb-id", "ab"]);
+		let both = parse(&[
+			"--server-preferred-v4",
+			"192.0.2.1:443",
+			"--server-quic-lb-id",
+			"ab",
+			"--server-quic-ack-packets",
+			"40",
+		]);
 		assert_eq!(both.server.preferred_v4, Some("192.0.2.1:443".parse().unwrap()));
 		assert!(both.server.quic_lb_id.is_some());
+		assert_eq!(both.server.ack_packets, NonZeroU32::new(40));
 		// The accept-side knobs live only on the server section.
 		assert_eq!(both.client.max_streams, None);
 	}
@@ -607,6 +631,7 @@ mod tests {
 			gso = false
 			preferred_v4 = "192.0.2.1:443"
 			congestion_control = "delay"
+			ack_packets = 40
 			qlog = "/tmp/qlog"
 		"#;
 		let quic: Server = toml::from_str(toml).unwrap();
@@ -614,6 +639,7 @@ mod tests {
 		assert_eq!(quic.gso, Some(false));
 		assert_eq!(quic.preferred_v4, Some("192.0.2.1:443".parse().unwrap()));
 		assert_eq!(quic.congestion_control, Some(CongestionControl::Delay));
+		assert_eq!(quic.ack_packets, NonZeroU32::new(40));
 		assert_eq!(quic.qlog.as_deref(), Some(std::path::Path::new("/tmp/qlog")));
 	}
 

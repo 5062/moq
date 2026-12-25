@@ -23,6 +23,7 @@ root = ["peer-ca.pem"]               # Optional: CAs whose client certs get full
 
 [server.quic]
 congestion_control = "delay"         # "delay" (BBR, the default) or "loss" (CUBIC).
+ack_packets = 40                     # Optional: ask clients to acknowledge once in 40 packets or 10 ms. quinn only.
 
 [server.tcp]                         # Plaintext qmux over TCP for trusted local workers.
 bind = "127.0.0.1:4444"

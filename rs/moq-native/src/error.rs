@@ -90,6 +90,10 @@ pub enum Error {
 	#[error("tls.root (mTLS) is not supported by the selected QUIC backend")]
 	MtlsUnsupported,
 
+	/// Fewer acknowledgements were configured, but this QUIC backend can't ask for them.
+	#[error("quic.ack_packets is only supported by the quinn backend")]
+	AckPacketsUnsupported,
+
 	/// The server's WebTransport response carried a status outside the valid HTTP range.
 	#[error("invalid status code")]
 	InvalidStatusCode,

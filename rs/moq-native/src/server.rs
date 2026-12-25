@@ -198,6 +198,17 @@ impl Server {
 			}
 		}
 
+		if config.quic.ack_packets.is_some() {
+			#[cfg(feature = "quinn")]
+			let supported = matches!(backend, QuicBackend::Quinn);
+			#[cfg(not(feature = "quinn"))]
+			let supported = false;
+
+			if !supported {
+				return Err(Error::AckPacketsUnsupported);
+			}
+		}
+
 		#[cfg(feature = "noq")]
 		#[allow(unreachable_patterns)]
 		let noq = match backend {
@@ -1281,6 +1292,21 @@ mod tests {
 		for name in moq_net::Version::names() {
 			assert!(help.contains(name), "missing {name} from --server-version help");
 		}
+	}
+
+	/// Only quinn can ask for fewer acknowledgements, so another backend must not ignore it.
+	#[cfg(feature = "noq")]
+	#[test]
+	fn ack_packets_requires_quinn() {
+		let config = ServerConfig {
+			backend: Some(QuicBackend::Noq),
+			quic: crate::quic::Server {
+				ack_packets: std::num::NonZeroU32::new(40),
+				..Default::default()
+			},
+			..Default::default()
+		};
+		assert!(matches!(Server::new(config), Err(Error::AckPacketsUnsupported)));
 	}
 
 	/// The handles have to exist before anything binds, and cover the stream

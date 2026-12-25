@@ -80,6 +80,10 @@ fn apply_transport(transport: &mut quinn::TransportConfig, quic: &Resolved) {
 	transport.congestion_controller_factory(congestion_factory(quic.congestion()));
 }
 
+/// The longest a client asked for fewer acknowledgements may hold one back, so the end of
+/// a burst is not left waiting for quinn's default of 25 ms.
+const MAX_ACK_DELAY: Duration = Duration::from_millis(10);
+
 /// The quinn controller factory for a congestion control family. quinn's BBR is v1.
 fn congestion_factory(family: CongestionControl) -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
 	match family {
@@ -492,6 +496,13 @@ impl QuinnServer {
 		let mut transport = quinn::TransportConfig::default();
 		apply_transport(&mut transport, &quic);
 		apply_qlog(&mut transport, &quic, "server")?;
+		if let Some(packets) = config.quic.ack_packets {
+			let mut acks = quinn::AckFrequencyConfig::default();
+			// The threshold is how many packets may go without an acknowledgement.
+			acks.ack_eliciting_threshold((packets.get() - 1).into())
+				.max_ack_delay(Some(MAX_ACK_DELAY));
+			transport.ack_frequency_config(Some(acks));
+		}
 		let transport = Arc::new(transport);
 
 		let provider = crate::crypto::provider();
@@ -766,34 +777,25 @@ mod tests {
 		assert!(delay.into_any().downcast::<quinn::congestion::Bbr>().is_ok());
 	}
 
-	/// Loopback regression test: a config selecting BBR must produce live
-	/// connections that actually run quinn's BBR controller, on both ends.
-	#[tokio::test]
-	async fn delay_reaches_the_live_connection() {
+	/// Connect a client to a server over loopback. Keep both endpoints to keep them connected.
+	async fn loopback(
+		server: crate::quic::Server,
+		client: crate::quic::Client,
+	) -> (
+		(QuinnServer, quinn::Connection),
+		(QuinnClient, web_transport_quinn::Session),
+	) {
 		let server_config = ServerConfig {
 			bind: Some("127.0.0.1:0".to_string()),
 			tls: crate::tls::Server {
 				generate: vec!["localhost".into()],
 				..Default::default()
 			},
-			quic: crate::quic::Server {
-				congestion_control: Some(CongestionControl::Delay),
-				..Default::default()
-			},
+			quic: server,
 			..Default::default()
 		};
-
 		let server = QuinnServer::new(server_config).expect("server init");
 		let addr = server.local_addr().expect("local addr");
-
-		let accepted = tokio::spawn(async move {
-			let incoming = server.accept().await.expect("no incoming connection");
-			let conn = incoming.accept().expect("accept").await.expect("handshake");
-			conn.congestion_state()
-				.into_any()
-				.downcast::<quinn::congestion::Bbr>()
-				.is_ok()
-		});
 
 		// tls::Client has a private field, so it can't be built with a struct literal.
 		let mut tls_config = crate::tls::Client::default();
@@ -802,41 +804,79 @@ mod tests {
 		let client_config = ClientConfig {
 			bind: "127.0.0.1:0".parse().unwrap(),
 			tls: tls_config,
-			quic: crate::quic::Client {
-				congestion_control: Some(CongestionControl::Delay),
-				..Default::default()
-			},
+			quic: client,
 			..Default::default()
 		};
-
 		let tls = client_config.tls.build().expect("tls config");
 		let client = QuinnClient::new(&client_config).expect("client init");
 		// Dial the loopback IP directly so the system resolver is never involved.
 		let url: Url = format!("moqt://127.0.0.1:{}", addr.port()).parse().unwrap();
 
-		// Bound the whole connect + accept + assert flow so a handshake
-		// regression fails fast instead of stalling CI.
-		tokio::time::timeout(Duration::from_secs(5), async move {
-			let session = client
-				.connect(&tls, url, &moq_net::Versions::default())
-				.await
-				.expect("connect failed");
-
-			// web_transport_quinn::Session derefs to the quinn connection.
-			assert!(
-				session
-					.congestion_state()
-					.into_any()
-					.downcast::<quinn::congestion::Bbr>()
-					.is_ok(),
-				"client connection is not running BBR"
-			);
-			assert!(
-				accepted.await.expect("server task panicked"),
-				"server connection is not running BBR"
-			);
+		let accept = async {
+			let incoming = server.accept().await.expect("no incoming connection");
+			incoming.accept().expect("accept").await.expect("handshake")
+		};
+		let versions = moq_net::Versions::default();
+		// Bounded so a handshake regression fails fast instead of stalling CI.
+		let (accepted, session) = tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::join!(accept, client.connect(&tls, url, &versions))
 		})
 		.await
 		.expect("test timed out");
+
+		((server, accepted), (client, session.expect("connect failed")))
+	}
+
+	/// Loopback regression test: a config selecting BBR must produce live
+	/// connections that actually run quinn's BBR controller, on both ends.
+	#[tokio::test]
+	async fn delay_reaches_the_live_connection() {
+		let congestion_control = Some(CongestionControl::Delay);
+		let ((_server, accepted), (_client, session)) = loopback(
+			crate::quic::Server {
+				congestion_control,
+				..Default::default()
+			},
+			crate::quic::Client {
+				congestion_control,
+				..Default::default()
+			},
+		)
+		.await;
+
+		let bbr = |conn: &quinn::Connection| conn.congestion_state().into_any().is::<quinn::congestion::Bbr>();
+		// web_transport_quinn::Session derefs to the quinn connection.
+		assert!(bbr(&session), "client connection is not running BBR");
+		assert!(bbr(&accepted), "server connection is not running BBR");
+	}
+
+	/// The acknowledgements a client sends for 100 packets that arrive one at a time.
+	async fn acks_for_100_packets(ack_packets: Option<u32>) -> u64 {
+		let quic = crate::quic::Server {
+			ack_packets: ack_packets.map(|packets| packets.try_into().unwrap()),
+			..Default::default()
+		};
+		let ((_server, accepted), (_client, session)) = loopback(quic, Default::default()).await;
+
+		let before = accepted.stats().frame_rx.acks;
+		for _ in 0..100 {
+			accepted.send_datagram(vec![0; 100].into()).expect("send");
+			tokio::time::timeout(Duration::from_secs(5), session.read_datagram())
+				.await
+				.expect("test timed out")
+				.expect("receive");
+		}
+		accepted.stats().frame_rx.acks - before
+	}
+
+	#[tokio::test]
+	async fn ack_packets_makes_clients_acknowledge_less() {
+		let usual = acks_for_100_packets(None).await;
+		let fewer = acks_for_100_packets(Some(40)).await;
+		assert!(usual >= 40, "expected one per two packets, got {usual}");
+		assert!(
+			fewer <= usual / 2,
+			"asked for one in 40 packets, got {fewer} against {usual}"
+		);
 	}
 }
